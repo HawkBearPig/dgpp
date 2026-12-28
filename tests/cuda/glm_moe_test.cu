@@ -33,6 +33,7 @@
 #include "moe_padding_fixture.hpp"
 #include "kernels/fp4_gemv.hpp"
 #include "kernels/moe_launch.hpp"
+#include "kernels/glm_expert_prefetch.hpp"
 #include "kernels/moe_route_tables.hpp"
 #include "kernels/moe_mxfp4.hpp"
 #include "kernels/latent_format.hpp"
@@ -3784,4 +3785,121 @@ DGPP_TEST(moe_exl3_sliced_ranks_fold_matches_unsliced_oracle) {
                                /*partial_ulps=*/2.5, /*floor_frac=*/2e-2);
     c.free_all();
   }
+}
+
+// GLM-5.4 stores the shared expert separately. The routed-only table
+// must handle both a single replay row and a batch with empty shared slots.
+DGPP_TEST(moe_exl3_routed_only_graph_and_prefill) {
+  for (const int rows : {1, 4}) {
+    SmallCase c = make_small_case(16, 512, 512, 8, rows, 54, false, false, 0, 16, 0, 0, nullptr, -1, 4, 6);
+    c.alloc();
+    c.cfg.n_shared_experts = 0;
+    if (rows == 4)
+      for (int e = 0; e < c.cfg.n_experts; ++e)
+        c.expert_mats_exl3[3 * e + 1].suh = c.expert_mats_exl3[3 * e].suh;
+    for (auto& w : c.dev_w.shared_exl3) w = {};
+    MoeLayer layer(c.dev_w, c.cfg, rows, rows, 1);
+    const size_t n = size_t(rows) * c.cfg.hidden;
+    float* dst = nullptr;
+    DGPP_CUDA_OK(cudaMallocManaged(&dst, n * sizeof(float)));
+    layer.enqueue_f32(c.d_hidden, dst, rows, nullptr);
+    DGPP_CUDA_OK(cudaDeviceSynchronize());
+    const std::vector<float> reference(dst, dst + n);
+    layer.prepare_graph_table(0, nullptr);
+    DGPP_CUDA_OK(cudaMemset(dst, 0xff, n * sizeof(float)));
+    layer.enqueue_decode_f32(c.d_hidden, dst, rows, nullptr, nullptr, 0);
+    DGPP_CUDA_OK(cudaDeviceSynchronize());
+    require(std::equal(reference.begin(), reference.end(), dst), "routed EXL3 graph table");
+    DGPP_CUDA_OK(cudaMemset(dst, 0xff, n * sizeof(float)));
+    layer.enqueue_prefill_f32(c.d_hidden, dst, rows, nullptr, nullptr);
+    DGPP_CUDA_OK(cudaDeviceSynchronize());
+    require(std::equal(reference.begin(), reference.end(), dst), "routed EXL3 prefill");
+    DGPP_CUDA_OK(cudaFree(dst));
+    c.free_all();
+  }
+}
+
+DGPP_TEST(glm_loop_expert_prefetch) {
+  using dgpp::GlmExpertHints;
+  using dgpp::kda_test::DevBuf;
+  constexpr int rows = 8, slots = 9 * rows;
+  int32_t ids[rows * 8];
+  float weights[rows * 8];
+  int64_t pos[rows] = {1, 2, -1, -1, -1, -1, -1, 8};
+  for (int i = 0; i < rows * 8; ++i) {
+    ids[i] = i % 8 + i / 8;
+    weights[i] = pos[i / 8] < 0 ? 100.f : 1.f;
+  }
+  weights[4] = 5.f;   // expert 4 has total mass 6
+  weights[63] = 4.f;  // expert 14, ahead of expert 7 (three rows)
+  DevBuf di(sizeof(ids)), dw(sizeof(weights)), dp(sizeof(pos)), hints(sizeof(GlmExpertHints)),
+      order(slots * 4), runs((slots + dgpp::moe_run_groups_max(slots)) * 4);
+  di.upload(ids, sizeof(ids));
+  dw.upload(weights, sizeof(weights));
+  dp.upload(pos, sizeof(pos));
+  auto* h = hints.as<GlmExpertHints>();
+  for (int count : {2, 4}) {
+    dgpp::glm_rank_experts(di.as<int32_t>(), dw.as<float>(), dp.as<int64_t>(), rows, count, h, nullptr);
+    GlmExpertHints host;
+    hints.download(&host, sizeof(host));
+    require(host.ids[0] == 4 && host.ids[1] == 14, "first visit mass");
+    require(host.ids[2] == (count == 4 ? 7 : -1) && host.ids[3] == (count == 4 ? 1 : -1),
+            "first visit deduplication, ties and unused hints");
+  }
+  // Expert 14 misses on the second visit. The two expert 4 slots still
+  // precede the full run of expert 7, with no changes to logical IDs.
+  ids[63] = 255;
+  di.upload(ids, sizeof(ids));
+  dgpp::glm_priority_order(di.as<int32_t>(), order.as<int32_t>(), runs.as<int32_t>(), rows,
+                           dp.as<int64_t>(), h, nullptr);
+  int32_t sorted[slots], lengths[slots];
+  order.download(sorted, sizeof(sorted));
+  runs.download(lengths, sizeof(lengths));
+  require(sorted[0] == 4 && sorted[1] == 12 && lengths[0] == 2 && lengths[1] == 0,
+          "priority run preserves duplicates");
+  require(sorted[2] == 7 && sorted[3] == 15 && sorted[4] == 63 && lengths[2] == 3,
+          "missing prediction and padded rows");
+  std::sort(sorted, sorted + slots);
+  int i = 0;
+  for (int row : {7, 1, 0})
+    for (int k = 7; k >= 0; --k)
+      require(sorted[slots - ++i] == row * 9 + k, "every live logical slot exactly once");
+  require(sorted[slots - i - 1] == -1, "no shared or padded slot");
+  std::fill_n(pos, rows, -1);
+  dp.upload(pos, sizeof(pos));
+  dgpp::glm_rank_experts(di.as<int32_t>(), dw.as<float>(), dp.as<int64_t>(), rows, 4, h, nullptr);
+  GlmExpertHints host;
+  hints.download(&host, sizeof(host));
+  for (int id : host.ids) require(id == -1, "all padding");
+}
+
+DGPP_TEST(glm_loop_expert_prefetch_output) {
+  using dgpp::kda_test::DevBuf;
+  constexpr int rows = 8, H = 256;
+  SmallCase c = make_small_case(256, H, 256, 8, rows, 54, false, false, 0, 16, 0, 0, nullptr, -1, 4, 6);
+  c.alloc();
+  c.cfg.n_shared_experts = 0;
+  for (int e = 0; e < c.cfg.n_experts; ++e)
+    c.expert_mats_exl3[3 * e + 1].suh = c.expert_mats_exl3[3 * e].suh;
+  for (auto& w : c.dev_w.shared_exl3) w = {};
+  MoeLayer layer(c.dev_w, c.cfg, rows, rows, 1);
+  layer.prepare_graph_table(0, nullptr);
+  DevBuf out(rows * H * sizeof(float)), hints(sizeof(dgpp::GlmExpertHints)), pos(rows * sizeof(int64_t));
+  int64_t positions[rows] = {1, 2, 3, 4, 5, 6, 7, 8};
+  pos.upload(positions, sizeof(positions));
+  auto run = [&](const dgpp::GlmExpertHints* priority) {
+    std::vector<float> result(rows * H);
+    layer.enqueue_decode_f32(c.d_hidden, out.as<float>(), rows, nullptr, nullptr, 0, true,
+                             pos.as<int64_t>(), priority);
+    out.download(result.data(), out.bytes);
+    return result;
+  };
+  const auto reference = run(nullptr);
+  for (int count : {2, 4}) {
+    dgpp::glm_rank_experts(layer.decode_ids(), layer.decode_weights(), pos.as<int64_t>(), rows,
+                           count, hints.as<dgpp::GlmExpertHints>(), nullptr);
+    const auto actual = run(hints.as<dgpp::GlmExpertHints>());
+    require(!std::memcmp(reference.data(), actual.data(), out.bytes), "priority changed FP32 sum");
+  }
+  c.free_all();
 }

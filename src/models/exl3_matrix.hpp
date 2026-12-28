@@ -53,9 +53,12 @@ constexpr uint16_t kExl3Mul1KInv = 0x1eee;           // fp16 1/147.7
 constexpr uint16_t kExl3Mul1KBias = 0xc931;          // fp16 -10.39
 constexpr float kExl3HadamardScale = 0.088388347648f;  // the reference's fp32 1/sqrt(128)
 
-inline bool exl3_bits_ok(int bits) { return bits >= 1 && bits <= 8; }
+// Preserve integer width tags. Fractional widths use tenths (15,25,35).
+constexpr bool exl3_fractional(int bits) { return bits == 15 || bits == 25 || bits == 35; }
+constexpr int exl3_pair_bits(int bits) { return exl3_fractional(bits) ? bits / 5 : 2 * bits; }
+inline bool exl3_bits_ok(int bits) { return (bits >= 1 && bits <= 8) || exl3_fractional(bits); }
 // Bytes of one 16x16 tile: 256 states x bits / 8.
-inline size_t exl3_tile_bytes(int bits) { return static_cast<size_t>(32) * static_cast<size_t>(bits); }
+constexpr size_t exl3_tile_bytes(int bits) { return 16 * exl3_pair_bits(bits); }
 
 // Resident view of one EXL3 matrix: the checkpoint's tile bytes re-ordered
 // n-tile-major (an output tile's k tiles contiguous — what a warp streams),
@@ -154,8 +157,8 @@ inline uint32_t exl3_tile_word(const uint8_t* tile, int w) {
 // Position p's 16-bit state: the stream bits [(p + 1) bits - 16, (p + 1)
 // bits) modulo 256 * bits, MSB-first inside each word.
 inline uint32_t exl3_tile_state(const uint8_t* tile, int bits, int p) {
-  const int length = 256 * bits;
-  const int end = ((p + 1) * bits) % length;  // exclusive end bit; 0 means the very end
+  const int length = 128 * exl3_pair_bits(bits);
+  const int end = ((p + 1) * exl3_pair_bits(bits) / 2) % length;  // exclusive end bit; 0 means the very end
   uint32_t s = 0;
   for (int i = 0; i < 16; ++i) {
     const int b = (((end - 16 + i) % length) + length) % length;

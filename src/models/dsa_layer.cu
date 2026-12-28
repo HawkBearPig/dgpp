@@ -1,3 +1,4 @@
+#include "kernels/pdl.cuh"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -12,6 +13,7 @@
 #include "kernels/padding.hpp"
 #include "kernels/scale_gemm.hpp"
 #include "models/dsa_layer.hpp"
+#include "kernels/glm_expert_prefetch.hpp"
 #include "models/dsa_state.hpp"
 
 namespace dgpp {
@@ -76,12 +78,10 @@ DsaLayer::ScratchLayout DsaLayer::scratch_layout(
   if (max_tokens <= 0 || max_cache_tokens <= 0)
     throw std::invalid_argument(
         "dsa layer: max_tokens and max_cache_tokens must be positive");
-  // 32 since 2026-10-13 (16 from 2026-09-13; the decode batch's cap, eight
-  // slots at depth 3): the fused select runs the rows in groups of eight
-  // over a workspace laid out for 32, the attention tiles and the (row,
-  // split) workspace below scale with the count.
-  if (max_decode_rows <= 0 || max_decode_rows > 32)
-    throw std::invalid_argument("dsa layer: max_decode_rows must be in [1, 32]");
+  // Selection works in groups of eight with a 96-row layout. The
+  // attention tiles and split workspace below scale with the row count.
+  if (max_decode_rows <= 0 || max_decode_rows > DsaLayer::kMaxDecodeRows)
+    throw std::invalid_argument("dsa layer: max_decode_rows out of range");
   if (max_decode_rows > max_tokens)
     throw std::invalid_argument(
         "dsa layer: max_decode_rows must not exceed max_tokens");
@@ -121,7 +121,7 @@ DsaLayer::ScratchLayout DsaLayer::scratch_layout(
   };
   const size_t T = size_t(max_tokens);
   const size_t Ta = std::max(T, size_t(A));
-  L.off_qkv = alloc(T * size_t(cfg.q_lora_rank + cfg.kv_lora_rank + cfg.qk_rope_head_dim) * 2);
+  L.off_qkv = alloc(T * size_t(cfg.q_lora_rank + cfg.kv_lora_rank + cfg.qk_rope_head_dim + 64) * 2);
   L.off_q_c = alloc(T * size_t(cfg.q_lora_rank) * 2);
   L.off_kv_c = alloc(T * size_t(cfg.kv_lora_rank) * 2);
   L.off_k_rot = alloc(T * size_t(cfg.qk_rope_head_dim) * 2);
@@ -295,7 +295,22 @@ void DsaLayer::validate_weights(const DsaLayerWeights& w) const {
   }
   // The quantized projections: the bf16 bridge, the fp8 pairs or the
   // packed-int triples — one form.
-  if (w.packed_int()) {
+  if (w.q_a_exl.tiles) {
+    require(w.rotated_workspace, "EXL3 workspace");
+    require(w.kv_a_exl.tiles, "EXL3 KV-A");
+    require(w.qb_exl.tiles, "EXL3 Q-B");
+    require(w.out_exl.tiles, "EXL3 O");
+    require(w.kv_b, "KV-B");
+  } else if (w.qkv_rot.codes) {
+    const auto check = [&](const GlmProjection& m, int n, int k) {
+      if (!m.codes || !m.scales || m.rows != n || m.cols != k || k % 128 || n % 4)
+        throw std::invalid_argument("invalid GLM loop projection");
+    };
+    require(w.rotated_workspace, "rotated projection workspace");
+    check(w.qkv_rot, cfg_.q_lora_rank + cfg_.kv_lora_rank + cfg_.qk_rope_head_dim, cfg_.hidden);
+    check(w.qb_rot, geo_.local_q_rows, cfg_.q_lora_rank);
+    check(w.out_rot, cfg_.hidden, geo_.local_v_rows);
+  } else if (w.packed_int()) {
     if (w.quantized())
       throw std::invalid_argument("dsa layer: packed-int and fp8 projections together");
     const auto check = [&](const PackedMatrix& m, int64_t rows, int64_t cols,
@@ -430,7 +445,13 @@ bool DsaLayer::prepare_prefill(int tile_rows, int64_t visible_pools) {
 // scale-aware GEMM (the same dequantized values; the two kernels' fp32
 // summation orders differ).
 void DsaLayer::project_out(void* out, int tokens, cudaStream_t stream) {
-  if (w_.packed_int())
+  if (w_.out_exl.tiles)
+    launch_exl3_gemm_bf16(static_cast<const uint16_t*>(attn_out_), w_.out_exl.cols, w_.out_exl,
+                          static_cast<uint16_t*>(out), tokens, w_.out_exl.rows, w_.out_exl.cols, 0, stream,
+                          w_.rotated_workspace, w_.exl_ws_bytes);
+  else if (w_.out_rot.codes)
+    glm_matmul(gemm_, w_.out_rot, attn_out_, out, tokens, w_.rotated_workspace, gemm_ws_, gemm_ws_bytes_, stream);
+  else if (w_.packed_int())
     (tokens >= kPackqMmaFromRows ? launch_packq_gemm_bf16 : launch_packq_gemv_bf16)(
         static_cast<const uint16_t*>(attn_out_), size_t(geo_.local_v_rows), w_.o_proj_p,
         static_cast<uint16_t*>(out), tokens, cfg_.hidden, geo_.local_v_rows, stream);
@@ -483,7 +504,23 @@ void DsaLayer::project_common(const void* hidden_in, int tokens,
   // same [tokens, q_lora + kv_lora] buffer (the output row stride). The
   // packed form: one fused triple, with tensor-core lowering for bulk
   // prefill and unchanged GEMV arithmetic for short prompts and decode.
-  if (w_.packed_int()) {
+  const bool xy = w_.q_a_exl.tiles != nullptr;
+  const int xy_stride = 2688;  // 2048 Q + padded 640 KV, consume 576 after rotation
+  if (xy) {
+    if (!gathered_qkv_) {
+      // Match the decode shapes for identical split-K accumulation.
+      for (int rank = 0; rank < 4; ++rank) {
+        const auto m = rank == 3 ? w_.kv_a_exl : exl3_rows_view(w_.q_a_exl, rank * 768, rank == 2 ? 512 : 768);
+        launch_exl3_gemm_bf16(static_cast<const uint16_t*>(hidden_in), hid, m,
+                              qkv_ + (rank == 3 ? 2048 : rank * 768), tokens, m.rows, hid, xy_stride,
+                              stream, w_.rotated_workspace, w_.exl_ws_bytes);
+      }
+    }
+  } else if (gathered_qkv_) {
+    if (!w_.qkv_rot.codes || cfg_.q_lora_rank != 2048 || cfg_.kv_lora_rank != 512 || rope != 64) throw std::logic_error("invalid gathered QKV");
+  } else if (w_.qkv_rot.codes) {
+    glm_matmul(gemm_, w_.qkv_rot, hidden_in, qkv_, tokens, w_.rotated_workspace, gemm_ws_, gemm_ws_bytes_, stream);
+  } else if (w_.packed_int()) {
     (tokens >= kPackqMmaFromRows ? launch_packq_gemm_bf16 : launch_packq_gemv_bf16)(
         static_cast<const uint16_t*>(hidden_in), size_t(hid), w_.qkv_a_p, qkv_, tokens, qkv_cols,
         hid, stream);
@@ -500,16 +537,34 @@ void DsaLayer::project_common(const void* hidden_in, int tokens,
     gemm_.matmul(hidden_in, w_.qkv_a, qkv_, tokens, qkv_cols, hid, DType::BF16,
                  GemmOut::BF16, size_t(hid), gemm_ws_, gemm_ws_bytes_, stream);
   }
-  dsa_fused_qkv_rmsnorm(qkv_, q_c_, kv_c_, cfg_.q_lora_rank,
+  auto* qkv_row = !xy && gathered_qkv_ ? gathered_qkv_ : qkv_;
+  const bool quarters = gathered_qkv_ && (xy || tokens > 1);
+  if (quarters)
+    dsa_glm_quarter_norm(gathered_qkv_, static_cast<uint16_t*>(q_c_), static_cast<uint16_t*>(kv_c_),
+                         tokens, static_cast<const uint16_t*>(w_.q_aln),
+                         static_cast<const uint16_t*>(w_.kv_aln), cfg_.rms_norm_eps, stream, xy);
+  else
+    dsa_fused_qkv_rmsnorm(qkv_row, q_c_, kv_c_, cfg_.q_lora_rank,
                         cfg_.kv_lora_rank, tokens, w_.q_aln, w_.kv_aln,
-                        cfg_.rms_norm_eps, stream, qkv_cols);
+                        cfg_.rms_norm_eps, stream, xy ? xy_stride : qkv_cols);
   // The rope key: the fused row's tail, rotated at the token's position
   // (not normed — the reference's kv_a_layernorm covers the latent only).
   if (rope > 0)
-    rotate(qkv_ + cfg_.q_lora_rank + cfg_.kv_lora_rank, qkv_cols, 0, 1, k_rot_,
+    rotate(quarters ? gathered_qkv_ + 3 * tokens * (xy ? 768 : 656) + (xy ? 512 : 592)
+                    : qkv_row + cfg_.q_lora_rank + cfg_.kv_lora_rank,
+           quarters ? (xy ? 768 : 656) : xy ? xy_stride : qkv_cols, 0, 1, k_rot_,
            rope, 0);
   // 2) MLA q from the normed q-lora rows; its rope slice rotated in place.
-  if (w_.packed_int())
+  const bool paired = w_.qb_exl.tiles && !reuses_selection() &&
+      launch_exl3_pair_bf16(static_cast<const uint16_t*>(q_c_), w_.qb_exl, w_.index_exl, q_, q_idx_,
+                            tokens, stream, w_.rotated_workspace, w_.exl_ws_bytes);
+  if (w_.qb_exl.tiles) {
+    if (!paired) launch_exl3_gemm_bf16(static_cast<const uint16_t*>(q_c_), cfg_.q_lora_rank, w_.qb_exl,
+                          static_cast<uint16_t*>(q_), tokens, w_.qb_exl.rows, cfg_.q_lora_rank, 0, stream,
+                          w_.rotated_workspace, w_.exl_ws_bytes);
+  } else if (w_.qb_rot.codes)
+    glm_matmul(gemm_, w_.qb_rot, q_c_, q_, tokens, w_.rotated_workspace, gemm_ws_, gemm_ws_bytes_, stream);
+  else if (w_.packed_int())
     (tokens >= kPackqMmaFromRows ? launch_packq_gemm_bf16 : launch_packq_gemv_bf16)(
         static_cast<const uint16_t*>(q_c_), size_t(cfg_.q_lora_rank), w_.q_b_p, q_, tokens,
         geo_.local_q_rows, cfg_.q_lora_rank, stream);
@@ -525,13 +580,17 @@ void DsaLayer::project_common(const void* hidden_in, int tokens,
   if (rope > 0)
     rotate(q_ + nope, geo_.local_q_rows, nope + rope, geo_.local_heads, q_ + nope,
            geo_.local_q_rows, nope + rope);
-  if (!w_.owns_indexer()) {  // a selection-reusing layer: done
+  if (reuses_selection()) {  // a selection-reusing layer: done
     rotate_all();
     return;
   }
   // 3) the indexer q, also from the normed q-lora rows (its rope slice is
   // the head's first dims), then Hadamard-128 + fp8 quant.
-  gemm_.matmul(q_c_, w_.wq_b, q_idx_, tokens, heads * dim, cfg_.q_lora_rank,
+  if (w_.index_exl.tiles) {
+    if (!paired) launch_exl3_gemm_bf16(static_cast<const uint16_t*>(q_c_), cfg_.q_lora_rank, w_.index_exl,
+                          static_cast<uint16_t*>(q_idx_), tokens, w_.index_exl.rows, cfg_.q_lora_rank, 0, stream,
+                          w_.rotated_workspace, w_.exl_ws_bytes);
+  } else gemm_.matmul(q_c_, w_.wq_b, q_idx_, tokens, heads * dim, cfg_.q_lora_rank,
                DType::BF16, GemmOut::BF16, size_t(cfg_.q_lora_rank), gemm_ws_,
                gemm_ws_bytes_, stream);
   if (rope > 0)
@@ -564,19 +623,50 @@ void DsaLayer::project_common(const void* hidden_in, int tokens,
 // Attention (shared by both paths)
 // ---------------------------------------------------------------------
 
+// The first bank keeps the sparse prefix. The adjacent bank has its
+// own causal window, including the current token. Build the combined
+// list just once per four physical layers, preserving grouped row bases.
+__global__ void save_loop_list(const int* ids, const int* counts, const int64_t* pos,
+                               int* out, int* lengths, int k, int slots) {
+  dgpp_pdl_wait();
+  const int r = blockIdx.x;
+  const int p = int(pos[r]);
+  const int n = p < 0 ? 0 : counts[r];
+  const int w = min(128, max(0, p + 1));
+  int* row = out + size_t(r) * (k + 128);
+  for (int i = threadIdx.x; i < n; i += blockDim.x) row[i] = ids[size_t(r) * k + i];
+  if (threadIdx.x < w) row[n + threadIdx.x] = slots + p + 1 - w + threadIdx.x;
+  if (!threadIdx.x) lengths[r] = n + w;
+}
+
+void DsaLayer::save_loop_selection(int tokens, const int64_t* pos, int slots, cudaStream_t stream) {
+  if (!loop_list_ || reuses_selection()) return;
+  const int k = geo_.max_selected;
+  save_loop_list<<<tokens, 256, 0, stream>>>(topk_ + size_t(sel_base_) * k, counts_ + sel_base_, pos,
+      loop_list_ + size_t(sel_base_) * (k + 128), loop_list_ + size_t(max_tokens_) * (k + 128) + sel_base_, k, slots);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
 void DsaLayer::attend_tile(DsaStatePool& state, int layer,
                            const int32_t* req_ids, int64_t row0, int rows,
                            int n_split, cudaStream_t stream) {
+  const int stride = geo_.max_selected + (loop_second_ ? 128 : 0);
+  const auto* list = loop_second_ ? loop_list_ : topk_;
+  const auto* lengths = loop_second_ ? loop_list_ + size_t(max_tokens_) * stride : counts_;
+  const auto* tables = loop_second_ ? loop_tables_ : state.block_tables();
+  const int blocks = int(state.total_blocks()) * (loop_second_ ? 2 : 1);
+  if (loop_second_) --layer;  // gather both banks relative to the first
+
   for (int64_t a0 = row0; a0 < row0 + rows; a0 += attn_rows_) {
     const int arows = int(std::min<int64_t>(attn_rows_, row0 + rows - a0));
     dsa_absorb_q(q_ + a0 * geo_.local_q_rows, w_.kv_b, q_tilde_, arows,
                  geo_.local_heads, cfg_.qk_nope_head_dim, cfg_.v_head_dim,
                  cfg_.kv_lora_rank, stream, geo_.rope_dim, /*tensor_cores=*/false);
     dsa_attn_partial(q_tilde_, state.latent(layer), req_ids + a0,
-                     topk_ + (sel_base_ + a0) * geo_.max_selected, geo_.max_selected,
-                     counts_ + sel_base_ + a0, arows, n_split, geo_.local_heads,
-                     cfg_.kv_lora_rank, cfg_.block_tokens, state.block_tables(),
-                     int(state.total_blocks()), attn_scale_, m_ws_, l_ws_,
+                     list + (sel_base_ + a0) * stride, stride,
+                     lengths + sel_base_ + a0, arows, n_split, geo_.local_heads,
+                     cfg_.kv_lora_rank, cfg_.block_tokens, tables,
+                     blocks, attn_scale_, m_ws_, l_ws_,
                      c_ws_, stream, cfg_.latent_format, state.latent_scale(layer),
                      geo_.rope_dim);
     dsa_attn_combine(m_ws_, l_ws_, c_ws_, arows, n_split, geo_.local_heads,
@@ -609,7 +699,14 @@ void DsaLayer::attend_dense(DsaStatePool& state, int layer,
                             const int32_t* req_ids, int64_t row0, int rows,
                             bool listed, cudaStream_t stream, int n_split,
                             bool decode, int one_req) {
-  const bool staged = listed && !decode && one_req >= 0 && staged_prefill();
+  const int stride = geo_.max_selected + (loop_second_ ? 128 : 0);
+  const auto* list = loop_second_ ? loop_list_ : topk_;
+  const auto* lengths = loop_second_ ? loop_list_ + size_t(max_tokens_) * stride : counts_;
+  const auto* tables = loop_second_ ? loop_tables_ : state.block_tables();
+  const int blocks = int(state.total_blocks()) * (loop_second_ ? 2 : 1);
+  if (loop_second_) --layer;  // gather both banks relative to the first
+
+  const bool staged = !loop_second_ && listed && !decode && one_req >= 0 && staged_prefill();
   if (staged && !stage_zeroed_) {
     // The staged copy's bitmap is zero at rest (each launch leaves it so).
     DGPP_CUDA_OK(cudaMemsetAsync(stage_ws_, 0, size_t((max_cache_tokens_ + 31) / 32) * 4, stream));
@@ -626,33 +723,33 @@ void DsaLayer::attend_dense(DsaStatePool& state, int layer,
     // tile's distinct rows (bit for bit the launch below).
     const bool launched_staged =
         staged && dsa_attn_listed_staged(q_tilde_, state.latent(layer), one_req, req_ids + a0,
-                                         topk_ + (sel_base_ + a0) * geo_.max_selected, geo_.max_selected,
-                                         counts_ + sel_base_ + a0, arows, n_split, geo_.local_heads,
-                                         cfg_.kv_lora_rank, cfg_.block_tokens, state.block_tables(),
-                                         int(state.total_blocks()), attn_scale_, m_ws_, l_ws_, c_ws_, stream,
+                                         list + (sel_base_ + a0) * stride, stride,
+                                         lengths + sel_base_ + a0, arows, n_split, geo_.local_heads,
+                                         cfg_.kv_lora_rank, cfg_.block_tokens, tables,
+                                         blocks, attn_scale_, m_ws_, l_ws_, c_ws_, stream,
                                          cfg_.latent_format, state.latent_scale(layer), geo_.rope_dim, -1,
                                          stage_ws_, max_cache_tokens_, stage_slots_);
     const bool launched =
         launched_staged ? true :
         listed ? dsa_attn_listed(q_tilde_, state.latent(layer), req_ids + a0,
-                                 topk_ + (sel_base_ + a0) * geo_.max_selected, geo_.max_selected,
-                                 counts_ + sel_base_ + a0, arows, n_split,
+                                 list + (sel_base_ + a0) * stride, stride,
+                                 lengths + sel_base_ + a0, arows, n_split,
                                  geo_.local_heads, cfg_.kv_lora_rank,
-                                 cfg_.block_tokens, state.block_tables(),
-                                 int(state.total_blocks()), attn_scale_, m_ws_,
+                                 cfg_.block_tokens, tables,
+                                 blocks, attn_scale_, m_ws_,
                                  l_ws_, c_ws_, stream, cfg_.latent_format,
                                  state.latent_scale(layer), geo_.rope_dim)
                : dsa_attn_dense(q_tilde_, state.latent(layer), req_ids + a0,
                                 pos_dev_ + a0, arows, n_split,
                                 geo_.local_heads, cfg_.kv_lora_rank,
-                                cfg_.block_tokens, state.block_tables(),
-                                int(state.total_blocks()), attn_scale_, m_ws_,
+                                cfg_.block_tokens, tables,
+                                blocks, attn_scale_, m_ws_,
                                 l_ws_, c_ws_, stream, cfg_.latent_format,
                                 state.latent_scale(layer), geo_.rope_dim);
     if (!launched) {
       // Geometry outside the dense kernel's: the split kernel over the
       // selection (dense by construction here).
-      attend_tile(state, layer, req_ids, a0, arows, 8, stream);
+      attend_tile(state, layer + int(loop_second_), req_ids, a0, arows, 8, stream);
       continue;
     }
     dsa_debug_sync(stream, listed ? "listed flash" : "dense flash");
@@ -843,7 +940,8 @@ void DsaLayer::enqueue_prefill(const void* hidden_in, DsaStatePool& state,
   // fixed 8 (<= the scratch capacity computed at construction).
   const int64_t dense_last_pos = int64_t(kpool) * (geo_.select_k + 1) - 2;
   int dense_rows = 0;
-  if (dense_prefill_) {
+  save_loop_selection(tokens, pos_dev_, state.max_token_slots(), stream);
+  if (dense_prefill_ && !loop_second_) {
     const int64_t n = dense_last_pos - token_start + 1;
     dense_rows = int(std::max<int64_t>(0, std::min<int64_t>(n, tokens)));
   }
@@ -870,7 +968,7 @@ void DsaLayer::enqueue_decode(const void* hidden_in, DsaStatePool& state,
                               int num_requests, int tokens, void* out,
                               cudaStream_t stream,
                               WeightPrefetcher* prefetch,
-                              void* tail_snapshots) {
+                              void* tail_snapshots, const GlmExpertPrefetch* experts) {
   sel_base_ = 0;  // the decode rows at the scratch's start
   validate_pool(state, layer);
   if (tokens <= 0 || tokens > max_decode_rows_)
@@ -903,7 +1001,12 @@ void DsaLayer::enqueue_decode(const void* hidden_in, DsaStatePool& state,
   if (prefetch) {
     prefetch->open_window(stream, size_t{16} << 20, prefetch->layer_rate());
     prefetch->add(w_.kv_b, kv_b_bytes());  // absorb_q and vout read it first
-    if (w_.packed_int() || w_.quantized()) {
+    if (w_.out_exl.tiles) {
+      prefetch->add(w_.out_exl.tiles, w_.out_exl.tiles_bytes());
+    } else if (w_.out_rot.codes) {
+      prefetch->add(w_.out_rot.codes, w_.out_rot.code_bytes());
+      prefetch->add(w_.out_rot.scales, w_.out_rot.scale_bytes());
+    } else if (w_.packed_int() || w_.quantized()) {
       prefetch->add(w_.packed_int() ? static_cast<const void*>(w_.o_proj_p.packed)
                                     : static_cast<const void*>(w_.o_proj_q.payload),
                     o_proj_bytes());
@@ -988,6 +1091,8 @@ void DsaLayer::enqueue_decode(const void* hidden_in, DsaStatePool& state,
       }
     }
   }
+  save_loop_selection(tokens, pos, state.max_token_slots(), stream);
+  if (experts && prefetch) experts->issue(*prefetch, stream);
   // Absorbed attention + v-absorb + output projection: the tensor-core
   // listed kernel when the geometry is its (16-head slabs), else the
   // register split kernel.

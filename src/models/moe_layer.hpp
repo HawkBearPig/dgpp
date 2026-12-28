@@ -28,6 +28,7 @@
 #include "models/moe.hpp"
 
 namespace dgpp {
+struct GlmExpertHints;
 
 class IGemm;
 
@@ -165,11 +166,14 @@ class MoeLayer {
   // at the same routing. Works without a shared expert.
   void enqueue_decode_f32(const uint16_t* hidden, float* out, int tokens,
                           MoeTraceStaging* trace, cudaStream_t stream,
-                          int table_slot = -1, bool accumulate = true, const int64_t* positions = nullptr);
+                          int table_slot = -1, bool accumulate = true, const int64_t* positions = nullptr,
+                          const GlmExpertHints* hints = nullptr);
+  const MoeExpertView* graph_expert_table(int table_slot) const;
   // The routed chain's per-slot down outputs (slot layout tokens *
   // (top_k + 1)) and the router weights of the most recent decode enqueue,
   // for a consumer that folds the accumulation itself (accumulate = false).
   const float* decode_slot_down() const { return d_slot_down_; }
+  const int32_t* decode_ids() const { return d_ids_; }
   const float* decode_weights() const { return d_weights_; }
 
   // The Mixed346 contract's expert-input codes (cfg.routed_int8_activations;
@@ -306,7 +310,8 @@ class MoeLayer {
   // full chain with the shared expert) / out_f32 (the routed chain) is set.
   void enqueue_decode_impl(const uint16_t* hidden, uint16_t* out_bf16,
                            float* out_f32, int tokens, MoeTraceStaging* trace,
-                           cudaStream_t stream, int table_slot, bool accumulate = true, const int64_t* positions = nullptr);
+                           cudaStream_t stream, int table_slot, bool accumulate = true, const int64_t* positions = nullptr,
+                           const GlmExpertHints* hints = nullptr);
   // The eager paths' expert-table upload: fills the ring's next pinned
   // entry with every routed expert's three views (and the shared expert's
   // three after them when with_shared) and copies it to d_dst on stream —

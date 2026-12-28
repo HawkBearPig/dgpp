@@ -119,6 +119,7 @@
 #include "models/qwen/forward.hpp"
 #include "models/qwen/model35.hpp"
 #include "net/collective_bus.hpp"
+#include "net/bus_kernel.hpp"
 #include "sched/scheduler.hpp"
 #include "serve/checkpoint_asset.hpp"
 #include "serve/cluster_config.hpp"
@@ -769,6 +770,15 @@ struct GlmDsaFamily final : ServeFamily {
   int world = 1;
   dgpp::LatentFormat kv_format = dgpp::LatentFormat::kBf16;
   std::unique_ptr<dgpp::GlmDsaModel> model;
+  void set_draft_model(const std::string& dir, bool fp8) override {
+    if (!cfg.loop || world != 4) throw std::invalid_argument("GLM DFlash2 requires GLM-5.4 TP4");
+    const auto draft = dgpp::DFlash2Config::from_json_file(dir + "/config.json");
+    if (draft.head_dim != 64) throw std::invalid_argument("expected GLM-5.4 DFlash2");
+    draft.validate_against({cfg.hidden_size, cfg.vocab_size, cfg.visits(), cfg.max_position_embeddings});
+    cfg.dflash_dir = dir;
+    cfg.dflash_fp8 = fp8;
+  }
+  bool block_draft_graph_ok() const override { return cfg.loop; }
   GlmDsaFamily(const std::string& checkpoint, int world_, dgpp::LatentFormat fmt)
       : cfg(dgpp::GlmDsaTextConfig::from_json_file((fs::path(checkpoint) / "config.json").string())),
         ckpt(checkpoint), world(world_), kv_format(fmt) {}
@@ -783,8 +793,8 @@ struct GlmDsaFamily final : ServeFamily {
     return "";
   }
   const char* kv_format_name() const override { return dgpp::latent_format_name(kv_format); }
-  // The fused decode select serves eight rows (plan D9).
-  int decode_rows_cap() const override { return dgpp::GlmDsaModel::decode_rows_cap(); }
+  // The loop drafter stacks eight full blocks. Keep the original cap elsewhere.
+  int decode_rows_cap() const override { return cfg.loop ? dgpp::GlmDsaModel::decode_rows_cap() : 32; }
   // The widest fold the decode graph records: a block output [rows, hidden].
   size_t lat_slot_bytes(int decode_rows) const override {
     return static_cast<size_t>(decode_rows) * static_cast<size_t>(cfg.hidden_size) * 2;
@@ -2626,7 +2636,7 @@ int main(int argc, char** argv) {
   std::optional<dgpp::RopeScaling> rope_scaling;
   std::string embed_sharding = "replicated";  // the full GLM-5.3's embedding: replicated | vocab
   std::string mtp_head = "checkpoint";        // the full GLM-5.3 draft head: checkpoint | fp8
-  std::string attention_weights = "checkpoint";  // the full GLM-5.3 attention projections: checkpoint | int4
+  std::string attention_weights = "checkpoint";  // GLM attention projection policy
   // The DeepSeek-V4.1 index budget (engine.index_topk / candidate_topk_blocks /
   // candidate_block_size): 0 = the checkpoint's.
   int index_topk = 0, candidate_topk_blocks = 0, candidate_block_size = 0;
@@ -3882,6 +3892,7 @@ int main(int argc, char** argv) {
     return 2;
   }
   dgpp::Qwen35Model::set_dflash_options(dflash_verify_graph, dflash_draft_batch, dflash_depth);
+  dgpp::GlmDsaModel::set_dflash_options(dflash_verify_graph, dflash_draft_batch, dflash_depth);
   dgpp::QwenModel::set_dflash_options(dflash_verify_graph, dflash_draft_batch, dflash_depth);
   if (prefill_fp8_per_tensor)
     DGPP_LOG_INFO("serve: engine.prefill_fp8_per_tensor on — prefill GEMMs on per-tensor e4m3 (not transcript-preserving)");
@@ -3938,8 +3949,11 @@ int main(int argc, char** argv) {
   // The full GLM-5.3 draft head's form: set before the plan and the load
   // (the loader encodes the FP8 copy beside the head's rows).
   dgpp::GlmDsaLayerStream::set_mtp_head_fp8(mtp_head == "fp8");
-  if (attention_weights != "checkpoint" && attention_weights != "int4") {
-    DGPP_LOG_ERROR("--attention-weights must be checkpoint or int4, got '{}'", attention_weights);
+  if (attention_weights != "checkpoint" && attention_weights != "int4" &&
+      attention_weights != "glm54-split" && attention_weights != "glm54-o4" &&
+      attention_weights != "glm54-split-o4" && attention_weights != "glm54-split-o5" &&
+      attention_weights != "glm54-split-o6") {
+    DGPP_LOG_ERROR("invalid --attention-weights mode, got '{}'", attention_weights);
     return 2;
   }
   dgpp::GlmDsaLayerStream::set_attention_weights_int4(attention_weights == "int4");
@@ -4201,6 +4215,26 @@ int main(int argc, char** argv) {
         throw std::invalid_argument("engine.expert_parallel needs a world of several ranks");
       family->set_expert_parallel(true);
       DGPP_LOG_INFO("rank {}: expert-parallel routed experts enabled (engine.expert_parallel true)", rank);
+    }
+    auto* loop_family = dynamic_cast<GlmDsaFamily*>(family.get());
+    if (loop_family && loop_family->cfg.loop) {
+      if (runtime_adapters || attention_weights == "int4" || mtp_head != "checkpoint")
+        throw std::invalid_argument("unsupported GLM-5.4 projection or adapter mode");
+      if (loop_family->cfg.xy_exl3 &&
+          (bf16_weights != "checkpoint" || (attention_weights != "checkpoint" && attention_weights != "glm54-split")))
+        throw std::invalid_argument("Xylolabs requires checkpoint BF16 weights and checkpoint or glm54-split attention");
+      loop_family->cfg.split_qkv = attention_weights.starts_with("glm54-split");
+      if (attention_weights.ends_with("-o4") || attention_weights.ends_with("-o5") ||
+          attention_weights.ends_with("-o6"))
+        loop_family->cfg.output_bits = attention_weights.back() - '0';
+      if (loop_family->cfg.split_qkv && (world != 4 || !decode_graph ||
+          (collective_transport != "write" && collective_transport != "flag") ||
+          dgpp::net::configured_lane_devices().size() != 2))
+        throw std::invalid_argument("glm54-split needs TP4 graph decode on two lanes with write or flag transport");
+      if (loop_family->cfg.output_bits != 8 && world < 2)
+        throw std::invalid_argument("compact GLM attention needs resident weights");
+    } else if (attention_weights.starts_with("glm54-")) {
+      throw std::invalid_argument("GLM-5.4 projection mode requires a loop checkpoint");
     }
     if (runtime_adapters) {
       const auto* glm = dynamic_cast<GlmDsaFamily*>(family.get());
@@ -4674,7 +4708,17 @@ int main(int argc, char** argv) {
             ? std::max(0, dgpp::nemo::Model::graph_node_bound(decode_rows, graph_rows_per_request - 1) -
                               dgpp::net::kBusMaxGraphGens)
             : 0;
-    const int extra_graph_nodes = adapter_graph_nodes + route_graph_nodes + exchange_graph_nodes + nemo_graph_nodes;
+    const bool split_glm = loop_family && loop_family->cfg.split_qkv;
+    // Narrow GLM graphs fold QKV-A, attention and FFN once per visit.
+    // Wide graphs drop the QKV-A fold but may split both residual folds
+    // into reduce-scatter and gather. Leave the base headroom for drafting.
+    int glm_graph_nodes = split_glm ? loop_family->cfg.visits() : 0;
+    if (split_glm && collective_transport == "write" &&
+        dgpp::net::bus_write_two_stage(true, world, dgpp::net::configured_lane_devices().size(),
+                                       static_cast<size_t>(decode_rows) * loop_family->cfg.hidden_size))
+      glm_graph_nodes *= 2;
+    const int extra_graph_nodes = glm_graph_nodes + adapter_graph_nodes + route_graph_nodes +
+                                  exchange_graph_nodes + nemo_graph_nodes;
     const auto bus_profiling = profiling == "detailed" ? dgpp::net::BusProfiling::kDetailed
                                : profiling == "timing" ? dgpp::net::BusProfiling::kTiming
                                                        : dgpp::net::BusProfiling::kOff;
@@ -4988,7 +5032,7 @@ int main(int argc, char** argv) {
         // The bus selects two-stage reductions by message size and rails.
         const bool glimmer = dynamic_cast<const GlimmerFamily*>(family.get()) != nullptr;
         // Hy4.1 also gathers disjoint projection columns on the two-rail graph.
-        if (nemo || glimmer || dynamic_cast<const Hy41Family*>(family.get()))
+        if (split_glm || nemo || glimmer || dynamic_cast<const Hy41Family*>(family.get()))
           bus_options.write_two_stage = bus_options.write_trailer_wait && world == 4;
         if (flash)
           bus_options.write_two_stage = bus_options.write_trailer_wait && world == 4 &&

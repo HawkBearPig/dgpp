@@ -70,6 +70,8 @@ void dsa_k_layernorm(const void* k_raw, int64_t k_stride, const void* w,
 //   qkv: [rows, row_stride] bf16 (row_stride 0 = q_dim + kv_dim; the full
 //   model's rows carry the 64-wide rope key after the kv half);
 //   q_c/kv_c: [rows, dim] contiguous.
+void dsa_glm_quarter_norm(const uint16_t* qkv, uint16_t* q, uint16_t* kv, int rows,
+                          const uint16_t* qw, const uint16_t* kvw, float eps, cudaStream_t stream, bool exl = false);
 void dsa_fused_qkv_rmsnorm(const void* qkv, void* q_c, void* kv_c, int q_dim,
                            int kv_dim, int64_t rows, const void* q_w,
                            const void* kv_w, float eps, cudaStream_t stream,

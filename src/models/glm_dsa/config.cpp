@@ -92,8 +92,8 @@ std::vector<uint8_t> schedule_from_freq(int layers, int freq, int offset) {
 
 void parse_indexer_schedule(const minijson::Value& root, GlmDsaTextConfig& c) {
   const int L = c.num_hidden_layers;
-  c.index_topk_freq = optional_int(root, "index_topk_freq", 1);
-  c.index_skip_topk_offset = optional_int(root, "index_skip_topk_offset", 2);
+  c.index_topk_freq = optional_int(root, "index_topk_freq", c.loop ? 4 : 1);
+  c.index_skip_topk_offset = optional_int(root, "index_skip_topk_offset", c.loop ? 3 : 2);
   if (c.index_topk_freq < 1) reject("index_topk_freq", "must be >= 1");
   if (c.index_skip_topk_offset < 0) reject("index_skip_topk_offset", "must be >= 0");
   std::vector<uint8_t> from_freq = schedule_from_freq(L, c.index_topk_freq, c.index_skip_topk_offset);
@@ -699,11 +699,14 @@ void derive_packed_shape(const QuantRules& rules, GlmDsaTextConfig& c) {
 
 }  // namespace
 
-GlmDsaTextConfig GlmDsaTextConfig::parse(const minijson::Value& root, const std::string& dir) {
+GlmDsaTextConfig GlmDsaTextConfig::parse(const minijson::Value& outer, const std::string& dir) {
+  const bool loop = outer.is_object() && optional_string(outer, "model_type", "") == "glm_loop";
+  const auto& root = loop ? require(outer, "text_config") : outer;
   if (!root.is_object()) reject("", "root is not an object");
   GlmDsaTextConfig c;
   const std::string model_type = optional_string(root, "model_type", "glm_moe_dsa");
-  if (model_type != "glm_moe_dsa") reject("model_type", "expected glm_moe_dsa, got " + model_type);
+  c.loop = loop;
+  if (model_type != (loop ? "glm_loop_text" : "glm_moe_dsa")) reject("model_type", "expected glm_moe_dsa, got " + model_type);
   if (root.find("text_config"))
     reject("text_config", "a nested text_config is the GLM-5.3-Flash layout, not glm_moe_dsa's");
 
@@ -729,7 +732,7 @@ GlmDsaTextConfig GlmDsaTextConfig::parse(const minijson::Value& root, const std:
     if (!lt->is_array() || static_cast<int>(lt->items().size()) != c.num_hidden_layers)
       reject("layer_types", "must list every layer");
     for (const auto& item : lt->items())
-      if (!item.is_string() || item.as_string() != "deepseek_sparse_attention")
+      if (!item.is_string() || item.as_string() != (loop ? "indexed_attention" : "deepseek_sparse_attention"))
         reject("layer_types", "every layer is deepseek_sparse_attention in this family");
   }
   if (const minijson::Value* mt = root.find("mlp_layer_types"); mt && !mt->is_null()) {
@@ -855,6 +858,49 @@ GlmDsaTextConfig GlmDsaTextConfig::parse(const minijson::Value& root, const std:
   if (c.mtp_layer() >= 0 && !c.is_moe_layer(c.mtp_layer()))
     reject("num_nextn_predict_layers", "the draft layer carries the MoE (first_k_dense_replace)");
 
+  if (loop) {
+    if (require_int(root, "loop_prelude_layers") != 26 || require_int(root, "loop_layers") != 28 ||
+        require_int(root, "loop_cycles") != 2 || require_int(root, "loop_coda_layers") != 24 ||
+        require_int(root, "loop_swa_window") != 128 || c.num_hidden_layers != 78 ||
+        c.hidden_size != 6144 || c.first_k_dense_replace != 3 || c.n_routed_experts != 256 ||
+        c.moe_intermediate_size != 2048 || c.intermediate_size != 12288 || c.num_experts_per_tok != 8 ||
+        c.num_attention_heads != 64 || c.index_n_heads != 32 || c.index_topk != 2048 ||
+        c.q_lora_rank != 2048 || c.kv_lora_rank != 512 || c.qk_rope_head_dim != 64 ||
+        c.qk_nope_head_dim != 192 || c.v_head_dim != 256 || c.indexer_full != schedule_from_freq(78, 4, 3))
+      reject("text_config", "unsupported GLM loop geometry");
+    if (const auto* q = outer.find("quantization_config"); q &&
+        optional_string(*q, "quant_method", "") == "exl3") {
+      if (optional_string(*q, "codebook", "") != "mul1" || require_int(*q, "head_bits") != 8 ||
+          require_int(*q, "bits") != 3)
+        reject("quantization_config", "expected GLM loop MUL1 3-bit recipe with 8-bit head");
+      c.xy_exl3 = true;
+      // Hub revisions can replace every trellis without changing any
+      // safetensors header. Include the resolved snapshot in the image key.
+      c.xy_snapshot = 1469598103934665603ull;
+      for (unsigned char ch : dir) c.xy_snapshot = (c.xy_snapshot ^ ch) * 1099511628211ull;
+      c.num_nextn_predict_layers = 0;
+      c.packed_layer_begin = c.packed_layer_end = 78;
+      return c;
+    }
+    const auto text = read_file(dir + "/recipe.json");
+    const auto doc = minijson::parse(text);
+    const auto& recipe = doc.root;
+    if (optional_string(recipe, "format", "") != "glm54-exl3-rotated7-v1" ||
+        optional_string(recipe, "rotation", "") != "signed-H128-seed54-except-head" ||
+        optional_string(recipe, "loop_math", "") != "native" || optional_bool(recipe, "mtp", true))
+      reject("recipe", "expected GLM-5.4 mixed-seven EXL3 without MTP");
+    const auto& widths = require(recipe, "widths");
+    for (int l = 3; l < 78; ++l) {
+      const auto& experts = require(widths, std::to_string(l));
+      if (!experts.is_array() || experts.items().size() != 256) reject("widths", "expected 256 experts");
+      for (const auto& pair : experts.items())
+        if (!pair.is_array() || pair.items().size() != 2 || pair.items()[0].as_int() != 4 ||
+            pair.items()[1].as_int() != 4) reject("widths", "expected 4-bit EXL3");
+    }
+    c.num_nextn_predict_layers = 0;
+    c.packed_layer_begin = c.packed_layer_end = 78;
+    return c;
+  }
   const QuantRules rules = parse_quantization(root, c, dir);
   derive_packed_shape(rules, c);
   if (c.packed_layer_begin < c.first_k_dense_replace)
@@ -876,7 +922,8 @@ MoeConfig GlmDsaTextConfig::moe_config(int local_inter) const {
   m.inter = local_inter;
   m.n_experts = n_routed_experts;
   m.top_k = num_experts_per_tok;
-  m.n_shared_experts = n_shared_experts;
+  m.n_shared_experts = loop ? 0 : n_shared_experts;  // mixed-seven shared MLP runs separately
+  m.exl3_experts = loop;
   m.routed_scaling_factor = routed_scaling_factor;
   m.norm_topk_prob = norm_topk_prob;
   m.swiglu_limit = std::numeric_limits<float>::infinity();  // GlmMoeDsaMLP: no clamps

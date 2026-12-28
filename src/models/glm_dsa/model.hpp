@@ -61,11 +61,14 @@
 #include "engine/session_model.hpp"
 #include "kernels/bf12_companions.hpp"
 #include "kernels/draft_head.hpp"
+#include "models/dflash2/drafter.hpp"
 #include "kernels/gemm.hpp"
 #include "kernels/spec_step.hpp"
 #include "kernels/l2_prefetch.hpp"
+#include "kernels/glm_expert_prefetch.hpp"
 #include "kernels/latent_format.hpp"
 #include "models/dsa_geometry.hpp"
+#include "kernels/glm_projection.hpp"
 #include "models/dsa_layer.hpp"
 #include "models/dsa_state.hpp"
 #include "models/moe_layer.hpp"
@@ -106,6 +109,40 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
               int max_requests = 1, bool mtp = false, int decode_rows = 0,
               LatentFormat latent_format = LatentFormat::kBf16, bool serving_logits = false);
   ~GlmDsaModel();
+
+  static void set_dflash_options(bool verify_graph, bool draft_batch, int depth) {
+    dflash_verify_graph_ = verify_graph;
+    dflash_draft_batch_ = draft_batch;
+    dflash_depth_ = depth;
+  }
+  static bool dflash_verify_graph() { return dflash_verify_graph_; }
+  static bool dflash_draft_batch() { return dflash_draft_batch_; }
+  static int dflash_depth() { return dflash_depth_; }
+  bool dflash2_enabled() const { return dflash2_; }
+  int dflash2_drafts() const { return dflash2_ ? df_.drafts() : 0; }
+  int preferred_verify_rows() const { return cfg_.loop ? kGlmProjectionRows : max_decode_rows(); }
+  int block_draft_rows() const { return dflash2_ ? df_.query_rows() : 0; }
+  bool dflash2_draft(int req, int64_t bonus, std::vector<int32_t>* drafts);
+  void dflash2_draft_batch(const std::vector<int>& reqs,
+                           const std::vector<int64_t>& bonuses,
+                           std::vector<std::vector<int32_t>>* drafts);
+  int dflash2_batch_slots() const { return df_.batch_slots(); }
+  bool dflash_graph_verify_available() const {
+    return dflash2_ && max_decode_rows() >= block_draft_rows();
+  }
+  void session_graph_settle(int req, int accepted, int rows = 0);
+  void session_graph_capture_block_draft(int req, const PickVerdict* verdict);
+  void session_graph_capture_block_draft_batch(const PickVerdict* verdicts, int requests);
+  const int32_t* block_drafts_host(int req) const { return df_.drafts_host(req); }
+  int block_candidates() const { return df_.cfg().selector_top_k; }
+  const int32_t* block_candidates_host(int req) const { return df_.candidates_host(req); }
+  void dflash2_arm_proposals(const SampleSpec* specs, DraftProposal* proposals,
+                             DraftProposal* proposals_host, int stride) {
+    df_.arm_proposals(specs, proposals, proposals_host, stride);
+  }
+  bool dflash2_proposals_armed() const { return df_.proposals_armed(); }
+  const float* dflash2_confidence() const { return df_.confidence(); }
+  int64_t dflash2_context_reach() const { return df_.context_reach(); }
   GlmDsaModel(const GlmDsaModel&) = delete;
   GlmDsaModel& operator=(const GlmDsaModel&) = delete;
 
@@ -155,10 +192,9 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
 
   static constexpr int prefill_chunk_tokens() { return kPrefillChunkTokens; }
   static constexpr int kv_block_tokens_static() { return kBlockTokens; }
-  // The decode batch's cap (plan D9): sixteen rows since 2026-09-13 (eight
-  // slots at MTP depth 1, five at depth 2); the fused select launches
-  // them in groups of eight, the pick kernels verdict sixteen requests.
-  static constexpr int decode_rows_cap() { return 32; }  // 16 until 2026-10-13: eight slots x depth 3
+  // Keep one complete draft block per live slot even when the
+  // verification graph consumes a shorter prefix of each block.
+  static constexpr int decode_rows_cap() { return DsaLayer::kMaxDecodeRows; }
   // The same number for a shape that is not built yet (the memory plan).
   static size_t session_snapshot_bytes(const GlmDsaTextConfig& cfg, int tp_world, bool mtp);
   using Base::session_snapshot_bytes;
@@ -219,7 +255,7 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
   static MoeWeights moe_view(const GlmDsaMoeResident& m, bool hadamard32, bool int8_activations = false);
   int moe_ordinal(int layer) const { return layer - cfg_.first_k_dense_replace; }
   int table_slots() const;
-  int pool_layers() const { return cfg_.num_hidden_layers + (mtp_ ? 1 : 0); }
+  int pool_layers() const { return cfg_.visits() + (mtp_ ? 1 : 0); }
   static std::vector<int> index_ordinals(const GlmDsaTextConfig& cfg, bool mtp);
   // The layer's two blocks over `resid` (the residual, updated in place):
   // the attention block and the MLP/MoE block with their folds.
@@ -279,6 +315,13 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
   // head at construction under engine.draft_head; answers a decode draft's
   // head call with the masked row or declines (the exact head runs).
   DraftHead draft_head_;
+  DFlash2Drafter df_;
+  bool dflash2_ = false;
+  inline static bool dflash_verify_graph_ = true, dflash_draft_batch_ = true;
+  inline static int dflash_depth_ = 0;
+  DFlash2CaptureCtx df_capture_ctx() const;
+  void init_dflash();
+  uint16_t* df_cache_ = nullptr;
   HeadMatrix draft_head_matrix() const;
   // The bf16 decode weights' 12-bit companions (kernels/bf12_companions.hpp),
   // their planned bytes, and the rows of the walk in flight (the prefetch
@@ -323,21 +366,37 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
   uint16_t* x_ = nullptr;      // [M, H] the normed block input
   uint16_t* y_ = nullptr;      // [M, H] the block output (the fold's fallback)
   // The BF16 dense MLP's scratch [M, I/W] (the first layers).
+  void xy_logits(const uint16_t* x, float* y, int rows);
+  uint16_t* xy_draft_table_ = nullptr;
+  float* xy_head_rows_ = nullptr;
+  size_t xy_ws_bytes_ = 0;
+  uint16_t* rotated_workspace_ = nullptr;
+  uint16_t* loop_start_ = nullptr;
+  float* routed_out_ = nullptr;
+  float* loop_beta_ = nullptr;
+  int32_t* loop_lists_ = nullptr;
+  int32_t* loop_tables_ = nullptr;
   uint16_t* dense_g_ = nullptr;
   uint16_t* dense_u_ = nullptr;
   uint16_t* dense_act_ = nullptr;
   // The prefill walk's route traces: one pinned staging slot per MoE layer
   // ([moe layers + draft][M][top_k]), materialized after the walk's final
   // sync.
+  // Opt-in rank-zero, single-request DFlash2 diagnostic.
+  float* h_verify_conf_ = nullptr;
+  std::string verify_trace_path_;
   int32_t* h_route_ids_ = nullptr;
   float* h_route_weights_ = nullptr;
 
   // The L2 weight prefetcher (the boundary windows, bit-identical on or
   // off; engine.l2_prefetch false A/Bs).
+  GlmExpertHints* loop_hints_ = nullptr;
+  int expert_prefetch_count_ = 0;
+  bool expert_prefetch_early_ = false;
   WeightPrefetcher prefetch_;
   size_t prefetch_window_bytes_ = 0;
   void prefetch_ffn_side(const GlmDsaLayerResident& r);
-  void prefetch_attention_side(int layer);
+  void prefetch_attention_side(int layer, bool split = false);
   void prefetch_head();
   void prefetch_packed(const PackedMatrix& m);
 

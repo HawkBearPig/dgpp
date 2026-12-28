@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
                       l, r.moe ? "moe" : "dense", r.attn.packed() ? ", packed" : ", bf16",
                       r.attn.owns_indexer() ? ", indexer" : "", r.enorm ? ", draft" : "", r.bytes / kGiB, s,
                       (stream.source_bytes_read() - before) / kGiB, r.attn.local_heads,
-                      r.moe ? std::format("experts {} x inter {} (shared {})", r.moe_w.experts.size() / 3, r.moe_w.local_inter, r.moe_w.local_shared_inter)
+                      r.moe ? std::format("experts {} x inter {} (shared {})", (r.moe_w.experts.size() + r.moe_w.exl3.size()) / 3, r.moe_w.local_inter, r.moe_w.local_shared_inter)
                             : std::format("dense inter {}", r.dense.local_inter));
       if (!streaming) continue;
       stream.release_layer();

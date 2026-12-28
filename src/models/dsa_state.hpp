@@ -134,6 +134,8 @@ class DsaStatePool {
   int32_t acquire_pinned_block();
   // Copies every layer's cache rows of physical block `src` into `dst`
   // (latent rows, index pools and their scales), stream-ordered.
+  // Borrow the block drafter's K/V planes for prefix copies and offload.
+  void add_draft_plane(CachePlane plane) { draft_planes_.push_back(plane); }
   void copy_block_contents(int32_t src, int32_t dst, cudaStream_t stream);
   // The request's logical->physical row (host mirror; request_blocks()
   // entries are meaningful).
@@ -187,6 +189,7 @@ class DsaStatePool {
   uint8_t* index_k_base_ = nullptr;
   float* index_scale_base_ = nullptr;
   uint8_t* tail_base_ = nullptr;
+  std::vector<CachePlane> draft_planes_;
   int32_t* block_tables_ = nullptr;
 
   // Host-side allocator state (the only mutable host state; the caches

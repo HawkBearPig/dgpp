@@ -121,6 +121,7 @@ __global__ void rmsnorm_kernel(const InT* __restrict__ x, const uint16_t* __rest
 // One warp per (row, head), four elements per lane. The rope pairs (d,
 // d+half): lanes 0..31 cover elements d, d+32, d+64, d+96 (j = 0..3);
 // element d < half pairs with d+half, i.e. register j pairs with j+2.
+template <int Width>
 __global__ void norm_rope_kernel(const uint16_t* __restrict__ x, int64_t x_stride,
                                  const uint16_t* __restrict__ w, const int64_t* __restrict__ pos,
                                  const float* __restrict__ inv_freq, uint16_t* __restrict__ out,
@@ -136,26 +137,26 @@ __global__ void norm_rope_kernel(const uint16_t* __restrict__ x, int64_t x_strid
   float e[4];
   float ssq = 0.0f;
 #pragma unroll
-  for (int j = 0; j < 4; ++j) {
+  for (int j = 0; j < Width; ++j) {
     e[j] = bf16_bits_to_float(xr[lane + 32 * j]);
     ssq += e[j] * e[j];
   }
   const float rstd = rsqrtf(warp_sum(ssq) / static_cast<float>(dim) + eps);
 #pragma unroll
-  for (int j = 0; j < 4; ++j)
+  for (int j = 0; j < Width; ++j)
     e[j] = bf16_bits_to_float(
         float_to_bf16_bits(e[j] * rstd * bf16_bits_to_float(w[lane + 32 * j])));
 #pragma unroll
-  for (int j = 0; j < 2; ++j) {
+  for (int j = 0; j < Width / 2; ++j) {
     const int d = lane + 32 * j;  // d < half
     const float angle = static_cast<float>(p) * inv_freq[d];
     const float c = bf16_bits_to_float(float_to_bf16_bits(std::cos(angle)));
     const float s = bf16_bits_to_float(float_to_bf16_bits(std::sin(angle)));
-    const float x1 = -e[j + 2];  // rotate_half: -x[d + half]
+    const float x1 = -e[j + Width / 2];  // rotate_half: -x[d + half]
     orow[d] = float_to_bf16_bits(bf16_bits_to_float(float_to_bf16_bits(e[j] * c)) +
                                  bf16_bits_to_float(float_to_bf16_bits(x1 * s)));
     orow[d + half] =
-        float_to_bf16_bits(bf16_bits_to_float(float_to_bf16_bits(e[j + 2] * c)) +
+        float_to_bf16_bits(bf16_bits_to_float(float_to_bf16_bits(e[j + Width / 2] * c)) +
                            bf16_bits_to_float(float_to_bf16_bits(e[j] * s)));
   }
 }
@@ -254,7 +255,7 @@ __global__ void block_attn_kernel(const uint16_t* __restrict__ q, int64_t q_stri
 // [(row * heads + head) * kSplits + s][dim + 2]; the combine pass merges.
 constexpr int kBlockAttnSplits = 32;
 
-template <bool Fp32P>
+template <bool Fp32P, int Width = 4>
 __global__ void block_attn_split_kernel(
     const uint16_t* __restrict__ q, int64_t q_stride, const uint16_t* __restrict__ k_cache,
     const uint16_t* __restrict__ v_cache, const int32_t* __restrict__ block_table, int block_tokens,
@@ -290,11 +291,11 @@ __global__ void block_attn_split_kernel(
   const bool last = split == kBlockAttnSplits - 1;
   for (int hh = warp; hh < hpq; hh += nwarp) {
     const int head = kvh * hpq + hh;
-    const int d0 = lane * 4;
+    const int d0 = lane * Width;
     float* part = partials + (static_cast<size_t>(row * heads + head) * kBlockAttnSplits + split) * (dim + 2);
     if (p < 0 || p0 < 0) {
 #pragma unroll
-      for (int j = 0; j < 4; ++j) part[d0 + j] = 0.0f;
+      for (int j = 0; j < Width; ++j) part[d0 + j] = 0.0f;
       if (lane == 0) {
         part[dim] = -INFINITY;
         part[dim + 1] = 0.0f;
@@ -303,11 +304,11 @@ __global__ void block_attn_split_kernel(
     }
     float qv[4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j)
+    for (int j = 0; j < Width; ++j)
       qv[j] = bf16_bits_to_float(q[row * q_stride + static_cast<int64_t>(head) * dim + d0 + j]) * scale;
     float m = -INFINITY, l = 0.0f, acc[4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) acc[j] = 0.0f;
+    for (int j = 0; j < Width; ++j) acc[j] = 0.0f;
     for (int span = 0; span < 2; ++span) {
       if (span == 1 && !last) break;
       const int64_t a = span == 0 ? s0 : blk_lo;
@@ -317,7 +318,7 @@ __global__ void block_attn_split_kernel(
         const int64_t kbase = (slot * kv_heads + kvh) * dim;
         float dot = 0.0f;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) dot += qv[j] * bf16_bits_to_float(k_cache[kbase + d0 + j]);
+        for (int j = 0; j < Width; ++j) dot += qv[j] * bf16_bits_to_float(k_cache[kbase + d0 + j]);
         dot = warp_sum(dot);
         const float m_new = dot > m ? dot : m;
         const float correction = m == -INFINITY ? 0.0f : std::exp(m - m_new);
@@ -325,12 +326,12 @@ __global__ void block_attn_split_kernel(
         const float pb = Fp32P ? pf : bf16_bits_to_float(float_to_bf16_bits(pf));
         l = l * correction + pf;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) acc[j] = acc[j] * correction + pb * bf16_bits_to_float(v_cache[kbase + d0 + j]);
+        for (int j = 0; j < Width; ++j) acc[j] = acc[j] * correction + pb * bf16_bits_to_float(v_cache[kbase + d0 + j]);
         m = m_new;
       }
     }
 #pragma unroll
-    for (int j = 0; j < 4; ++j) part[d0 + j] = acc[j];
+    for (int j = 0; j < Width; ++j) part[d0 + j] = acc[j];
     if (lane == 0) {
       part[dim] = m;
       part[dim + 1] = l;
@@ -515,6 +516,7 @@ __global__ void block_attn_split_rows_kernel(
 // and its m and l again in the merge, and computed the weight itself — the
 // same arithmetic in the same order, so the outputs are bitwise).
 static_assert(kBlockAttnSplits == 32, "block_attn_combine_kernel: one lane per split");
+template <int Width = 4>
 __global__ void block_attn_combine_kernel(const float* __restrict__ partials, int heads, int dim,
                                           uint16_t* __restrict__ out) {
   dgpp_pdl_wait();
@@ -528,7 +530,7 @@ __global__ void block_attn_combine_kernel(const float* __restrict__ partials, in
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o));
   const float w_lane = (M != -INFINITY && m_lane != -INFINITY) ? std::exp(m_lane - M) : 0.0f;
-  const int d0 = lane * 4;
+  const int d0 = lane * Width;
   float l = 0.0f, acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
   if (M != -INFINITY) {
     for (int s = 0; s < kBlockAttnSplits; ++s) {
@@ -539,12 +541,12 @@ __global__ void block_attn_combine_kernel(const float* __restrict__ partials, in
       const float* part = base + s * (dim + 2);
       l += ls * w;
 #pragma unroll
-      for (int j = 0; j < 4; ++j) acc[j] += part[d0 + j] * w;
+      for (int j = 0; j < Width; ++j) acc[j] += part[d0 + j] * w;
     }
   }
   const float inv = l > 0.0f ? 1.0f / l : 0.0f;
 #pragma unroll
-  for (int j = 0; j < 4; ++j) out[(row * heads + head) * dim + d0 + j] = float_to_bf16_bits(acc[j] * inv);
+  for (int j = 0; j < Width; ++j) out[(row * heads + head) * dim + d0 + j] = float_to_bf16_bits(acc[j] * inv);
 }
 
 // ---- the candidate top-K --------------------------------------------------------
@@ -1230,9 +1232,13 @@ void dflash2_norm_rope_bf16(const uint16_t* x, int64_t x_row_stride, const uint1
                             int64_t out_row_stride, int rows, int heads, int dim, float eps,
                             cudaStream_t stream) {
   if (rows <= 0) return;
-  if (dim != 128) throw std::invalid_argument("dflash2_norm_rope: dim must be 128");
+  if (dim != 128 && dim != 64) throw std::invalid_argument("dflash2_norm_rope: dim must be 64 or 128");
   const dim3 grid(static_cast<unsigned>(rows), heads);
-  norm_rope_kernel<<<grid, 32, 0, stream>>>(x, x_row_stride, w, pos, inv_freq, out, out_row_stride,
+  if (dim == 64)
+    norm_rope_kernel<2><<<grid, 32, 0, stream>>>(x, x_row_stride, w, pos, inv_freq, out, out_row_stride,
+                                                dim, dim / 2, eps);
+  else
+    norm_rope_kernel<4><<<grid, 32, 0, stream>>>(x, x_row_stride, w, pos, inv_freq, out, out_row_stride,
                                             dim, dim / 2, eps);
   DGPP_CUDA_OK(cudaGetLastError());
 }
@@ -1266,8 +1272,8 @@ void check_block_attn_split(const char* who, int rows, int heads, int kv_heads, 
   const std::string w = who;
   if (block_window && block_causal)
     throw std::invalid_argument(w + ": a block window spans the whole block, a causal row does not");
-  if (dim != 128 || heads % kv_heads || heads / kv_heads > 16)
-    throw std::invalid_argument(w + ": dim must be 128 and heads/kv_heads in [1, 16]");
+  if ((dim != 128 && dim != 64) || kv_heads <= 0 || heads % kv_heads || heads / kv_heads > 16)
+    throw std::invalid_argument(w + ": dim must be 64 or 128 and heads/kv_heads in [1, 16]");
   if (block_rows < 1 || rows % block_rows != 0) throw std::invalid_argument(w + ": rows must be whole blocks");
   if (partials == nullptr) throw std::invalid_argument(w + ": null partials");
 }
@@ -1280,6 +1286,12 @@ void dflash2_block_attn_split(const uint16_t* q, int64_t q_row_stride, const uin
                               float scale, float* partials, uint16_t* out, cudaStream_t stream,
                               bool fp32_p, bool block_window, bool block_causal) {
   if (rows <= 0) return;
+  if (dim == 64) {
+    dflash2_block_attn_split_by_row(q, q_row_stride, k_cache, v_cache, block_table, block_tokens,
+                                  blocks_per_request, block_rows, window, pos, rows, heads, kv_heads,
+                                  dim, scale, partials, out, stream, fp32_p, block_window, block_causal);
+    return;
+  }
   check_block_attn_split("dflash2_block_attn_split", rows, heads, kv_heads, dim, block_rows, partials, block_window,
                          block_causal);
   const int hpq = heads / kv_heads;
@@ -1298,7 +1310,7 @@ void dflash2_block_attn_split(const uint16_t* q, int64_t q_row_stride, const uin
         scale, partials, heads, kv_heads, dim, block_window, block_causal, groups, pair_warps);
   DGPP_CUDA_OK(cudaGetLastError());
   const dim3 cgrid(rows, heads);
-  block_attn_combine_kernel<<<cgrid, 32, 0, stream>>>(partials, heads, dim, out);
+  block_attn_combine_kernel<4><<<cgrid, 32, 0, stream>>>(partials, heads, dim, out);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -1312,19 +1324,23 @@ void dflash2_block_attn_split_by_row(const uint16_t* q, int64_t q_row_stride, co
   check_block_attn_split("dflash2_block_attn_split_by_row", rows, heads, kv_heads, dim, block_rows, partials,
                          block_window, block_causal);
   const int hpq = heads / kv_heads;
-  const dim3 grid(rows, kv_heads, kBlockAttnSplits);
-  if (fp32_p)
-    block_attn_split_kernel<true><<<grid, 32 * hpq, 0, stream>>>(
-        q, q_row_stride, k_cache, v_cache, block_table, block_tokens, blocks_per_request,
-        block_rows, window, pos, scale, partials, heads, kv_heads, dim, block_window, block_causal);
-  else
-    block_attn_split_kernel<false><<<grid, 32 * hpq, 0, stream>>>(
-        q, q_row_stride, k_cache, v_cache, block_table, block_tokens, blocks_per_request,
-        block_rows, window, pos, scale, partials, heads, kv_heads, dim, block_window, block_causal);
-  DGPP_CUDA_OK(cudaGetLastError());
-  const dim3 cgrid(rows, heads);
-  block_attn_combine_kernel<<<cgrid, 32, 0, stream>>>(partials, heads, dim, out);
-  DGPP_CUDA_OK(cudaGetLastError());
+  const auto launch = [&]<int Width>() {
+    const dim3 grid(rows, kv_heads, kBlockAttnSplits);
+    if (fp32_p)
+      block_attn_split_kernel<true, Width><<<grid, 32 * hpq, 0, stream>>>(
+          q, q_row_stride, k_cache, v_cache, block_table, block_tokens, blocks_per_request,
+          block_rows, window, pos, scale, partials, heads, kv_heads, dim, block_window, block_causal);
+    else
+      block_attn_split_kernel<false, Width><<<grid, 32 * hpq, 0, stream>>>(
+          q, q_row_stride, k_cache, v_cache, block_table, block_tokens, blocks_per_request,
+          block_rows, window, pos, scale, partials, heads, kv_heads, dim, block_window, block_causal);
+    DGPP_CUDA_OK(cudaGetLastError());
+    const dim3 cgrid(rows, heads);
+    block_attn_combine_kernel<Width><<<cgrid, 32, 0, stream>>>(partials, heads, dim, out);
+    DGPP_CUDA_OK(cudaGetLastError());
+  };
+  if (dim == 64) launch.template operator()<2>();
+  else launch.template operator()<4>();
 }
 
 size_t dflash2_topk_ws_bytes(int64_t vocab, int rows, int k) {

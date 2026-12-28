@@ -11,6 +11,8 @@
 #include "common/cuda_check.hpp"
 #include "common/log.hpp"
 #include "loaders/fp8_quant.hpp"
+#include "loaders/exl3_build.hpp"
+#include "models/glm_dsa/projection.hpp"
 #include "loaders/packq_quant.hpp"
 
 namespace dgpp {
@@ -43,6 +45,38 @@ bool is_replicated(const GlmDsaExpectedTensor& e) {
       return false;
   }
   return false;
+}
+
+// Inverse of projection_codec.py. Each aligned TP slice consists of whole
+// 128-column groups. The integer Walsh transform is exact in int16.
+void decode_projection(uint16_t* dst, const TensorInfo& planes, const TensorInfo& scales,
+                       int row0, int rows, int col0, int cols, bool rotate) {
+  const int bits = planes.shape[2], groups = planes.shape[1];
+  const auto* p = static_cast<const uint8_t*>(planes.data);
+  const auto* s = static_cast<const uint16_t*>(scales.data);
+  constexpr uint32_t signs[] = {0x2e02373b, 0x1ddbace6, 0x2e0c9db9, 0x13af4e02};
+  for (int i = 0; i < rows; ++i)
+    for (int g = 0; g < cols / 128; ++g) {
+      const size_t j = size_t(i + row0) * groups + g + col0 / 128;
+      alignas(64) int16_t a[128];
+      for (int c = 0; c < 128; ++c) a[c] = 1 - (1 << (bits - 1));
+      for (int b = 0; b < bits; ++b)
+        for (int c = 0; c < 128; ++c)
+          a[c] += ((p[(j * bits + b) * 16 + c / 8] >> (c % 8)) & 1) << b;
+      if (rotate)
+        for (int stride = 1; stride < 128; stride *= 2)
+          for (int off = 0; off < 128; off += stride * 2)
+            for (int q = off; q < off + stride; ++q) {
+              const int x = a[q], y = a[q + stride];
+              a[q] = x + y;
+              a[q + stride] = x - y;
+            }
+      const float scale = fp16_bits_to_float(s[j]) * (rotate ? 0.08838834764831845f : 1.f);
+      for (int c = 0; c < 128; ++c) {
+        const bool neg = rotate && ((signs[c / 32] >> (c % 32)) & 1);
+        *dst++ = float_to_bf16_bits((neg ? -a[c] : a[c]) * scale);
+      }
+    }
 }
 
 }  // namespace
@@ -342,6 +376,86 @@ struct GlmDsaLoaderFamily::Builder : WeightBuilder<GlmDsaExpectedTensor> {
     return q;
   }
 
+  uint16_t* from_half(const std::string& name, int start = 0, int rows = 0) {
+    const auto& e = expected(name);
+    if (e.dtype != DType::F16) fail("expected FP16 " + name);
+    if (!rows) rows = e.shape[0];
+    check_range(name, start, rows, e.shape[0]);
+    const size_t stride = e.shape.size() == 1 ? 1 : e.shape[1];
+    auto* dst = static_cast<uint16_t*>(bump.alloc(rows * stride * 2));
+    if (copy) {
+      const auto& t = source(name);
+      auto* host = bump.host(dst);
+      auto* src = static_cast<const uint16_t*>(t.data) + start * stride;
+      for (size_t i = 0; i < rows * stride; ++i)
+        host[i] = float_to_bf16_bits(fp16_bits_to_float(src[i]));
+      consumed(t);
+    }
+    note_read(e, rows * stride * 2);
+    return dst;
+  }
+
+  GlmProjection allocate_rotated(int n, int k, int bits) {
+    GlmProjection w{nullptr, nullptr, n, k, bits};
+    w.codes = static_cast<uint8_t*>(bump.alloc(w.code_bytes()));
+    w.scales = static_cast<uint16_t*>(bump.alloc(w.scale_bytes()));
+    return w;
+  }
+
+  void fill_rotated(const GlmProjection& w, const std::string& key, int row, int col,
+                    int count, int dst = 0) {
+    const auto& p = expected(key + ".weight.planes");
+    const auto& s = expected(key + ".weight.scale");
+    check_range(key, row, count, p.shape[0]);
+    check_range(key, col, w.cols, p.shape[1] * 128);
+    check_range(key, dst, count, w.rows);
+    if ((col | w.cols) % 128 || w.bits != p.shape[2]) fail("invalid rotated projection geometry");
+    if (copy) {
+      const auto& planes = source(p.name);
+      const auto& scales = source(s.name);
+      auto* codes = bump.host(const_cast<uint8_t*>(w.codes));
+      auto* scale = bump.host(const_cast<uint16_t*>(w.scales));
+      for (int r = 0; r < count; ++r) {
+        const size_t g = size_t(r + row) * p.shape[1] + col / 128;
+        glm_pack_groups(codes + size_t(r + dst) * w.cols,
+                        static_cast<const uint8_t*>(planes.data) + g * w.bits * 16, w.cols / 128, w.bits);
+        std::memcpy(scale + size_t(r + dst) * (w.cols / 128),
+                    static_cast<const uint16_t*>(scales.data) + g, w.cols / 64);
+      }
+      consumed(planes);
+      consumed(scales);
+    }
+    note_read(p, size_t(count) * w.cols / 8 * w.bits);
+    note_read(s, size_t(count) * w.cols / 64);
+  }
+
+  GlmProjection rotated(const std::string& key, int row, int n, int col, int k) {
+    auto w = allocate_rotated(n, k, expected(key + ".weight.planes").shape[2]);
+    fill_rotated(w, key, row, col, n);
+    return w;
+  }
+
+  uint16_t* projection(const std::string& key, int row0 = 0, int n = 0, int col0 = 0, int k = 0) {
+    const auto& p = expected(key + ".weight.planes");
+    const auto& s = expected(key + ".weight.scale");
+    if (!n) n = p.shape[0];
+    if (!k) k = p.shape[1] * 128;
+    check_range(key, row0, n, p.shape[0]);
+    check_range(key, col0, k, p.shape[1] * 128);
+    if ((col0 | k) % 128) fail("unaligned projection slice");
+    auto* target = static_cast<uint16_t*>(grant_bf16(n, k, key.find(".indexer.") != std::string::npos));
+    if (copy) {
+      const auto& planes = source(p.name);
+      const auto& scales = source(s.name);
+      decode_projection(bump.host(target), planes, scales, row0, n, col0, k, true);
+      consumed(planes);
+      consumed(scales);
+    }
+    note_read(p, size_t(n) * k / 8 * p.shape[2]);
+    note_read(s, size_t(n) * k / 64);
+    return target;
+  }
+
   // ---- the classes ---------------------------------------------------------
   void build_attention(const std::string& p, int layer) {
     GlmDsaAttnResident& a = out.attn;
@@ -355,7 +469,21 @@ struct GlmDsaLoaderFamily::Builder : WeightBuilder<GlmDsaExpectedTensor> {
     const int64_t o0 = static_cast<int64_t>(geo.head_begin) * v, on = static_cast<int64_t>(geo.local_heads) * v;
     a.q_aln = load_bf16(p + "q_a_layernorm.weight");
     a.kv_aln = load_bf16(p + "kv_a_layernorm.weight");
-    if (cfg.attention_bits_of(layer) != 0) {
+    if (cfg.xy_exl3) {
+      a.q_a_exl = exl3_load(*this, p + "q_a_proj");
+      a.kv_a_exl = exl3_load(*this, p + "kv_a_proj_with_mqa");
+      a.qb_exl = exl3_load_rows(*this, p + "q_b_proj", qb0, qbn);
+      a.out_exl = exl3_load_cols(*this, p + "o_proj", o0, on);
+      a.kv_b = from_half(p + "kv_b_proj.weight", kb0, kbn);
+    } else if (cfg.loop) {
+      const int q = cfg.q_lora_rank, h = cfg.hidden_size;
+      a.qkv_rot = allocate_rotated(q + cfg.kv_lora_rank + rope, h, 7);
+      fill_rotated(a.qkv_rot, p + "q_a_proj", 0, 0, q);
+      fill_rotated(a.qkv_rot, p + "kv_a_proj_with_mqa", 0, 0, cfg.kv_lora_rank + rope, q);
+      a.qb_rot = rotated(p + "q_b_proj", qb0, qbn, 0, q);
+      a.kv_b = projection(p + "kv_b_proj", kb0, kbn);
+      a.out_rot = rotated(p + "o_proj", 0, h, o0, on);
+    } else if (cfg.attention_bits_of(layer) != 0) {
       // engine.attention_weights = int4: q_a/kv_a, q_b and o_proj re-encoded
       // at 4 bits g64 from the checkpoint's int8 rows (kv_b keeps the int8:
       // it is read through the absorbed-attention kernels, not the packed
@@ -374,18 +502,38 @@ struct GlmDsaLoaderFamily::Builder : WeightBuilder<GlmDsaExpectedTensor> {
     }
     if (cfg.owns_indexer(layer)) {
       const std::string ip = p + "indexer.";
-      a.wq_b = load_bf16(ip + "wq_b.weight", /*packable=*/true);
-      a.wk = load_bf16(ip + "wk.weight", /*packable=*/true);
-      a.wp = load_bf16(ip + "weights_proj.weight", /*packable=*/true);
+      if (cfg.xy_exl3) {
+        a.index_exl = exl3_load(*this, ip + "wq_b");
+        a.wk = from_half(ip + "wk.weight");
+        a.wp = from_half(ip + "weights_proj.weight");
+        a.k_norm_w = from_half(ip + "k_norm.weight");
+        a.k_norm_b = from_half(ip + "k_norm.bias");
+        return;
+      }
+      a.wq_b = cfg.loop ? projection(ip + "wq_b") : load_bf16(ip + "wq_b.weight", /*packable=*/true);
+      a.wk = cfg.loop ? projection(ip + "wk") : load_bf16(ip + "wk.weight", /*packable=*/true);
+      a.wp = cfg.loop ? projection(ip + "weights_proj") : load_bf16(ip + "weights_proj.weight", /*packable=*/true);
       a.k_norm_w = load_bf16(ip + "k_norm.weight");
       a.k_norm_b = load_bf16(ip + "k_norm.bias");
     }
   }
 
   void build_dense(const std::string& p) {
-    const int64_t I = geo.local_dense_inter, r = rank;
+    const int64_t I = out.moe ? geo.local_shared_inter : geo.local_dense_inter, r = rank;
     GlmDsaDenseMlpResident& m = out.dense;
     m.local_inter = I;
+    if (cfg.xy_exl3) {
+      m.gate_exl = exl3_load_rows(*this, p + "gate_proj", r * I, I);
+      m.up_exl = exl3_load_rows(*this, p + "up_proj", r * I, I);
+      m.down_exl = exl3_load_cols(*this, p + "down_proj", r * I, I);
+      return;
+    }
+    if (cfg.loop) {
+      m.gate_rot = rotated(p + "gate_proj", r * I, I, 0, cfg.hidden_size);
+      m.up_rot = rotated(p + "up_proj", r * I, I, 0, cfg.hidden_size);
+      m.down_rot = rotated(p + "down_proj", 0, cfg.hidden_size, r * I, I);
+      return;
+    }
     m.gate = load_bf16_rows(p + "gate_proj.weight", r * I, I, /*packable=*/true);
     m.up = load_bf16_rows(p + "up_proj.weight", r * I, I, /*packable=*/true);
     m.down = load_bf16_cols(p + "down_proj.weight", r * I, I, /*packable=*/true);
@@ -393,12 +541,37 @@ struct GlmDsaLoaderFamily::Builder : WeightBuilder<GlmDsaExpectedTensor> {
 
   void build_moe(const std::string& p, int layer, bool draft) {
     GlmDsaMoeResident& m = out.moe_w;
-    m.router = load_bf16(p + "gate.weight");
+    m.router = cfg.xy_exl3 ? from_half(p + "gate.weight") : load_bf16(p + "gate.weight");
     m.router_bias = load_f32(p + "gate.e_score_correction_bias");
     const int64_t I = geo.local_inter, S = geo.local_shared_inter, r = rank;
     m.local_inter = I;
     m.local_shared_inter = S;
     const int E = cfg.n_routed_experts;
+    if (cfg.loop) {
+      m.exl3.reserve(E * 3);
+      for (int e = 0; e < E; ++e) {
+        const auto key = p + "experts." + std::to_string(e);
+        if (cfg.xy_exl3) {
+          m.exl3.push_back(exl3_load_rows(*this, key + ".gate_proj", r * I, I));
+          m.exl3.push_back(exl3_load_rows(*this, key + ".up_proj", r * I, I));
+          m.exl3.push_back(exl3_load_cols(*this, key + ".down_proj", r * I, I));
+          continue;
+        }
+        // Read the interleaved TP slices in one pass. Two separate row
+        // loads would discard and refault the entire gate_up mapping.
+        auto gu = exl3_load_ranges(*this, key + ".gate_up",
+                                   {{r * I, I}, {cfg.moe_intermediate_size + r * I, I}}, {{0, cfg.hidden_size}});
+        if (bump.counting) {
+          m.exl3.resize(m.exl3.size() + 2);
+        } else {
+          m.exl3.push_back(exl3_rows_view(gu, 0, I));
+          m.exl3.push_back(exl3_rows_view(gu, I, I));
+        }
+        m.exl3.push_back(exl3_load_cols(*this, key + ".down", r * I, I));
+      }
+      build_dense(p + "shared_experts.");
+      return;
+    }
     // The draft's BF16 experts take the packed layers' widths (routed at
     // expert_bits, the shared expert at int8).
     const int eb = draft ? cfg.expert_bits : cfg.expert_bits_of(layer);
@@ -528,9 +701,14 @@ size_t GlmDsaLoaderFamily::globals_bytes(const GlmDsaTextConfig& cfg, int rank, 
                                          LoaderHeadSharding head) {
   const size_t H = static_cast<size_t>(cfg.hidden_size);
   const GlmDsaLocalGeometry geo = GlmDsaLocalGeometry::from_config(cfg, rank, world, head);
-  size_t b = 0;
+  size_t b = cfg.loop ? 2 * (align_up_256(H * 2) + 256) : 0;
   b += align_up_256(static_cast<size_t>(geo.embed_vocab_count) * H * 2);  // embed (the whole table or this rank's rows)
   b += align_up_256(H * 2);                                               // final norm
+  if (cfg.xy_exl3) {
+    // The TP4 boundary bisects a 128-output rotation on odd ranks.
+    const size_t n = (geo.lm_vocab_count + geo.lm_vocab_begin % 128 + 127) / 128 * 128;
+    return b + align_up_256(n * H) + align_up_256(H * 2) + align_up_256(n * 2);
+  }
   b += align_up_256(static_cast<size_t>(geo.lm_vocab_count) * H * 2);
   if (GlmDsaLayerStream::mtp_head_fp8()) {
     // The draft head's block-FP8 copy: the codes and the 128 x 128 scales.
@@ -544,7 +722,7 @@ size_t GlmDsaLoaderFamily::globals_bytes(const GlmDsaTextConfig& cfg, int rank, 
 size_t GlmDsaLoaderFamily::globals_side_bytes(const GlmDsaTextConfig& cfg, int rank, int world,
                                               LoaderHeadSharding head) {
   const int count = GlmDsaLocalGeometry::from_config(cfg, rank, world, head).lm_vocab_count;
-  if (!bf12_shape_ok(count, cfg.hidden_size)) return 0;
+  if (cfg.xy_exl3 || !bf12_shape_ok(count, cfg.hidden_size)) return 0;
   return align_up_256(static_cast<size_t>(count) * static_cast<size_t>(cfg.hidden_size) * 2);
 }
 
@@ -570,7 +748,7 @@ void GlmDsaLoaderFamily::build_globals(const GlmDsaTextConfig& cfg, const GlmDsa
   {
     // The embedding: the whole table, or this rank's vocabulary rows
     // (the lm head's slice) under embed_vocab_sharded().
-    const TensorInfo& e = lookup("model.embed_tokens.weight");
+    const TensorInfo& e = lookup(cfg.loop ? "model.language_model.embed_tokens.weight" : "model.embed_tokens.weight");
     const int ebegin = geo.embed_vocab_begin, ecount = geo.embed_vocab_count;
     if (ebegin < 0 || ecount <= 0 || static_cast<size_t>(ebegin + ecount) * row_bytes > e.nbytes())
       throw std::runtime_error("glm_dsa loader: the embedding slice does not fit the table");
@@ -583,13 +761,48 @@ void GlmDsaLoaderFamily::build_globals(const GlmDsaTextConfig& cfg, const GlmDsa
     out.embed_vocab_begin = ebegin;
     out.embed_vocab_count = ecount;
   }
-  out.final_norm = copy_global("model.norm.weight");
-  const TensorInfo& t = lookup("lm_head.weight");
+  out.final_norm = copy_global(cfg.loop ? "model.language_model.norm.weight" : "model.norm.weight");
+  if (cfg.loop) {
+    for (int i = 0; i < 2; ++i) {
+      const auto key = "loop_region_gate_1_" + std::to_string(i);
+      out.gates[i] = copy_global(key + ".weight");
+      out.biases[i] = copy_global(key + ".bias");
+    }
+  }
+  if (cfg.xy_exl3) {
+    const int first = geo.lm_vocab_begin / 128 * 128;
+    const int end = (geo.lm_vocab_begin + geo.lm_vocab_count + 127) / 128 * 128;
+    const int h = cfg.hidden_size, n = end - first;
+    int32_t marker;
+    std::memcpy(&marker, lookup("lm_head.mul1").data, 4);
+    if (marker != kExl3Mul1Marker || end > cfg.vocab_size) throw std::runtime_error("invalid GLM EXL3 head");
+    auto* tiles = static_cast<uint8_t*>(bump.alloc(size_t(n) * h));
+    auto* suh = static_cast<uint16_t*>(bump.alloc(h * 2));
+    auto* svh = static_cast<uint16_t*>(bump.alloc(n * 2));
+    exl3_retile(static_cast<const uint8_t*>(lookup("lm_head.trellis").data), h / 16, cfg.vocab_size / 16,
+                8, 0, h / 16, first / 16, end / 16, bump.host(tiles));
+    std::memcpy(bump.host(suh), lookup("lm_head.suh").data, h * 2);
+    std::memcpy(bump.host(svh), static_cast<const uint16_t*>(lookup("lm_head.svh").data) + first, n * 2);
+    out.head_exl = {tiles, suh, svh, n, h, 8};
+    out.lm_vocab_begin = geo.lm_vocab_begin;
+    out.lm_vocab_count = geo.lm_vocab_count;
+    source_bytes += size_t(n) * h + (n + h) * 2 + 4;
+    return;
+  }
+  const TensorInfo& t = lookup(cfg.loop ? "lm_head.weight.planes" : "lm_head.weight");
   const int begin = geo.lm_vocab_begin, count = geo.lm_vocab_count;
   // The head is packable (the model's 12-bit companion replaces it).
   uint16_t* dst = static_cast<uint16_t*>(bf12_shape_ok(count, cfg.hidden_size)
                                              ? bump.alloc_side(static_cast<size_t>(count) * row_bytes)
                                              : bump.alloc(static_cast<size_t>(count) * row_bytes));
+  if (cfg.loop) {
+    decode_projection(bump.host(dst), t, lookup("lm_head.weight.scale"), begin, count, 0, cfg.hidden_size, false);
+    source_bytes += size_t(count) * cfg.hidden_size / 128 * 130;
+    out.lm_head = dst;
+    out.lm_vocab_begin = begin;
+    out.lm_vocab_count = count;
+    return;
+  }
   std::memcpy(bump.host(dst), static_cast<const uint8_t*>(t.data) + static_cast<size_t>(begin) * row_bytes,
               static_cast<size_t>(count) * row_bytes);
   source_bytes += static_cast<size_t>(count) * row_bytes;

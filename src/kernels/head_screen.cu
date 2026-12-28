@@ -5,8 +5,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "common/cuda_check.hpp"
@@ -741,6 +743,76 @@ __global__ void __launch_bounds__(kB) head_screen_rescore_kernel(const int32_t* 
 // ---------------------------------------------------------------------------
 using topk_lists::Cand;
 
+template <int K>
+__device__ __forceinline__ void rank_block(const float* vals, int b, int n, int t, Cand* out) {
+  // A value's place among the block's: the count of the values ahead of it
+  // in the top-K's order. A column past n is not in the row, and a NaN is in
+  // no list (the scan's compare never takes one).
+  const int col = b * kB + t;
+  const float v = vals[t];
+  const bool mine = col < n && !(v != v);
+  int ahead = 0, live = 0;
+  for (int j = 0; j < kB; ++j) {
+    const float u = vals[j];
+    const bool ok = b * kB + j < n && !(u != u);
+    live += ok ? 1 : 0;
+    ahead += ok && topk_lists::better_cand(Cand{u, b * kB + j}, Cand{v, col}) ? 1 : 0;
+  }
+  if (mine && ahead < K) out[ahead] = Cand{v, col};
+  if (t < K && t >= live) out[t] = Cand{-INFINITY, 0x7fffffff};
+}
+
+// A GLM proposal block has seven mask positions. Coalesce up to three
+// occurrences of the same vocabulary block. Each CTA writes the original
+// slots' lists, so neither the merge nor the selector sees a new order.
+template <int K>
+__global__ void grouped_glm_topk(const int32_t* cand, int cap, const uint16_t* act, size_t stride,
+                                  int n, const uint16_t* weights, Cand* partial) {
+  dgpp_pdl_wait();
+  constexpr int H = 6144;
+  const int t = threadIdx.x, row = blockIdx.y, slot = row * cap + blockIdx.x;
+  const int b = cand[slot];
+  if (b < 0) {
+    if (t < K) partial[slot * K + t] = Cand{-INFINITY, 0x7fffffff};
+    return;
+  }
+  __shared__ int match[7];
+  __shared__ float values[3][kB];
+  extern __shared__ __align__(16) uint16_t x[];
+  if (t < 7) match[t] = -1;
+  __syncthreads();
+  for (int i = t; i < 7 * cap; i += kB)
+    if (cand[i] == b) match[i / cap] = i;  // a row never selects a block twice
+  __syncthreads();
+  int earlier = 0;
+  for (int i = 0; i < row; ++i) earlier += match[i] >= 0;
+  if (earlier % 3) return;
+  int count = 0;
+  for (int i = row; i < 7 && count < 3; ++i)
+    if (match[i] >= 0) {
+      gemv::stage_activations<1>(act + i * stride, stride, H, x + count * H);
+      ++count;
+    }
+  __syncthreads();
+  const int lane = t % 32, warp = t / 32;
+  const auto dots = [&]<int R>() {
+    for (int i = warp; i < kB; i += kB / 32) {
+      const int col = b * kB + i;
+      float acc[R] = {};
+      if (col < n)
+        bf16_gemv::row_dots<R>(weights + size_t(col) * H, x, H, lane, acc);
+      if (lane == 0)
+        for (int j = 0; j < R; ++j) values[j][i] = acc[j];
+    }
+  };
+  if (count == 3) dots.template operator()<3>();
+  else if (count == 2) dots.template operator()<2>();
+  else dots.template operator()<1>();
+  __syncthreads();
+  for (int i = row, j = 0; i < 7 && j < count; ++i)
+    if (match[i] >= 0) rank_block<K>(values[j++], b, n, t, partial + match[i] * K);
+}
+
 // partial: [rows][cap][K], a slot's best K in order, the sentinel
 // (-inf, INT32_MAX) past the block's last value and in a slot without a
 // candidate.
@@ -775,21 +847,7 @@ __global__ void __launch_bounds__(kB) head_screen_rescore_topk_kernel(const int3
     if (lane == 0) vals[warp * 32 + i] = acc[0];
   }
   __syncthreads();
-  // A value's place among the block's: the count of the values ahead of it
-  // in the top-K's order. A column past n is not in the row, and a NaN is in
-  // no list (the scan's compare never takes one).
-  const int col = b * kB + t;
-  const float v = vals[t];
-  const bool mine = col < n && !(v != v);
-  int ahead = 0, live = 0;
-  for (int j = 0; j < kB; ++j) {
-    const float u = vals[j];
-    const bool ok = b * kB + j < n && !(u != u);
-    live += ok ? 1 : 0;
-    ahead += ok && topk_lists::better_cand(Cand{u, b * kB + j}, Cand{v, col}) ? 1 : 0;
-  }
-  if (mine && ahead < K) out[ahead] = Cand{v, col};
-  if (t < K && t >= live) out[t] = Cand{-INFINITY, 0x7fffffff};
+  rank_block<K>(vals, b, n, t, out);
 }
 
 // One block per row: the row's cap lists, one list of the K lowest ids
@@ -1219,7 +1277,15 @@ bool rescore_topk(const HeadScreen& s, const HeadScreenScratch& sc, const Rescor
   while (lists < sc.cap + 1) lists <<= 1;
   topk_lists::Cand* partial = static_cast<topk_lists::Cand*>(ws);
   const dim3 grid(static_cast<unsigned>(sc.cap), static_cast<unsigned>(rows));
-  head_screen_rescore_topk_kernel<F, K><<<grid, kB, gemv::smem_bytes(1, s.k), stream>>>(sc.cand, sc.cap, act,
+  static const bool group = [] {
+    const auto* setting = std::getenv("DGPP_GLM_GROUP_RESCORE");
+    return setting && std::string_view(setting) == "1";
+  }();
+  if (group && F == HeadForm::Bf16 && rows == 7 && s.k == 6144 && s.n == 38720)
+    grouped_glm_topk<K><<<grid, kB, gemv::smem_bytes(3, s.k), stream>>>(sc.cand, sc.cap, act, act_stride,
+                                                                     s.n, w.wbf16, partial);
+  else
+    head_screen_rescore_topk_kernel<F, K><<<grid, kB, gemv::smem_bytes(1, s.k), stream>>>(sc.cand, sc.cap, act,
                                                                                          act_stride, s.n, s.k, w,
                                                                                          partial);
   DGPP_CUDA_OK(cudaGetLastError());

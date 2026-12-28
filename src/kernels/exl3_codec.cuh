@@ -64,7 +64,22 @@ template <int kBits>
 __device__ __forceinline__ void lane_fragments(const uint32_t* words, int lane, uint32_t (&b)[4]) {
   constexpr int kWords = 8 * kBits;
   uint32_t w[8];
-  if constexpr (kBits == 2 || kBits == 3) {
+  if constexpr (exl3_fractional(kBits)) {
+    // Alternating floor/ceil steps. Each group of four windows spans
+    // at most 27 bits. Extract it with one funnel shift, including wrap.
+    constexpr int pair = exl3_pair_bits(kBits), half = pair / 2;
+#pragma unroll
+    for (int g = 0; g < 2; ++g) {
+      const int end = (128 + lane * 4 + 2 * (g + 1)) * pair;
+      const int first = (end - 18 - 3 * half) >> 5;
+      const int last = (end - 1) >> 5;
+      const auto t = __funnelshift_r(words[wrap<4 * pair>(last)], words[wrap<4 * pair>(first)], (-end) & 31);
+      w[4*g] = t >> (pair + half + 1);
+      w[4*g+1] = t >> pair;
+      w[4*g+2] = t >> (half + 1);
+      w[4*g+3] = t;
+    }
+  } else if constexpr (kBits == 2 || kBits == 3) {
     const int b1 = (lane * 8 + 257) * kBits;  // one past position 0's last bit
     const int b0 = b1 - 16;
     const int b2 = b1 + kBits * 7;

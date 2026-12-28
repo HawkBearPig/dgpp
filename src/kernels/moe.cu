@@ -1,4 +1,5 @@
 #include "kernels/moe_launch.hpp"
+#include "kernels/glm_expert_prefetch.hpp"
 #include "kernels/moe_nvfp4.hpp"
 #include "kernels/moe_route_tables.hpp"
 #include "kernels/moe_activation.cuh"
@@ -517,12 +518,12 @@ __device__ __forceinline__ SlotMatrix resolve_slot_matrix(
 // its rows as one tile and reads the expert once. With shared_early, move
 // the whole shared run to the front. Interleaving would break up both it
 // and the first routed runs.
-template <bool Pairs = false>
+template <bool Pairs = false, bool Priority = false>
 __global__ void moe_slot_order_kernel(const int32_t* __restrict__ ids,
                                       int32_t* __restrict__ order, int32_t* __restrict__ runs,
                                       int slots, int top_k, int n_experts, int shared_early,
                                       const int64_t* __restrict__ positions, int expert_begin, int expert_end,
-                                      int include_shared) {
+                                      int include_shared, const GlmExpertHints* hints) {
   dgpp_pdl_wait();
   extern __shared__ int32_t keys[];  // [slots] by slot, then (runs) [slots] by position, [slots] group counts
   int32_t* sorted = keys + slots;
@@ -540,6 +541,13 @@ __global__ void moe_slot_order_kernel(const int32_t* __restrict__ ids,
       const int32_t e = pad ? -1 : ids[static_cast<size_t>(t) * top_k + j];
       const bool skip = pad || e < expert_begin || e >= expert_end;
       keys[s] = skip ? n_experts : e;
+      // A negative key moves a whole predicted run ahead of ordinary
+      // experts. Padding keys and logical slots retain their old meanings.
+      if constexpr (Priority) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+          if (!skip && e == hints->ids[i]) keys[s] = i - 4;
+      }
     }
   }
   __syncthreads();
@@ -2246,7 +2254,15 @@ void launch_moe_pair_order(const int32_t* ids, int32_t* order, int32_t* pairs, i
     throw std::invalid_argument("moe_pair_order: invalid shape or missing buffer");
   const int slots = tokens * (routed + 1);
   moe_slot_order_kernel<true><<<1, slots, 3 * slots * sizeof(int32_t), stream>>>(
-      ids, order, pairs, slots, routed, experts, shared_first, positions, 0, experts, shared_first);
+      ids, order, pairs, slots, routed, experts, shared_first, positions, 0, experts, shared_first, nullptr);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void glm_priority_order(const int32_t* ids, int32_t* order, int32_t* runs, int rows,
+                        const int64_t* positions, const GlmExpertHints* hints, cudaStream_t stream) {
+  const int slots = rows * 9;
+  moe_slot_order_kernel<false, true><<<1, slots, 3 * slots * sizeof(int32_t), stream>>>(
+      ids, order, runs, slots, 8, 256, 0, positions, 0, 256, 0, hints);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -2262,7 +2278,7 @@ void launch_moe_slot_order(const int32_t* ids, int32_t* order, int slots,
   moe_slot_order_kernel<><<<1, static_cast<unsigned>(slots),
                           static_cast<size_t>(slots) * sizeof(int32_t) * (runs ? 3 : 1),
                           stream>>>(ids, order, runs, slots, top_k, n_experts, shared_early ? 1 : 0, positions,
-                                    expert_begin, expert_end, include_shared ? 1 : 0);
+                                    expert_begin, expert_end, include_shared ? 1 : 0, nullptr);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
