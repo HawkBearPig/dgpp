@@ -179,23 +179,46 @@ taken under `prefix_cache`.
 
 ## Openings read once
 
-`engine.prefix_shared_read` (`--prefix-shared-read`, off by default)
-covers conversations that arrive together under one opening, such as an
-agent's subagents. Without it each of them reads the opening, because
-the first one's snapshot is published only when its whole prompt is
-read. With it the snapshot is published as soon as the prefill has
-passed the opening, and the others stay queued until then. The wait ends
-early when the reader is cancelled or passes the opening without a
-snapshot, and at the latest once the server has read as many prompt
-tokens as the opening holds times the slot count. A reader that gets its
-share of the prefill budget is done before that. The limit counts
-tokens, not time, because every rank must end the wait on the same tick.
-A waiting request keeps a free slot, so a later arrival does not start
-in its place. An opening that ends at the prompt's deepest cut has no
-snapshot of its own, so nobody waits for it. The setting needs
-`prefix_head_snapshots` and a prefill budget; the server refuses it
-without them. It has no effect on DeepSeek's bounded prefill, which
-takes no head snapshot. `/v1/metrics` reports `shared_read_on`.
+When several text chats start with the same tools and system messages,
+they can all miss the cache before the first prompt finishes. Set
+`"prefix_shared_read": true` in the deployment's `engine` object to let one
+request read a new opening while the others wait. They can reuse the
+snapshot as soon as the reader reaches the end of the opening, even while
+it is still processing the user's message. This saves work on bursts of
+similar requests but can delay the first token of an individual request.
+
+The default is off. The CLI switches are `--prefix-shared-read` and
+`--no-prefix-shared-read`. The server requires `prefix_head_snapshots` and
+a [prefill budget](configuration.md#prefill-scheduling) that resolves to a
+positive value. The automatic default works on engines with chunked prefill.
+
+The scheduler checks the following before asking a request to wait.
+
+- The request uses the prefix cache, has a known opening and contains no
+  images or video. Requests with `"prefix_cache": false` bypass sharing.
+- The token IDs match through the aligned opening cut. When draft prefill
+  consumes a lookahead token, the token immediately after the cut must also
+  match. A request that can already attach at or beyond the cut starts
+  under the usual admission rules.
+- The reader can save a head snapshot at or above `prefix_min_tokens`.
+  The deepest cut takes the first cache slot. If it is the opening or
+  leaves no slot for the head, peers need not wait. When the opening
+  coincides with the earlier [document cut](#changed-questions-after-a-long-document),
+  one snapshot serves both purposes. DeepSeek's bounded prefill cannot
+  save a head snapshot.
+
+Each waiter keeps its place for an available request slot in arrival order.
+KV blocks remain available to other requests, so a smaller request can
+still start first under KV pressure. Cancellation of the reader or a missed
+snapshot releases the wait. At each admission decision, the scheduler also
+ends the wait if the server has computed at least the aligned opening length
+times the number of request slots in prompt tokens since the wait began.
+This includes the first shared prefill pass. All ranks use the same count.
+
+Check `prefix_cache.shared_read_on` in `/v1/metrics` for the configured
+setting. To confirm reuse, compare `usage.prompt_tokens_details.cached_tokens`
+in the chat responses and the change in `scheduler.prompt_tokens_computed`
+across the burst. See [Measuring prefix reuse](#measuring-prefix-reuse).
 
 ## Templates without a generation prompt
 

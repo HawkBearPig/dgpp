@@ -90,7 +90,10 @@ projections with active decoder verification.
 Each decoder retains its own recurrent state, speculative rollback rows,
 MTP drafts and sampling state. It receives at most one decode pass per tick.
 
-`engine.prefill_early_admission=false` restores admission through leftovers.
+`engine.prefill_early_admission=false` normally admits short prompts through
+leftover capacity. A request that [waited for an opening](prefix-cache.md#openings-read-once)
+can still join the ongoing prefill when its wait ends, even if the budget
+has grown enough to process the entire prompt in one pass.
 The launcher does not inspect model architecture or drafter names. It carries
 an automatic/on/off setting through the settings handshake, resolves it after
 engine construction, and publishes the concrete policy in the warm record.
@@ -164,8 +167,11 @@ limit; peers replay it and never use local timing to schedule. Fresh idle
 arrivals receive the full first-token allowance; an arrival queued during
 ongoing prefill with a free slot reserves half for its previous wait. These
 soft targets do not predict when a slot- or KV-blocked request can start.
-A request that waits for another's opening (`engine.prefix_shared_read`) keeps
-a free slot and counts as neither a reader nor an arrival until it starts.
+With `engine.prefix_shared_read`, a request waiting for an opening keeps a
+free request slot in queue order. It adds no reader share to the budget
+and leaves the first-token allowance of earlier arrivals unchanged.
+The scheduler checks KV capacity at admission, so a smaller prompt can
+still fit first when the pool is full.
 While nothing decodes and nothing waits for a free slot, the selected quantum
 respects `prefill_idle_floor_tokens` within those limits. A lone reader keeps the
 engine's efficient chunk and an arrival during it waits at most that chunk —

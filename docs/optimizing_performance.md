@@ -134,11 +134,11 @@ the history up to that point. Several snapshots can share the same blocks.
   to save the tools and system prompt that open a conversation, and a second
   one when the tools end past `prefix_min_tokens`. New conversations and
   rewritten ones resume there.
-- **`engine.prefix_shared_read`** lets one conversation read an opening while
-  others that arrived with it wait for its snapshot. It lowers the total work
-  when an agent starts several subagents at once. It is
-  [off by default](prefix-cache.md#openings-read-once) because a waiting
-  request starts later than it would alone.
+- **[`engine.prefix_shared_read`](prefix-cache.md#openings-read-once)** is
+  off by default. Try it for bursts of text chats with the same long tools
+  and system prompt. One reader can save the opening for the others during
+  prefill. Compare the total prompt tokens computed and the first-token
+  latency of the waiting requests to judge the trade-off for your workload.
 - **`prompt_cache_key`** gives a request's entries priority during eviction
   within the [pinning budget](configuration.md#prefix-caching). A tool
   client can give priority to a long-lived conversation. Reuse still

@@ -1112,9 +1112,10 @@ the prompts. Its artifacts land under `build-ci/fabric-runs/failure_drill_*`.
   7 slots)` — from a ring of the last 256 evicted entries' prefix hashes,
   which is what separates an arena too small for the streams and their
   side requests from a client that changed its prompt. With
-  `engine.prefix_shared_read` on, `request '…' waits for the snapshot of its
-  N-token opening` marks a request that lets another read the opening for
-  it, and the `deferred` line says how many slots such requests keep. The decisions
+  [shared reads](prefix-cache.md#openings-read-once) enabled,
+  `request '…' waits for the snapshot of its N-token opening` marks the
+  start of a wait. Check the subsequent attach or the response's
+  `usage.prompt_tokens_details.cached_tokens` to confirm reuse. The decisions
   themselves (attach, snapshot, close,
   evict, rolling, hop) ride the op stream `down` fetches, one `X <op> <id>
   <position> <slot>` line each, so the arena's contents at any request can
