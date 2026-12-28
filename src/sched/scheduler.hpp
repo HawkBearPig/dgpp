@@ -722,6 +722,10 @@ struct AdmissionPolicy {
   // prefix that ends inside a message, where no cut of the cold walk
   // stands. The suffix then walks chunks the cold prefill would not have.
   bool prefix_partial_hits = false;
+  // Conversations that arrive together under one opening: one reads it while
+  // the others stay queued, and its head snapshot is published as soon as the
+  // walk has passed it. Off, each reads the opening itself.
+  bool prefix_shared_read = false;
   // Resolved admission policy. Serving resolves automatic admission from the
   // engine's execution capabilities; old journal records retain false.
   // Engines without a shared walk can pay for additional decode passes.
@@ -735,6 +739,7 @@ struct AdmissionPolicy {
            prefill_early_admission == o.prefill_early_admission &&
            prefix_min_tokens == o.prefix_min_tokens && prefix_head_snapshots == o.prefix_head_snapshots &&
            prefix_pin_max_pct == o.prefix_pin_max_pct && prefix_partial_hits == o.prefix_partial_hits &&
+           prefix_shared_read == o.prefix_shared_read &&
            prefix_tail_snapshots == o.prefix_tail_snapshots;
   }
   bool operator!=(const AdmissionPolicy& o) const { return !(*this == o); }
@@ -981,6 +986,8 @@ class Scheduler {
     State state = State::kQueued;
     uint64_t prefill_epoch = 0;
     uint64_t prefill_tick = 0;  // readers begun together may finish as one group
+    // The tokens the walks had read when it first let a peer read their opening
+    int64_t opening_wait_from = -1;
     uint64_t decode_epoch = 0;
     int slot = -1;
     int steps_done = 0;
@@ -1063,6 +1070,29 @@ class Scheduler {
   // differ from its rows in a group walk (the DSA sites are not
   // split-invariant).
   std::vector<int64_t> cut_boundaries(const Request& r) const;
+  // Project the same arena allocation order as begin_prefill before a
+  // group starts. Planned attaches are retained separately in the cache.
+  struct OpeningPlans {
+    struct Head {
+      const Request* reader;
+      int64_t position;
+      int slots_needed;
+    };
+    int snapshots = 0;
+    std::vector<Head> heads;
+    void add(const Request& reader, const PrefixPlan& plan);
+  };
+  // Whether queued request `r` should let a peer read their common opening
+  // (the tools and system messages) first: a reader, or a request in `plans`
+  // about to start, holds a slot for the head snapshot `r` would attach to.
+  // The wait ends when that reader has passed the opening or is gone, and at the
+  // latest when the walks have read the opening once for every slot since the
+  // wait began.
+  bool waits_for_opening(const Request& r, const OpeningPlans* plans = nullptr) const;
+  // Once all readers have their real snapshot slots, before advancing any.
+  void start_opening_waits();
+  // The free slots kept for the requests that wait for an opening.
+  int slots_kept_for_openings() const;
   void finish_prefill_snapshot(Request& r, int slot, int64_t position, bool taken,
                                bool head = false);
   // The pool block a snapshot's private partial-block copy takes: one when

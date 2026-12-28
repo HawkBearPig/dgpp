@@ -3367,6 +3367,8 @@ void GenerationService::route_metrics(HttpResponseWriter& w) {  Scheduler::Meter
                                                                : ",\"head_cuts\":false");
   out.append(sched_.admission_policy().prefix_partial_hits ? ",\"partial_hits_on\":true"
                                                              : ",\"partial_hits_on\":false");
+  out.append(sched_.admission_policy().prefix_shared_read ? ",\"shared_read_on\":true"
+                                                          : ",\"shared_read_on\":false");
   out.append(sched_.admission_policy().prefix_tail_snapshots ? ",\"tail_snapshots_on\":true"
                                                                : ",\"tail_snapshots_on\":false");
   out.append(",\"entries\":");

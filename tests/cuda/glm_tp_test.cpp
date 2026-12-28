@@ -7137,6 +7137,35 @@ DGPP_TEST(glm_tp_prefix_cache_opening_snapshots_match_cold) {
     }
 }
 
+// Two conversations arrive together under one opening. The second attaches to
+// the opening's snapshot while the first is still being read, and both answer
+// as they do cold.
+DGPP_TEST(glm_tp_prefix_cache_shared_opening_matches_cold) {
+  for (const bool graph : {false, true}) {
+    dgpp::sched::AdmissionPolicy policy;
+    policy.prefix_head_snapshots = true;
+    policy.prefix_shared_read = true;
+    policy.prefill_budget_tokens = 8;
+    const std::string label = graph ? " (graph): " : " (eager): ";
+    OpeningRig::run(graph, policy, [&](dgpp::sched::Scheduler& sched, OpeningRig::Ops& ops) {
+      sched.submit(OpeningRig::request("first", 43, false));
+      sched.submit(OpeningRig::request("second", 22, false));
+      sched.run_to_completion();
+      const size_t attach = ops.ops.find("second:attach@20 ");
+      require(attach != std::string::npos && attach < ops.ops.find("first:snapshot@40 "),
+              "the second attaches before the first is read to its end" + label + ops.ops);
+      sched.submit(OpeningRig::request("first-cold", 43, true));
+      sched.submit(OpeningRig::request("second-cold", 22, true));
+      sched.run_to_completion();
+      const auto& results = sched.results();
+      for (size_t k = 0; k < 2; ++k)
+        require(
+            results[k].generated.size() == 6 && results[k].generated == results[k + 2].generated,
+            "the answer of conversation " + std::to_string(k) + label + ops.ops);
+    });
+  }
+}
+
 // M7 stage B, the production path: the prefix cache under the GRAPH engine
 // adapter with the draft block, on a two-rank loopback world. Each rank
 // runs the scheduler over its own adapter with a three-slot arena; the

@@ -1960,6 +1960,13 @@ its history, attaches there instead of prefilling the head cold. The head
 cut takes its slot after the deepest cut and before the body cut; the
 same walk takes them all.
 
+By default, the scheduler publishes prefill snapshots when the whole prompt
+has been read. With `engine.prefix_shared_read`, it publishes head and tools
+snapshots as soon as the engine reports them taken and reaches their cut.
+When the opening and the earlier document cut coincide, the scheduler
+uses one head snapshot for both. A peer can then attach while the reader
+continues through its suffix.
+
 No snapshot of any kind is taken below `engine.prefix_min_tokens` (1024 by
 default): a prompt shorter than the floor attaches to whatever exists but
 never takes a prefill-cut, head, body, rolling or close entry. Every entry
@@ -2756,6 +2763,23 @@ Earlier text decoding can switch later ticks from the idle to the busy
 budget and delay the long prompt's completion; token caps are not wall-time
 latency guarantees. Skip-fit admission still does not guarantee progress
 for a request that never has enough free KV capacity.
+
+With [shared reads](docs/prefix-cache.md#openings-read-once), a queued text
+request can wait for a compatible head snapshot. The scheduler compares
+tokens through the aligned opening, including the next token when draft
+prefill uses lookahead. A running reader must hold a snapshot slot. For
+readers starting together, the scheduler counts free and evictable slots
+after protecting planned attaches and accounting for earlier snapshot claims.
+
+Admission and adaptive budgeting consider the queue in order. Each waiter
+keeps a free request slot and contributes no reader share or arrival while
+waiting. The slot remains available to it when the wait ends, even if a
+larger budget now fits its whole prompt. KV blocks remain subject to the
+usual fit check. The wait ends on publication, cancellation or a missed
+snapshot. It also ends at the first admission decision where computed
+prompt tokens since the start of the first shared pass reach the aligned
+opening length times the request slot count. Every rank receives the same
+setting and uses the same token count.
 
 An unfinished prefill holds its slot, KV reservation and private
 snapshot until completion or cancellation; its device positions are hidden

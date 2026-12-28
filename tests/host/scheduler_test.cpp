@@ -17,6 +17,7 @@
 // The fake also enforces the engine interface: scripts are consumed in order,
 // each slot owns its pending transcript, and close() must find a live
 // reservation to release.
+#include <cstdlib>
 #include <random>
 #include <cstring>
 #include <algorithm>
@@ -4892,6 +4893,694 @@ DGPP_TEST(scheduler_prefixCache_sameToolsUnderAnotherSystemPromptAreReused) {
                                         std::to_string(now - saved) +
                                         " tokens: " + engine.op_stream());
     saved = now;
+  }
+}
+
+static SchedulerRequest opening_request(const std::string& id, int length, int opening, int suffix) {
+  auto prompt = counted_prompt(length);
+  for (int i = opening; i < length; ++i) prompt[static_cast<size_t>(i)] += suffix * 1000;
+  auto r = make_cached_request(id, std::move(prompt), {opening, length - 1}, 1);
+  r.head_boundary = opening;
+  return r;
+}
+
+static dgpp::sched::AdmissionPolicy shared_read_policy() {
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefill_budget_tokens = 16;
+  policy.prefix_head_snapshots = true;
+  policy.prefix_shared_read = true;
+  return policy;
+}
+
+DGPP_TEST(scheduler_prefixCache_sharedOpeningOnDocumentCut) {
+  // At 68 tokens with 16-token chunks the regular document cut is 48.
+  // Keep one copy and make it available before the reader reaches 68.
+  ChunkSharedPrefixEngine engine(2, 2000, 8);
+  engine.set_prefix_arena(8, 4, 16);
+  for (int slot = 0; slot < 2; ++slot) engine.arm(slot, {10}, 1);
+  Scheduler sched(&engine, {}, 0, shared_read_policy());
+  sched.submit(opening_request("a", 68, 48, 1));
+  sched.submit(opening_request("b", 68, 48, 2));
+  for (int t = 0; t < 4; ++t) sched.tick();
+  const auto m = sched.meters();
+  require(m.prefix_head_snapshots == 1 && m.prefix_tokens_saved == 48 && m.prefilling == 2,
+          "the document cut is shared as soon as the opening is ready: " + engine.op_stream());
+  sched.run_to_completion();
+  require(sched.meters().prompt_tokens_computed == 88, "the opening is read only once");
+}
+
+DGPP_TEST(scheduler_prefixCache_sharedOpeningChecksLookahead) {
+  for (bool match : {false, true}) {
+    ChunkSharedPrefixEngine engine(2, 2000, 8);
+    engine.prefill_lookahead_ = true;
+    for (int slot = 0; slot < 2; ++slot) engine.arm(slot, {10}, 1);
+    Scheduler sched(&engine, {}, 0, shared_read_policy());
+    auto a = opening_request("a", 112, 80, 1);
+    auto b = opening_request("b", 112, 80, 2);
+    if (match) b.prompt[80] = a.prompt[80];
+    sched.submit(a);
+    sched.submit(b);
+    sched.tick();
+    require(sched.meters().queued == (match ? 1 : 0), "only a compatible draft can wait");
+    sched.run_to_completion();
+    require(sched.meters().prefix_tokens_saved == (match ? 80 : 0), "the wait predicts reuse");
+  }
+}
+
+DGPP_TEST(scheduler_prefixCache_sharedOpeningNeedsAnArenaSlot) {
+  // With one slot the deepest snapshot takes it. With three, an earlier
+  // unrelated reader takes two of them before the matching pair begins.
+  for (int arena : {1, 3, 4}) {
+    ChunkSharedPrefixEngine engine(4, 2000, arena);
+    for (int slot = 0; slot < 4; ++slot) engine.arm(slot, {10}, 1);
+    Scheduler sched(&engine, {}, 0, shared_read_policy());
+    if (arena > 1) {
+      auto other = opening_request("other", 112, 80, 0);
+      other.prompt[0] += 1;
+      sched.submit(other);
+    }
+    for (int i = arena > 1 ? 1 : 0; i < 4; ++i)
+      sched.submit(opening_request("r" + std::to_string(i), 112, 80, i));
+    sched.tick();
+    require(sched.meters().queued == (arena == 4 ? 2 : 0),
+            "wait only when a reader can claim the opening: " + engine.op_stream());
+    sched.run_to_completion();
+    require(sched.meters().prefix_hits == (arena == 4 ? 2 : 0), "every waiting request attaches");
+  }
+}
+
+DGPP_TEST(scheduler_prefixCache_sharedOpeningCountsTheFirstWalk) {
+  // Leveling gives the first 16 tokens to C. At three slots the 4-token
+  // opening's wait has expired, and at four it has reached the exact limit.
+  for (int slots : {3, 4}) {
+    ChunkSharedPrefixEngine engine(slots, 2000, 16);
+    for (int slot = 0; slot < slots; ++slot) engine.arm(slot, {10}, 1);
+    Scheduler sched(&engine, {}, 0, shared_read_policy());
+    sched.submit(opening_request("a", 9, 4, 1));
+    sched.submit(opening_request("b", 9, 4, 2));
+    sched.submit(make_request("c", 23, 1));
+    sched.tick();
+    require(sched.meters().queued == 1 && sched.meters().prompt_tokens_computed == 16,
+            "the second request waited through the first walk");
+    sched.tick();
+    require(sched.meters().queued == 0, "the second request joins the next walk");
+    sched.run_to_completion();
+  }
+}
+
+DGPP_TEST(scheduler_prefixCache_sharedOpeningKeepsItsSlotWhenTheBudgetGrows) {
+  ChunkFakeEngine engine(4000, 2);
+  engine.set_prefix_arena(16, 2);
+  for (int slot = 0; slot < 2; ++slot)
+    for (int round = 0; round < 2; ++round) engine.arm(slot, {10}, 1);
+  auto policy = shared_read_policy();
+  policy.prefill_budget_automatic = true;
+  policy.first_token_target_ms = 200;
+  Scheduler sched(&engine, {}, 0, policy);
+  sched.submit(opening_request("a", 64, 12, 1));
+  sched.submit(opening_request("b", 16, 12, 2));
+  sched.submit(make_request("later", 128, 1));
+  sched.tick(4);
+  sched.tick(8);
+  require(sched.meters().queued == 2, "the waiter holds the only free slot");
+  sched.tick(16);  // B now fits a one-shot, while the later prompt still needs chunks.
+  require(sched.meters().prefix_tokens_saved == 12 && sched.meters().queued == 1,
+          "B attaches before the later reader starts: " + engine.op_stream());
+  sched.run_to_completion();
+}
+
+DGPP_TEST(scheduler_prefixCache_sharedOpeningKeepsItsSlotBesideAGroupAfterCancellation) {
+  ChunkFakeEngine engine(4000, 3);
+  engine.set_prefix_arena(8, 2);
+  for (int slot = 0; slot < 3; ++slot)
+    for (int round = 0; round < 2; ++round) engine.arm(slot, long_script(10), 10);
+  auto policy = shared_read_policy();
+  policy.prefill_budget_automatic = true;
+  policy.first_token_target_ms = 200;
+  Scheduler sched(&engine, {}, 0, policy);
+  sched.submit(opening_request("reader", 64, 4, 1));
+  sched.submit(make_request("first", 1, 10));
+  sched.submit(opening_request("waiter", 8, 4, 2));
+  sched.submit(make_request("later1", 1, 10));
+  sched.submit(make_request("later2", 1, 10));
+  sched.tick(4);
+  sched.cancel("reader");  // the published head survives the cancelled reader
+  sched.tick(16);
+  require(sched.meters().prefix_tokens_saved == 4 && sched.find("waiter")->steps_done == 1,
+          "the group leaves room to attach after the reader retires: " + engine.op_stream());
+  sched.run_to_completion();
+}
+
+DGPP_TEST(scheduler_prefixCache_conversationsArrivingTogetherReadTheirOpeningOnce) {
+  // Two 20-token prompts share a 6-token opening and arrive together, read in
+  // 4-token chunks. The second waits for the head snapshot, which is published
+  // two chunks in, and attaches there while the first is still reading. With
+  // the opening unknown (-1) or the setting off nobody waits. A cancelled reader ends the wait.
+  enum class Mode { kShared, kUnknown, kCancelled, kOff };
+  for (const Mode mode : {Mode::kShared, Mode::kUnknown, Mode::kCancelled, Mode::kOff}) {
+    ChunkFakeEngine engine;
+    engine.set_prefix_arena(6, 2, 4);
+    engine.arm(0, {10}, 1);
+    engine.arm(1, {10}, 1);
+    engine.arm(0, {10}, 1);
+    dgpp::sched::AdmissionPolicy policy;
+    policy.prefill_budget_tokens = 4;
+    policy.prefix_head_snapshots = true;
+    policy.prefix_shared_read = mode != Mode::kOff;
+    Scheduler sched(&engine, {}, 0, policy);
+    const auto first = counted_prompt(20);
+    auto second = first;
+    for (size_t i = 6; i < second.size(); ++i) second[i] += 100000;
+    auto a = make_cached_request("a", first, {6, 19}, 1);
+    auto b = make_cached_request("b", second, {6, 19}, 1);
+    if (mode != Mode::kUnknown) a.head_boundary = b.head_boundary = 6;
+    sched.submit(a);
+    sched.submit(b);
+    if (mode == Mode::kCancelled) {
+      sched.tick();
+      require(engine.op_stream().find("PF:1:") == std::string::npos, "the second one waits");
+      sched.cancel("a");
+      sched.tick();
+      sched.tick();
+      require(sched.meters().queued == 0, "it starts when the reader is cancelled");
+    }
+    sched.run_to_completion();
+    const Scheduler::Meters m = sched.meters();
+    const std::string ops = engine.op_stream();
+    if (mode == Mode::kShared) {
+      const size_t attach =
+          ops.find(":6@", ops.find(" X:") == std::string::npos ? 0 : ops.find(" X:"));
+      require(m.prefix_hits == 1 && m.prefix_tokens_saved == 6 && attach != std::string::npos,
+              "the second conversation reuses the opening: " + ops);
+      size_t reads = 0;  // the first prompt's chunks after the attach
+      for (size_t at = ops.find("PF:0:", attach); at != std::string::npos;
+           at = ops.find("PF:0:", at + 1))
+        ++reads;
+      require(reads > 0, "it attaches before the first prompt is read to its end: " + ops);
+    } else {
+      require(m.prefix_hits == 0 && m.prefix_tokens_saved == 0, "nothing to reuse: " + ops);
+    }
+    require(sched.results().size() == 2, "both requests finish");
+  }
+}
+
+DGPP_TEST(scheduler_prefixCache_nobodyWaitsPastAnOpeningWhoseSnapshotWasNotTaken) {
+  // The model leaves the head snapshot untaken (no block for its copy). The
+  // second conversation starts once the first has passed the opening, not
+  // when the wait runs out of tokens (200 here).
+  class NoHead : public ChunkFakeEngine {
+   public:
+    using ChunkFakeEngine::ChunkFakeEngine;
+    PrefillProgress advance_prefill(int req, int64_t budget = 0) override {
+      auto p = ChunkFakeEngine::advance_prefill(req, budget);
+      p.head_snap_taken = false;
+      return p;
+    }
+  } engine(/*total_blocks=*/1000);
+  engine.set_prefix_arena(6, 2, 4);
+  engine.arm(0, {10}, 1);
+  engine.arm(1, {10}, 1);
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefill_budget_tokens = 4;
+  policy.prefix_head_snapshots = true;
+  policy.prefix_shared_read = true;
+  Scheduler sched(&engine, {}, 0, policy);
+  const auto first = counted_prompt(300);
+  auto second = first;
+  for (size_t i = 100; i < second.size(); ++i) second[i] += 100000;
+  auto a = make_cached_request("a", first, {100, 299}, 1);
+  auto b = make_cached_request("b", second, {100, 299}, 1);
+  a.head_boundary = b.head_boundary = 100;
+  sched.submit(a);
+  sched.submit(b);
+  sched.run_to_completion();
+  const std::string ops = engine.op_stream();
+  const size_t start = ops.find("PF:1:");
+  require(start != std::string::npos, "the second prompt is read");
+  int64_t before = 0;  // the first prompt's tokens when the second one starts
+  for (size_t at = ops.find("PF:0:"); at < start; at = ops.find("PF:0:", at + 1))
+    before += std::stoll(ops.substr(at + 5));
+  require(before >= 100 && before < 120,
+          "the wait ends with the opening: after " + std::to_string(before) + " tokens");
+}
+
+DGPP_TEST(scheduler_prefixCache_theWaitOutlastsALongOpening) {
+  // A 1200-token opening read four tokens a tick takes 300 ticks. The second
+  // conversation waits for all of it: the reader never stops getting its share.
+  ChunkFakeEngine engine(/*total_blocks=*/4000);
+  engine.set_prefix_arena(6, 2, 4);
+  engine.arm(0, {10}, 1);
+  engine.arm(1, {10}, 1);
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefill_budget_tokens = 4;
+  policy.prefix_head_snapshots = true;
+  policy.prefix_shared_read = true;
+  Scheduler sched(&engine, {}, 0, policy);
+  const auto first = counted_prompt(1300);
+  auto second = first;
+  for (size_t i = 1200; i < second.size(); ++i) second[i] += 100000;
+  auto a = make_cached_request("a", first, {1200, 1299}, 1);
+  auto b = make_cached_request("b", second, {1200, 1299}, 1);
+  a.head_boundary = b.head_boundary = 1200;
+  sched.submit(a);
+  sched.submit(b);
+  int64_t before = 0;  // the first prompt's tokens when the second one starts
+  sched.run_to_completion();
+  const std::string ops = engine.op_stream();
+  const size_t start = ops.find("PF:1:");
+  require(start != std::string::npos, "the second prompt is read");
+  for (size_t at = ops.find("PF:0:"); at < start; at = ops.find("PF:0:", at + 1))
+    before += std::stoll(ops.substr(at + 5));
+  require(before >= 1200 && before < 1300,
+          "the wait lasts until the opening is read: after " + std::to_string(before) + " tokens");
+}
+
+DGPP_TEST(scheduler_prefixCache_theWaitOutlastsABusyServer) {
+  // Two unrelated prompts share the budget with the reader. It gets a third of
+  // the walks, and the fourth conversation still waits for the whole opening.
+  ChunkFakeEngine engine(/*total_blocks=*/8000, /*slots=*/4);
+  engine.set_prefix_arena(12, 2, 4);
+  for (int slot = 0; slot < 4; ++slot) engine.arm(slot, {10}, 1);
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefill_budget_tokens = 8;
+  policy.prefix_head_snapshots = true;
+  policy.prefix_shared_read = true;
+  Scheduler sched(&engine, {}, 0, policy);
+  for (int k = 0; k < 2; ++k) {
+    auto other = counted_prompt(900);
+    for (auto& id : other) id += 200000 * (k + 1);
+    sched.submit(make_cached_request("other" + std::to_string(k), other, {899}, 1));
+  }
+  const auto first = counted_prompt(500);
+  auto second = first;
+  for (size_t i = 400; i < second.size(); ++i) second[i] += 100000;
+  auto a = make_cached_request("a", first, {400, 499}, 1);
+  auto b = make_cached_request("b", second, {400, 499}, 1);
+  a.head_boundary = b.head_boundary = 400;
+  sched.submit(a);
+  sched.submit(b);
+  sched.run_to_completion();
+  const std::string ops = engine.op_stream();
+  const size_t start = ops.find("PF:3:");
+  require(start != std::string::npos, "the waiting prompt is read");
+  int64_t reader = 0, others = 0;
+  for (size_t at = ops.find("PF:"); at < start; at = ops.find("PF:", at + 1))
+    (ops[at + 3] == '2' ? reader : others) += std::stoll(ops.substr(at + 5));
+  require(reader >= 400 && reader < 500 && others > 400,
+          "the wait lasts until the opening is read beside " + std::to_string(others) +
+              " other tokens, after " + std::to_string(reader));
+}
+
+DGPP_TEST(scheduler_prefixCache_aWaitingRequestKeepsItsSlot) {
+  // A reads a 400-token opening and B waits for it. C, D and E arrive later
+  // with other prompts and one slot too few: B still gets the last one, with
+  // the opening's snapshot, and E waits for a peer to retire.
+  ChunkFakeEngine engine(/*total_blocks=*/8000, /*slots=*/4);
+  engine.set_prefix_arena(16, 2, 4);
+  for (int round = 0; round < 2; ++round)
+    for (int slot = 0; slot < 4; ++slot) engine.arm(slot, {10}, 1);
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefill_budget_tokens = 8;
+  policy.prefix_head_snapshots = true;
+  policy.prefix_shared_read = true;
+  Scheduler sched(&engine, {}, 0, policy);
+  const auto first = counted_prompt(500);
+  auto second = first;
+  for (size_t i = 400; i < second.size(); ++i) second[i] += 100000;
+  auto a = make_cached_request("a", first, {400, 499}, 1);
+  auto b = make_cached_request("b", second, {400, 499}, 1);
+  a.head_boundary = b.head_boundary = 400;
+  sched.submit(a);
+  sched.submit(b);
+  for (int k = 0; k < 3; ++k) {
+    auto other = counted_prompt(900);
+    for (auto& id : other) id += 200000 * (k + 1);
+    sched.submit(make_cached_request("other" + std::to_string(k), other, {899}, 1));
+  }
+  sched.run_to_completion();
+  const std::string ops = engine.op_stream();
+  require(ops.find("X:3:400@") != std::string::npos,
+          "the waiting request starts in the slot kept for it: " + ops.substr(0, 2000));
+  require(sched.results().size() == 5, "every request finishes");
+}
+
+DGPP_TEST(scheduler_prefixCache_aGroupLeavesTheWaitingRequestItsSlot) {
+  // Two prompts are read side by side and B waits for the opening of the first.
+  // Two one-token prompts then fit the rest of the budget as one group, but
+  // only one of them starts: the last slot is B's.
+  ChunkFakeEngine engine(/*total_blocks=*/8000, /*slots=*/4);
+  engine.set_prefix_arena(16, 2, 4);
+  for (int round = 0; round < 2; ++round)
+    for (int slot = 0; slot < 4; ++slot) engine.arm(slot, std::vector<int32_t>(600, 10), 600);
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefill_budget_tokens = 10;
+  policy.prefix_head_snapshots = true;
+  policy.prefix_shared_read = true;
+  Scheduler sched(&engine, {}, 0, policy);
+  const auto first = counted_prompt(500);
+  auto second = first;
+  for (size_t i = 400; i < second.size(); ++i) second[i] += 100000;
+  auto other = counted_prompt(900);
+  for (auto& id : other) id += 200000;
+  auto a = make_cached_request("a", first, {400, 499}, 1);
+  auto b = make_cached_request("b", second, {400, 499}, 1);
+  a.head_boundary = b.head_boundary = 400;
+  sched.submit(a);
+  sched.submit(make_cached_request("other", other, {899}, 1));
+  sched.tick();
+  sched.tick();
+  sched.submit(b);
+  for (const char* id : {"short1", "short2"}) {
+    auto r = make_cached_request(id, {7}, {}, 600);
+    r.no_cache = true;
+    sched.submit(r);
+  }
+  sched.run_to_completion();
+  const std::string ops = engine.op_stream();
+  require(ops.find("X:3:400@") != std::string::npos,
+          "the waiting request starts in the slot kept for it: " + ops.substr(0, 2000));
+}
+
+DGPP_TEST(scheduler_prefixCache_aSharedWalkBeginsOneReaderPerOpening) {
+  // An engine that reads several prompts in one walk begins them on one tick.
+  // Of A, B and C under one opening only A begins. D, unrelated, begins too;
+  // E does not, because B and C keep the last two slots.
+  ChunkSharedPrefixEngine engine(/*slots=*/4, /*blocks=*/2000, /*arena_slots=*/16);
+  for (int round = 0; round < 2; ++round)
+    for (int slot = 0; slot < 4; ++slot) engine.arm(slot, {10}, 1);
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefill_budget_tokens = 16;
+  policy.prefix_head_snapshots = true;
+  policy.prefix_shared_read = true;
+  Scheduler sched(&engine, {}, 0, policy);
+  for (int k = 0; k < 5; ++k) {
+    auto prompt = counted_prompt(60);
+    for (size_t i = 0; i < prompt.size(); ++i)
+      prompt[i] += k > 2 ? 200000 * k : i >= 40 ? 100000 * k : 0;
+    auto r = make_cached_request(std::string(1, static_cast<char>('a' + k)), prompt, {40, 59}, 1);
+    r.head_boundary = 40;
+    sched.submit(r);
+  }
+  sched.tick();
+  std::string ops = engine.op_stream();
+  require(ops.find("PF:0:") != std::string::npos && ops.find("PF:1:") != std::string::npos &&
+              ops.find("PF:2:") == std::string::npos && sched.meters().queued == 3,
+          "A and D begin: " + ops);
+  sched.run_to_completion();
+  ops = engine.op_stream();
+  require(ops.find("X:2:40@") != std::string::npos && ops.find("X:3:40@") != std::string::npos,
+          "B and C start in the kept slots behind the opening: " + ops);
+  require(sched.results().size() == 5, "every request finishes");
+}
+
+DGPP_TEST(scheduler_prefixCache_waitingRequestsAddNothingToTheBudget) {
+  // Beside a decoder the budget grows by one share for each reader. Two
+  // requests waiting for an opening are not readers.
+  ChunkSharedPrefixEngine engine(/*slots=*/4, /*blocks=*/2000, /*arena_slots=*/16);
+  engine.arm(0, std::vector<int32_t>(64, 10), 64);
+  for (int slot = 1; slot < 4; ++slot) engine.arm(slot, {10}, 1);
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefill_budget_tokens = 4;
+  policy.prefix_head_snapshots = true;
+  policy.prefix_shared_read = true;
+  Scheduler sched(&engine, {}, 0, policy);
+  sched.submit(make_request("decoder", 4, 64));
+  sched.tick();
+  sched.tick();
+  require(sched.meters().active == 1 && sched.meters().prefilling == 0, "the decoder runs");
+  for (int k = 0; k < 3; ++k) {
+    auto prompt = counted_prompt(60);
+    for (size_t i = 40; i < prompt.size(); ++i) prompt[i] += 100000 * k;
+    auto r = make_cached_request("r" + std::to_string(k), prompt, {40, 59}, 1);
+    r.head_boundary = 40;
+    sched.submit(r);
+  }
+  sched.tick();
+  sched.tick();
+  const std::string ops = engine.op_stream();
+  require(ops.find("PF:1:4") != std::string::npos && ops.find("PF:1:8") == std::string::npos &&
+              ops.find("PF:1:12") == std::string::npos && ops.find("PF:1:16") == std::string::npos,
+          "one reader gets one share: " + ops);
+  require(sched.meters().queued == 2, "the other two wait");
+}
+
+DGPP_TEST(scheduler_prefixCache_anArrivalWithoutASlotLeavesTheChunkAlone) {
+  // An arrival that can start halves the first-token allowance. One that
+  // finds only a slot kept for a waiting request cannot start, so it does not.
+  struct MeasuredEngine : ChunkFakeEngine {
+    MeasuredEngine() : ChunkFakeEngine(/*total_blocks=*/20000, /*slots=*/2) {}
+    int64_t prefill_chunk_limit() const override { return 1024; }
+    PrefillProgress advance_prefill(int req, int64_t budget) override {
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      return ChunkFakeEngine::advance_prefill(req, budget);
+    }
+  } engine;
+  engine.set_prefix_arena(16, 2, 4);
+  for (int round = 0; round < 2; ++round)
+    for (int slot = 0; slot < 2; ++slot) engine.arm(slot, {10}, 1);
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefill_budget_tokens = 128;
+  policy.prefill_idle_budget_tokens = 1024;
+  policy.prefill_budget_automatic = true;
+  policy.first_token_target_ms = 20;
+  policy.prefix_head_snapshots = true;
+  policy.prefix_shared_read = true;
+  Scheduler sched(&engine, {}, 0, policy);
+  sched.submit(make_request("calibrate", 512, 1));
+  sched.tick(128);
+  sched.cancel("calibrate");
+  sched.tick();
+  for (int k = 0; k < 2; ++k) {
+    auto prompt = counted_prompt(5000);
+    for (size_t i = 4000; i < prompt.size(); ++i) prompt[i] += 100000 * k;
+    auto r = make_cached_request("r" + std::to_string(k), prompt, {4000, 4999}, 1);
+    r.head_boundary = 4000;
+    sched.submit(r);
+  }
+  sched.tick();
+  require(sched.meters().prefilling == 1 && sched.meters().queued == 1, "one reads, one waits");
+  const auto limit = sched.next_prefill_budget();
+  sched.submit(make_request("arrival", 2, 1));
+  require(limit && sched.next_prefill_budget() == limit, "the arrival cannot start yet");
+  sched.cancel("r1");
+  const auto arrival_limit = sched.next_prefill_budget();
+  sched.submit(opening_request("later", 5000, 4000, 2));
+  require(arrival_limit < limit && sched.next_prefill_budget() == arrival_limit,
+          "a later waiter cannot claim the earlier arrival's free slot or change its budget");
+  sched.cancel("later");
+  sched.tick(2);
+  const auto halved = sched.next_prefill_budget();
+  sched.cancel("arrival");
+  require(halved < sched.next_prefill_budget(), "with the wait gone the arrival counts again");
+}
+
+DGPP_TEST(scheduler_prefixCache_eachOpeningHasItsOwnReader) {
+  // Two pairs arrive together under two openings. Each opening is read once.
+  ChunkFakeEngine engine(/*total_blocks=*/8000, /*slots=*/4);
+  engine.set_prefix_arena(16, 2, 4);
+  for (int slot = 0; slot < 4; ++slot) engine.arm(slot, {10}, 1);
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefill_budget_tokens = 8;
+  policy.prefix_head_snapshots = true;
+  policy.prefix_shared_read = true;
+  Scheduler sched(&engine, {}, 0, policy);
+  for (int k = 0; k < 4; ++k) {
+    auto prompt = counted_prompt(200);
+    for (size_t i = 0; i < prompt.size(); ++i)
+      prompt[i] += (k % 2) * 100000 + (i >= 100 ? (k + 1) * 1000000 : 0);
+    auto r = make_cached_request("r" + std::to_string(k), prompt, {100, 199}, 1);
+    r.head_boundary = 100;
+    sched.submit(r);
+  }
+  sched.run_to_completion();
+  const Scheduler::Meters m = sched.meters();
+  require(m.prefix_hits == 2 && m.prefix_tokens_saved == 200,
+          "one reader for each opening: saved " + std::to_string(m.prefix_tokens_saved));
+  const std::string ops = engine.op_stream();
+  int64_t before = 0;  // the first opening's tokens when the second one's reader starts
+  for (size_t at = ops.find("PF:0:"); at < ops.find("PF:1:"); at = ops.find("PF:0:", at + 1))
+    before += std::stoll(ops.substr(at + 5));
+  require(before < 100, "the second opening's reader does not wait for the first: " + ops);
+}
+
+DGPP_TEST(scheduler_prefixCache_theWaitEndsBeforeAStarvedReaderIsDone) {
+  // The reader gets one token a tick while an unrelated prompt gets its full
+  // share. The second conversation gives up once the walks have read the
+  // opening (100 tokens) once for each of the three slots.
+  class SlowReader : public ChunkFakeEngine {
+   public:
+    using ChunkFakeEngine::ChunkFakeEngine;
+    PrefillProgress advance_prefill(int req, int64_t budget = 0) override {
+      return ChunkFakeEngine::advance_prefill(req, req == 0 ? 1 : budget);
+    }
+  } engine(/*total_blocks=*/8000, /*slots=*/3);
+  engine.set_prefix_arena(12, 2, 4);
+  for (int slot = 0; slot < 3; ++slot) engine.arm(slot, {10}, 1);
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefill_budget_tokens = 16;
+  policy.prefix_head_snapshots = true;
+  policy.prefix_shared_read = true;
+  Scheduler sched(&engine, {}, 0, policy);
+  const auto first = counted_prompt(200);
+  auto second = first;
+  for (size_t i = 100; i < second.size(); ++i) second[i] += 100000;
+  auto a = make_cached_request("a", first, {100, 199}, 1);
+  auto b = make_cached_request("b", second, {100, 199}, 1);
+  a.head_boundary = b.head_boundary = 100;
+  auto other = counted_prompt(3000);
+  for (auto& id : other) id += 200000;
+  sched.submit(a);
+  sched.submit(make_cached_request("other", other, {2999}, 1));
+  sched.submit(b);
+  sched.run_to_completion();
+  const std::string ops = engine.op_stream();
+  const size_t start = ops.find("PF:2:");
+  require(start != std::string::npos, "the second conversation is read");
+  int64_t reader = 0, all = 0;
+  for (size_t at = ops.find("PF:"); at < start; at = ops.find("PF:", at + 1)) {
+    const int64_t n = std::stoll(ops.substr(at + 5));
+    all += n;
+    if (ops[at + 3] == '0') reader += n;
+  }
+  require(reader < 100 && all > 300 && all < 360, "the wait ends after " + std::to_string(all) +
+                                                      " tokens, the reader's " +
+                                                      std::to_string(reader) + " among them");
+}
+
+DGPP_TEST(scheduler_prefixCache_randomArrivalsUnderSharedOpeningsAllFinish) {
+  // Bursts under new and earlier openings of random length, unrelated prompts, cancels at any tick,
+  // one to four slots, small pools and arenas, on an engine that reads one prompt per tick and on
+  // one that reads several in a walk. Every request retires, no slot, block or snapshot is lost, a
+  // replay makes the same decisions, and over the seeds the shared read saves tokens.
+  struct Outcome {
+    std::string ops;
+    uint64_t digest = 0;
+    int64_t computed = 0;
+  };
+  const auto run = [](uint32_t seed, bool shared) {
+    std::mt19937 rng(seed);
+    const auto pick = [&](int lo, int hi) {
+      return lo + static_cast<int>(rng() % static_cast<uint32_t>(hi - lo + 1));
+    };
+    const int kSteps = 6;
+    const bool walk = rng() % 2 != 0;
+    const int slots = pick(walk ? 1 : 2, 4);
+    const int64_t blocks = slots * 36 + pick(0, 80);
+    const int arena = pick(1, 12);
+    std::unique_ptr<FakeEngine> engine;
+    if (walk) {
+      engine = std::make_unique<ChunkSharedPrefixEngine>(slots, blocks, arena);
+    } else {
+      engine = std::make_unique<ChunkFakeEngine>(blocks, slots);
+    }
+    engine->set_prefix_arena(arena, 4, pick(0, 1) ? 16 : 2048);
+    engine->prefill_lookahead_ = pick(0, 1);
+    for (int s = 0; s < slots; ++s)
+      for (int e = 0; e < 60; ++e) engine->arm(s, std::vector<int32_t>(kSteps, 10), kSteps);
+    dgpp::sched::AdmissionPolicy policy;
+    policy.prefill_budget_tokens = 4 * pick(1, 4);
+    policy.prefill_early_admission = rng() % 2 != 0;
+    policy.prefix_head_snapshots = true;
+    policy.prefix_shared_read = shared;
+    policy.prefix_min_tokens = rng() % 2 != 0 ? 8 : 0;
+    policy.prefill_budget_automatic = pick(0, 1);
+    if (policy.prefill_budget_automatic) {
+      policy.prefill_idle_budget_tokens = 16;
+      policy.first_token_target_ms = 200;
+    }
+    Scheduler sched(engine.get(), {kEos}, 0, policy);
+    // Replay the same changing limits independently of prompt generation
+    // and local execution time, as if supplied by the rank-zero journal.
+    std::mt19937 budgets(seed + 1000000);
+    const auto tick = [&] {
+      if (policy.prefill_budget_automatic) sched.tick(4 * (1 + budgets() % 4));
+      else sched.tick();
+    };
+    std::vector<int64_t> openings;
+    std::vector<std::string> sent;
+    int left = 0, k = 0;  // of the burst, and its opening
+    for (int n = 0; n < 30; ++n) {
+      if (left-- == 0) {
+        left = pick(0, 4);
+        if (openings.empty() || rng() % 3 != 0) openings.push_back(4 * pick(3, 20));
+        k = static_cast<int>(rng() % openings.size());
+        if (rng() % 3 != 0) k = static_cast<int>(openings.size()) - 1;
+      }
+      const int64_t opening = openings[static_cast<size_t>(k)];
+      auto prompt = counted_prompt(opening, 100000 * (k + 1));
+      for (int i = pick(1, 24); i > 0; --i) prompt.push_back(5000000 + 100 * n + i);
+      if (pick(0, 2)) prompt[static_cast<size_t>(opening)] = 42;  // compatible draft lookahead
+      std::vector<int64_t> boundaries;
+      if (opening > 12 && rng() % 2 != 0) boundaries.push_back(8);  // the tools' end
+      boundaries.push_back(opening);
+      if (static_cast<int64_t>(prompt.size()) > opening + 4)
+        boundaries.push_back(static_cast<int64_t>(prompt.size()) - 1);
+      const std::string id = "r" + std::to_string(n);
+      auto request = make_cached_request(id, prompt, boundaries, pick(1, kSteps));
+      if (rng() % 8 != 0) request.head_boundary = opening;
+      if (rng() % 12 == 0) request.no_cache = true;
+      sched.submit(request);
+      sent.push_back(id);
+      if (rng() % 5 == 0) sched.cancel(sent[rng() % sent.size()]);
+      if (rng() % 4 == 0)
+        for (int t = pick(1, 30); t > 0; --t) tick();
+    }
+    int ticks = 0;
+    while (sched.has_pending()) {
+      tick();
+      require(++ticks < 20000, "the workload drains");
+    }
+    for (const std::string& id : sent) {
+      const Scheduler::Result* r = sched.find(id);
+      require(r != nullptr && (r->status == Scheduler::Result::Status::kDone ||
+                               r->status == Scheduler::Result::Status::kCancelled),
+              "every request retires: " + id);
+    }
+    const Scheduler::Meters m = sched.meters();
+    require(m.active == 0 && m.prefilling == 0 && m.queued == 0, "nothing is left behind");
+    require(m.prefix_entries <= arena, "no more entries than slots");
+    return Outcome{engine->op_stream(), sched.prefix_digest(), m.prompt_tokens_computed};
+  };
+  int64_t with = 0, without = 0, differ = 0;
+  const char* count = std::getenv("DGPP_TEST_SHARED_READ_SEEDS");
+  const uint32_t seeds = count && *count ? std::max(400, std::stoi(count)) : 400;
+  for (uint32_t seed = 1; seed <= seeds; ++seed) {
+    try {
+      const Outcome on = run(seed, true), again = run(seed, true), off = run(seed, false);
+      require(on.ops == again.ops && on.digest == again.digest, "a replay makes other decisions");
+      with += on.computed;
+      without += off.computed;
+      differ += on.ops != off.ops;
+    } catch (const std::exception& e) {
+      throw std::runtime_error("seed " + std::to_string(seed) + ": " + e.what());
+    }
+  }
+  require(differ > seeds / 2 && with < without,
+          "over the seeds the shared read saves tokens: " + std::to_string(with) +
+              " computed against " + std::to_string(without) + ", " + std::to_string(differ) +
+              " seeds decided otherwise");
+  std::printf(
+      "[ .. ] %u random bursts: %lld tokens computed (%lld with the key off), %lld seeds "
+      "decided otherwise\n",
+      seeds, static_cast<long long>(with), static_cast<long long>(without),
+      static_cast<long long>(differ));
+}
+
+DGPP_TEST(scheduler_prefixCache_sharedReadNeedsHeadSnapshotsAndABudget) {
+  for (const bool head : {false, true}) {
+    ChunkFakeEngine engine;
+    engine.set_prefix_arena(6, 2, 4);
+    dgpp::sched::AdmissionPolicy policy;
+    policy.prefix_head_snapshots = head;
+    policy.prefill_budget_tokens = head ? 0 : 4;
+    policy.prefix_shared_read = true;
+    bool refused = false;
+    try {
+      Scheduler sched(&engine, {}, 0, policy);
+    } catch (const std::invalid_argument& e) {
+      refused = std::string(e.what()).find("prefix_shared_read") != std::string::npos;
+    }
+    require(refused, "a setting that could not take effect is refused by name");
   }
 }
 

@@ -97,6 +97,12 @@ PrefixCache::PrefixCache(const Config& cfg) : cfg_(cfg) {
   for (int s = 0; s < cfg_.slots; ++s) free_.push_back(s);
 }
 
+int PrefixCache::available_slots() const {
+  int n = free_slots();
+  for (const Entry& e : entries_) n += e.live && !e.attached && !e.busy;
+  return n;
+}
+
 int PrefixCache::live_entries() const {
   int n = 0;
   for (const Entry& e : entries_) n += e.live ? 1 : 0;
