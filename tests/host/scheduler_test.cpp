@@ -4895,6 +4895,79 @@ DGPP_TEST(scheduler_prefixCache_sameToolsUnderAnotherSystemPromptAreReused) {
   }
 }
 
+static SchedulerRequest opening_request(const std::string& id, int length, int opening, int suffix) {
+  auto prompt = counted_prompt(length);
+  for (int i = opening; i < length; ++i) prompt[static_cast<size_t>(i)] += suffix * 1000;
+  auto r = make_cached_request(id, std::move(prompt), {opening, length - 1}, 1);
+  r.head_boundary = opening;
+  return r;
+}
+
+static dgpp::sched::AdmissionPolicy shared_read_policy() {
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefill_budget_tokens = 16;
+  policy.prefix_head_snapshots = true;
+  policy.prefix_shared_read = true;
+  return policy;
+}
+
+DGPP_TEST(scheduler_prefixCache_sharedOpeningOnDocumentCut) {
+  // At 68 tokens with 16-token chunks the regular document cut is 48.
+  // Keep one copy and make it available before the reader reaches 68.
+  ChunkSharedPrefixEngine engine(2, 2000, 8);
+  engine.set_prefix_arena(8, 4, 16);
+  for (int slot = 0; slot < 2; ++slot) engine.arm(slot, {10}, 1);
+  Scheduler sched(&engine, {}, 0, shared_read_policy());
+  sched.submit(opening_request("a", 68, 48, 1));
+  sched.submit(opening_request("b", 68, 48, 2));
+  for (int t = 0; t < 4; ++t) sched.tick();
+  const auto m = sched.meters();
+  require(m.prefix_head_snapshots == 1 && m.prefix_tokens_saved == 48 && m.prefilling == 2,
+          "the document cut is shared as soon as the opening is ready: " + engine.op_stream());
+  sched.run_to_completion();
+  require(sched.meters().prompt_tokens_computed == 88, "the opening is read only once");
+}
+
+DGPP_TEST(scheduler_prefixCache_sharedOpeningChecksLookahead) {
+  for (bool match : {false, true}) {
+    ChunkSharedPrefixEngine engine(2, 2000, 8);
+    engine.prefill_lookahead_ = true;
+    for (int slot = 0; slot < 2; ++slot) engine.arm(slot, {10}, 1);
+    Scheduler sched(&engine, {}, 0, shared_read_policy());
+    auto a = opening_request("a", 112, 80, 1);
+    auto b = opening_request("b", 112, 80, 2);
+    if (match) b.prompt[80] = a.prompt[80];
+    sched.submit(a);
+    sched.submit(b);
+    sched.tick();
+    require(sched.meters().queued == (match ? 1 : 0), "only a compatible draft can wait");
+    sched.run_to_completion();
+    require(sched.meters().prefix_tokens_saved == (match ? 80 : 0), "the wait predicts reuse");
+  }
+}
+
+DGPP_TEST(scheduler_prefixCache_sharedOpeningNeedsAnArenaSlot) {
+  // With one slot the deepest snapshot takes it. With three, an earlier
+  // unrelated reader takes two of them before the matching pair begins.
+  for (int arena : {1, 3, 4}) {
+    ChunkSharedPrefixEngine engine(4, 2000, arena);
+    for (int slot = 0; slot < 4; ++slot) engine.arm(slot, {10}, 1);
+    Scheduler sched(&engine, {}, 0, shared_read_policy());
+    if (arena > 1) {
+      auto other = opening_request("other", 112, 80, 0);
+      other.prompt[0] += 1;
+      sched.submit(other);
+    }
+    for (int i = arena > 1 ? 1 : 0; i < 4; ++i)
+      sched.submit(opening_request("r" + std::to_string(i), 112, 80, i));
+    sched.tick();
+    require(sched.meters().queued == (arena == 4 ? 2 : 0),
+            "wait only when a reader can claim the opening: " + engine.op_stream());
+    sched.run_to_completion();
+    require(sched.meters().prefix_hits == (arena == 4 ? 2 : 0), "every waiting request attaches");
+  }
+}
+
 DGPP_TEST(scheduler_prefixCache_conversationsArrivingTogetherReadTheirOpeningOnce) {
   // Two 20-token prompts share a 6-token opening and arrive together, read in
   // 4-token chunks. The second waits for the head snapshot, which is published

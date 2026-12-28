@@ -1070,13 +1070,25 @@ class Scheduler {
   // differ from its rows in a group walk (the DSA sites are not
   // split-invariant).
   std::vector<int64_t> cut_boundaries(const Request& r) const;
+  // Project the same arena allocation order as begin_prefill before a
+  // group starts. Planned attaches are retained separately in the cache.
+  struct OpeningPlans {
+    struct Head {
+      const Request* reader;
+      int64_t position;
+      int slots_needed;
+    };
+    int snapshots = 0;
+    std::vector<Head> heads;
+    void add(const Request& reader, const PrefixPlan& plan);
+  };
   // Whether queued request `r` should let a peer read their common opening
-  // (the tools and system messages) first: a reader, or a request in `begins`
+  // (the tools and system messages) first: a reader, or a request in `plans`
   // about to start, holds a slot for the head snapshot `r` would attach to.
   // The wait ends when that reader has passed the opening or is gone, and at the
   // latest when the walks have read the opening once for every slot since the
   // wait began.
-  bool waits_for_opening(const Request& r, const std::vector<int>& begins = {}) const;
+  bool waits_for_opening(const Request& r, const OpeningPlans* plans = nullptr) const;
   // The free slots kept for the requests that wait for an opening.
   int slots_kept_for_openings() const;
   void finish_prefill_snapshot(Request& r, int slot, int64_t position, bool taken,

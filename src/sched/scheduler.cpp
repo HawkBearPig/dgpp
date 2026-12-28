@@ -340,6 +340,10 @@ Scheduler::PrefixPlan Scheduler::plan_prefix(const Request& r) const {
              at != plan.body_snap_position;
     };
     const int64_t opening = r.spec.head_boundary > 0 ? (r.spec.head_boundary / align) * align : 0;
+    // A named opening can coincide with the regular document cut. Keep
+    // one snapshot and publish it as a head while the suffix is still read.
+    if (policy_.prefix_shared_read && opening == plan.body_snap_position)
+      plan.body_snap_position = 0;
     // The first boundary with a prefix before it. Inside a named opening one
     // below the floor is passed over: a template may write a short block, then
     // the tools, then the system prompt, and a conversation with the same tools
@@ -456,7 +460,15 @@ bool Scheduler::evict_to_fit(Request& r, int64_t& free_blocks) {
   }
 }
 
-bool Scheduler::waits_for_opening(const Request& r, const std::vector<int>& begins) const {
+void Scheduler::OpeningPlans::add(const Request& reader, const PrefixPlan& plan) {
+  snapshots += plan.snap_position > 0;
+  if (plan.head_snap_position > 0)
+    heads.push_back({&reader, plan.head_snap_position, ++snapshots});
+  snapshots += plan.body_snap_position > 0;
+  snapshots += plan.tools_snap_position > 0;
+}
+
+bool Scheduler::waits_for_opening(const Request& r, const OpeningPlans* plans) const {
   if (!policy_.prefix_shared_read || r.spec.head_boundary <= 0 || !r.spec.images.empty() ||
       !cache_on(r))
     return false;
@@ -464,9 +476,11 @@ bool Scheduler::waits_for_opening(const Request& r, const std::vector<int>& begi
   const int64_t head = (r.spec.head_boundary / align) * align;
   if (head < std::max<int64_t>(1, policy_.prefix_min_tokens)) return false;
   const auto same_opening = [&](const Request& peer) {
+    // Match PrefixCache::find_exact: a shifted draft has consumed the
+    // token just beyond the cut. Both prompts have a suffix at this cut.
+    const auto end = r.spec.prompt.begin() + head + (prefix_info_.prefill_lookahead ? 1 : 0);
     return peer.spec.images.empty() && static_cast<int64_t>(peer.spec.prompt.size()) > head &&
-           std::equal(r.spec.prompt.begin(), r.spec.prompt.begin() + head,
-                      peer.spec.prompt.begin());
+           std::equal(r.spec.prompt.begin(), end, peer.spec.prompt.begin());
   };
   // Tokens, not a clock: every rank must end the wait on the same tick. A
   // reader sharing the budget with every other slot is past the opening once
@@ -475,21 +489,19 @@ bool Scheduler::waits_for_opening(const Request& r, const std::vector<int>& begi
   const int64_t read =
       r.opening_wait_from < 0 ? 0 : prefill_chunk_computed_tokens_ - r.opening_wait_from;
   if (read > head * slots) return false;
-  bool peer_reads = false;
   for (const Request& peer : requests_)
     if (peer.state == State::kPrefilling && !peer.cancel_requested && !peer.stop_requested &&
         peer.prefill_head_slot >= 0 && peer.prefill_head_position == head &&
         // Past the opening with the slot still held, the snapshot was not taken.
         peer.attached_tokens + peer.prefill_computed < head &&
         same_opening(peer))
-      peer_reads = true;
-  for (const int b : begins) {
-    const Request& peer = requests_[static_cast<size_t>(b)];
-    if (!peer_reads && cache_on(peer) && same_opening(peer) &&
-        plan_prefix(peer).head_snap_position == head)
-      peer_reads = true;
-  }
-  return peer_reads && plan_prefix(r).attach_position < head;
+      return plan_prefix(r).attach_position < head;
+  if (plans)
+    for (const auto& cut : plans->heads)
+      if (cut.position == head && same_opening(*cut.reader) &&
+          cut.slots_needed <= cache_.available_slots())
+        return plan_prefix(r).attach_position < head;
+  return false;
 }
 
 int Scheduler::slots_kept_for_openings() const {
@@ -1836,18 +1848,23 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
   bool chunk_tick = prefill_in_flight;
   if (group_advance) {
     int64_t readers = 0;
-    std::vector<int> starting;
+    OpeningPlans starting;
+    PlannedPrefixes projected(cache_);
     int open_slots = static_cast<int>(std::count(slots_.begin(), slots_.end(), -1));
     for (size_t i = 0; i < requests_.size(); ++i) {
       if (requests_[i].state == State::kPrefilling) {
         ++readers;
       } else if (requests_[i].state == State::kQueued && open_slots > 0 && requests_[i].restore_op == 0 &&
                  !requests_[i].restore_blocked) {
-        const bool waits = waits_for_opening(requests_[i], starting);
+        const bool waits = waits_for_opening(requests_[i], &starting);
         if (!waits && !needs_chunked_prefill(static_cast<int>(i), budget)) continue;
         if (!waits) {
           ++readers;
-          starting.push_back(static_cast<int>(i));
+          if (policy_.prefix_shared_read) {
+            const PrefixPlan plan = plan_prefix(requests_[i]);
+            projected.retain(plan.attach_entry);
+            starting.add(requests_[i], plan);
+          }
         }
         --open_slots;
       }
@@ -1890,6 +1907,7 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
     // the budget has aligned shares left (arrivals that came together are
     // read in together): the walk is bounded by the budget, not by them.
     {
+      OpeningPlans openings;
       int open_slots = static_cast<int>(std::count(slots_.begin(), slots_.end(), -1));
       int64_t free_blocks =
           engine_->pool_blocks_total() - engine_->pool_blocks_in_use();
@@ -1900,7 +1918,7 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
         // ops that block it, does not begin cold: its deepest state is on
         // its way into memory.
         if (requests_[i].restore_op != 0 || requests_[i].restore_blocked) continue;
-        if (waits_for_opening(requests_[i], begins)) {
+        if (waits_for_opening(requests_[i], &openings)) {
           --open_slots;  // kept for it: a later arrival does not start in its place
           continue;
         }
@@ -1917,6 +1935,7 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
         begins.push_back(static_cast<int>(i));
         planned_prefixes.retain(plan.attach_entry);
         if (!group_advance) break;
+        if (policy_.prefix_shared_read) openings.add(requests_[i], plan);
         free_blocks -= need;
         --open_slots;
       }

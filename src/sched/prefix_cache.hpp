@@ -86,6 +86,8 @@ class PrefixCache {
   const Config& config() const { return cfg_; }
   int slots() const { return cfg_.slots; }
   int free_slots() const { return static_cast<int>(free_.size()); }
+  // Unclaimed slots and those evict_lru can reclaim, excluding planned attaches.
+  int available_slots() const;
   int live_entries() const;
   size_t image_bytes() const;
   const Stats& stats() const { return stats_; }
