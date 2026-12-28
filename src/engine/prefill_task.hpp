@@ -20,7 +20,7 @@ struct PrefillTask {
   std::vector<int64_t> prompt, boundaries;
   std::vector<ImageInput> images;
   Plan plan;
-  typename Model::SnapshotRequest snap, body_snap, head_snap;
+  typename Model::SnapshotRequest snap, body_snap, head_snap, tools_snap;
   std::function<Progress(int64_t)> advance;
   std::function<Progress(int64_t, bool)> after;
   // Some diagnostic model facades do not implement resumable execution.
@@ -38,6 +38,10 @@ struct PrefillTask {
     if (head_snap.taken && !plan.head_snap_taken) {
       arena.commit(plan.head_snap_slot, head_snap);
       plan.head_snap_taken = true;
+    }
+    if (tools_snap.taken && !plan.tools_snap_taken) {
+      arena.commit(plan.tools_snap_slot, tools_snap);
+      plan.tools_snap_taken = true;
     }
   }
 
@@ -67,6 +71,11 @@ struct PrefillTask {
       task->head_snap.next = snap;
       snap = &task->head_snap;
     }
+    if (input.tools_snap_slot >= 0) {
+      task->tools_snap = arena.request(input.tools_snap_slot, input.tools_snap_position);
+      task->tools_snap.next = snap;
+      snap = &task->tools_snap;
+    }
     // At the slot's position, or inside it on a family that opens on a
     // snapshot's first tokens (the arena refuses any other difference).
     if (input.attach_slot >= 0) arena.attach(req, input.attach_slot, input.attach_position);
@@ -90,6 +99,7 @@ struct PrefillTask {
       progress.snap_taken = task->plan.snap_taken;
       progress.body_snap_taken = task->plan.body_snap_taken;
       progress.head_snap_taken = task->plan.head_snap_taken;
+      progress.tools_snap_taken = task->plan.tools_snap_taken;
       if (done) progress.first_token = finish(task->prompt, cursor->output);
       return progress;
     };

@@ -436,7 +436,8 @@ struct ClusterConfig {
     // What the memory plan check keeps free beyond the plan on each node.
     double memory_headroom_gib = 0.0;
     int prefix_min_tokens = 1024;       // no prefix snapshot below this position (0: every cut)
-    bool prefix_head_snapshots = true;  // a cold prompt also keeps its first structural cut (the system prompt's end)
+    bool prefix_head_snapshots =
+        true;  // a cold prompt also keeps the cut where its opening ends (tools and system prompt)
     bool prefix_partial_hits = true;    // a prompt opens on the tokens it shares with a deeper entry
     bool prefix_tail_snapshots = true;  // an answer that ended inside a multi-token step keeps its entry at its last token
     // prompt_cache_key pins protect their entries while the pinned entries

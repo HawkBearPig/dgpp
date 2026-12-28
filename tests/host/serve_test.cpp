@@ -49,6 +49,7 @@
 #include "serve/image_inputs.hpp"
 #include "serve/json_out.hpp"
 #include "serve/prefill_policy.hpp"
+#include "serve/prompt_opening.hpp"
 #include "serve/serve_stats.hpp"
 #include "text/chat_template.hpp"
 #include "text/dsv41_prompt.hpp"
@@ -245,6 +246,22 @@ class FakeEngine : public SchedulerEngine {
                             std::to_string(plan->attach_position));
     }
     const int32_t token = prefill(req, prompt);
+    if (plan->head_snap_slot >= 0) {
+      pinned_[plan->head_snap_slot] =
+          (plan->head_snap_position + block_tokens_ - 1) / block_tokens_;
+      plan->head_snap_taken = true;
+      std::lock_guard<std::mutex> lock(armed_mu_);
+      prefix_ops_.push_back("H:" + std::to_string(req) + ":" +
+                            std::to_string(plan->head_snap_position));
+    }
+    if (plan->tools_snap_slot >= 0) {
+      pinned_[plan->tools_snap_slot] =
+          (plan->tools_snap_position + block_tokens_ - 1) / block_tokens_;
+      plan->tools_snap_taken = true;
+      std::lock_guard<std::mutex> lock(armed_mu_);
+      prefix_ops_.push_back("T:" + std::to_string(req) + ":" +
+                            std::to_string(plan->tools_snap_position));
+    }
     if (plan->snap_slot >= 0) {
       pinned_[plan->snap_slot] = plan->snap_position / block_tokens_ +
                                  (plan->snap_position % block_tokens_ != 0 ? 1 : 0);
@@ -561,7 +578,9 @@ class FakeFrontend : public ModelFrontend {
     if (render_hook) return render_hook(globals);
     {
       std::lock_guard<std::mutex> lock(mu_);
-      last_globals_ = json_of(globals);
+      // The service's second rendering, which finds the opening, is not the request's.
+      const std::string json = json_of(globals);
+      if (json.find("opening probe") == std::string::npos) last_globals_ = json;
     }
     std::string out;
     for (const auto& msg : globals.at("messages").items()) {
@@ -4597,6 +4616,85 @@ DGPP_TEST(serve_prefixCache_boundariesAttachOptOutAndMetrics) {
               met.find("\"ttft_hit_count\":1") != std::string::npos &&
               met.find("\"ttft_miss_count\":2") != std::string::npos,
           "metrics: " + met);
+}
+
+// The opening of a chat holds its tools and leading system messages, whichever
+// of them it has. 0 without either, -1 when the template cannot render them alone.
+DGPP_TEST(serve_openingBoundary_coversWhatThePromptOpensWith) {
+  class Rows : public FakeFrontend {
+   public:
+    bool whole_chat_only = false;
+    ChatInput prepare_chat(const dgpp::minijson::Value& globals) const override {
+      ChatInput out;
+      const auto part = [&](int64_t marker, const std::string& text) {
+        out.tokens.push_back(marker);
+        for (const char c : text) out.tokens.push_back(1000 + static_cast<unsigned char>(c));
+      };
+      const auto& messages = globals.at("messages").items();
+      if (whole_chat_only && messages.back().at("content").as_string() != "ask")
+        throw std::invalid_argument("the template needs the whole conversation");
+      if (const auto* tools = globals.find("tools"); tools && !tools->items().empty())
+        part(1, "tools");
+      for (const auto& m : messages)
+        part(m.at("role").as_string() == "user" ? 3 : 2, std::string(m.at("content").as_string()));
+      part(4, "");
+      return out;
+    }
+  } frontend;
+  const auto at = [&](const std::string& body) {
+    const std::string json = "{" + body + "}";  // the parsed values point into it
+    const auto doc = dgpp::minijson::parse(json);
+    const auto prompt = frontend.prepare_chat(doc.root).tokens;
+    return dgpp::serve::opening_boundary(frontend, doc.root, prompt,
+                                         dgpp::serve::role_boundaries(prompt, {1, 2, 3, 4}, -1));
+  };
+  const std::string tools = "\"tools\":[{\"type\":\"function\"}],";
+  const std::string sys = "{\"role\":\"system\",\"content\":\"rules\"},";
+  const std::string more = "{\"role\":\"developer\",\"content\":\"more\"},";
+  const std::string ask = "{\"role\":\"user\",\"content\":\"ask\"}";
+  require(at("\"messages\":[" + sys + ask + "]") == 6, "a system prompt");
+  require(at("\"messages\":[" + sys + more + ask + "]") == 11, "two system messages");
+  require(at(tools + "\"messages\":[" + ask + "]") == 6, "tools without a system prompt");
+  require(at(tools + "\"messages\":[" + sys + ask + "]") == 12, "tools and a system prompt");
+  require(at("\"messages\":[" + ask + "]") == 0, "neither");
+  frontend.whole_chat_only = true;
+  require(at("\"messages\":[" + sys + ask + "]") == -1,
+          "a template that refuses the opening alone");
+}
+
+// The head snapshot stands where the leading system messages end, whatever
+// breaks the template puts before that. The fake arena aligns at 4.
+DGPP_TEST(serve_prefixCache_headSnapshotStandsBeforeTheFirstUserMessage) {
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefix_head_snapshots = true;
+  ServiceRig rig(/*queue_limit=*/8, dgpp::sample::greedy_params(),
+                 /*can_sample=*/false, std::nullopt, /*with_markers=*/false,
+                 /*reasoning_in_content=*/false, policy, /*prefix_slots=*/8);
+  const auto post = [&](const std::string& messages) {
+    const std::string body =
+        "{\"model\":\"" + kModel + "\",\"messages\":[" + messages + "],\"max_tokens\":1}";
+    Client c(rig.port());
+    c.send_all(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: t\r\n"
+        "Content-Type: application/json\r\nContent-Length: " +
+        std::to_string(body.size()) + "\r\n\r\n" + body);
+    const std::string resp = c.read_until("usage", 5000) + c.read_available(300);
+    require(resp.find("200 OK") != std::string::npos,
+            "the request answers: " + resp.substr(0, 200));
+  };
+  // "tool|" ends at 4, the system text at 12; the user's marker is at 12.
+  const std::string sys = "{\"role\":\"system\",\"content\":\"tool|systems\"},";
+  post(sys + "{\"role\":\"user\",\"content\":\"|first one|end\"}");
+  const size_t before = rig.engine.prefix_ops().size();
+  post(sys + "{\"role\":\"user\",\"content\":\"|other two|end\"}");
+  std::string joined;
+  for (const std::string& op : rig.engine.prefix_ops()) joined += op + " ";
+  const auto ops = rig.engine.prefix_ops();
+  bool attached = false;
+  for (size_t i = before; i < ops.size(); ++i)
+    attached = attached ||
+               (ops[i][0] == 'X' && ops[i].size() > 3 && ops[i].substr(ops[i].rfind(':')) == ":12");
+  require(attached, "the second conversation attaches at the system prompt's end: " + joined);
 }
 
 // A template that writes no generation prompt: the model opens its turn

@@ -547,6 +547,7 @@ void test_journal_codec() {
     r.prompt = {9, 8, 7, 6, 5, 4, 3, 2, 1};
     r.max_steps = 2;
     r.boundaries = {3, 6};
+    r.head_boundary = 3;
     r.no_cache = true;
     r.cache_key = "agent-7";
     ev.submits.push_back(r);
@@ -556,6 +557,7 @@ void test_journal_codec() {
     ev.op_digest = 18446744073709551533ull;
     const std::string line = dgpp::serve::encode_journal_tick(ev);
     require(line.find("\"b\":[3,6]") != std::string::npos &&
+                line.find("\"hb\":3") != std::string::npos &&
                 line.find("\"nc\":1") != std::string::npos &&
                 line.find("\"ck\":\"agent-7\"") != std::string::npos &&
                 line.find("\"pd\":\"18446744073709551557\"") != std::string::npos &&
@@ -563,6 +565,7 @@ void test_journal_codec() {
             "codec: cache fields on the wire: " + line);
     const dgpp::serve::JournalRecord b2 = dgpp::serve::decode_journal_line(line);
     require(b2.submits.size() == 1 && b2.submits[0].boundaries == r.boundaries &&
+                b2.submits[0].head_boundary == 3 &&
                 b2.submits[0].no_cache && b2.submits[0].cache_key == "agent-7" && b2.has_prefix_digest &&
                 b2.prefix_digest == ev.prefix_digest && b2.has_op_digest &&
                 b2.op_digest == ev.op_digest,

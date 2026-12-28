@@ -175,6 +175,10 @@ std::string encode_journal_tick(const GenerationService::PassEvents& events) {
         }
         out += "]";
       }
+      if (r.head_boundary >= 0) {
+        out += ",\"hb\":";
+        append_json_int(&out, r.head_boundary);
+      }
       if (r.no_cache) out += ",\"nc\":1";
       if (!r.cache_key.empty()) {
         out += ",\"ck\":";
@@ -1351,6 +1355,11 @@ JournalRecord decode_journal_line(std::string_view line) {
                                      "' has a non-numeric boundary");
           r.boundaries.push_back(t.as_int());
         }
+      }
+      if (const dgpp::minijson::Value* hb = item.find("hb")) {
+        if (!hb->is_number() || hb->as_int() < 0)
+          throw std::runtime_error("journal: submit '" + r.id + "' has a bad head boundary");
+        r.head_boundary = hb->as_int();
       }
       if (const dgpp::minijson::Value* nc = item.find("nc")) {
         if (!nc->is_number() || (nc->as_int() != 0 && nc->as_int() != 1))

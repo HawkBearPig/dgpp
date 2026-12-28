@@ -131,8 +131,9 @@ the history up to that point. Several snapshots can share the same blocks.
   Raising it can leave more slots for long histories. Short prompts can still
   reuse existing entries but have fewer opportunities to save their own.
 - **`engine.prefix_head_snapshots`** spends an extra slot where supported
-  to save a common opening, such as a system prompt that survives a
-  conversation rewrite.
+  to save the tools and system prompt that open a conversation, and a second
+  one when the tools end past `prefix_min_tokens`. New conversations and
+  rewritten ones resume there.
 - **`prompt_cache_key`** gives a request's entries priority during eviction
   within the [pinning budget](configuration.md#prefix-caching). A tool
   client can give priority to a long-lived conversation. Reuse still

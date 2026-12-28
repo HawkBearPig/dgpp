@@ -2537,7 +2537,7 @@ int main(int argc, char** argv) {
       "  [--prefix-min-tokens N (default 1024)]: no prefix-cache entry below this position; a\n"
       "    short prompt attaches to what exists but never takes a snapshot slot\n"
       "  [--prefix-head-snapshots | --no-prefix-head-snapshots (default on)]: a cold prompt\n"
-      "    also keeps the cut at its first structural boundary (a long system prompt's end)\n"
+      "    also keeps the cut where its opening ends (the tools and the system prompt)\n"
       "  [--prefix-partial-hits | --no-prefix-partial-hits (default on)]: a prompt that parts\n"
       "    from every cached entry before the entry's position opens on the tokens it shares\n"
       "    with the nearest one (families whose cache state is positional only)\n"
@@ -2660,7 +2660,7 @@ int main(int argc, char** argv) {
   dgpp::sched::PrefillLatencyTuning prefill_latency;
   std::optional<bool> prefill_early_admission_override;
   // The prefix cache's entry policy (2026-09-28): no entry below the floor,
-  // and a cold prompt keeps the cut at its first structural boundary.
+  // and a cold prompt keeps the cut where its opening ends.
   int prefix_min_tokens = 1024;
   bool prefix_head_snapshots = true;
   bool prefix_partial_hits = true;

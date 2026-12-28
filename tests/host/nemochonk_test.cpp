@@ -14,6 +14,7 @@
 #include "models/nemochonk/loader.hpp"
 #include "serve/checkpoint_asset.hpp"
 #include "serve/nemochonk_frontend.hpp"
+#include "serve/prompt_opening.hpp"
 #include "text/tool_grammar.hpp"
 
 namespace {
@@ -145,6 +146,40 @@ void check_index_plan(int world) {
   run.decode = false;
   run.capture = true;
   check(IndexPlan(run, &bus, 0, world).shards.empty(), "capture must stay local");
+}
+
+// Two conversations with the same tools and system prompt get one head
+// boundary, behind both and in front of the user message.
+void check_opening(const dgpp::serve::NemoChonkFrontend& frontend) {
+  auto ids = frontend.boundary_token_ids();
+  std::sort(ids.begin(), ids.end());
+  const auto head = [&](const std::string& system, const std::string& user,
+                        std::vector<int64_t>* opening) {
+    const std::string json =  // the parsed values point into it
+        "{\"messages\":[" +
+        (system.empty() ? "" : "{\"role\":\"system\",\"content\":\"" + system + "\"},") +
+        "{\"role\":\"user\",\"content\":\"" + user +
+        "\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"last_tool\","
+        "\"description\":\"d\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{}}}}]}";
+    const auto doc = dgpp::minijson::parse(json);
+    const auto prompt = frontend.prepare_chat(doc.root).tokens;
+    const auto cuts = dgpp::serve::role_boundaries(prompt, ids, frontend.self_opened_turn_marker());
+    const int64_t at = dgpp::serve::opening_boundary(frontend, doc.root, prompt, cuts);
+    check(at > 0 && at < static_cast<int64_t>(prompt.size()), "the prompt has an opening");
+    opening->assign(prompt.begin(), prompt.begin() + at);
+    return at;
+  };
+  std::vector<int64_t> a, b;
+  check(head("Rules. END_OF_SYSTEM", "Explain this.", &a) ==
+                head("Rules. END_OF_SYSTEM", "Rename it.", &b) &&
+            a == b,
+        "two conversations share one opening");
+  const std::string text = frontend.decode_ids(a);
+  check(text.find("END_OF_SYSTEM") != std::string::npos &&
+            text.find("last_tool") != std::string::npos &&
+            text.find("Explain") == std::string::npos,
+        "the opening holds the system prompt and the tools, and ends before the user message");
 }
 
 void check_message_order(const dgpp::serve::NemoChonkFrontend& frontend) {
@@ -302,6 +337,7 @@ int main(int argc, char** argv) try {
     ++count;
   }
   check(count >= 16, "empty or incomplete Tekken fixture");
+  check_opening(frontend);
   check_message_order(frontend);
   check_tools(tok);
   return 0;

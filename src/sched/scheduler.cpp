@@ -322,22 +322,32 @@ Scheduler::PrefixPlan Scheduler::plan_prefix(const Request& r) const {
         body >= floor_tokens)
       plan.body_snap_position = body;
   }
-  // The head cut (2026-09-28): the aligned image of the prompt's first
-  // structural boundary past its start — a long system prompt's end — so
-  // the next conversation under the same system prompt, or the turn after
-  // a client compacted its history, attaches there instead of prefilling
-  // the head cold (the replay: 18K tokens on each of 24 post-compaction
-  // turns). Taken on the same walk as the deepest cut, under the same
-  // floor, only on a family whose extra snapshots preserve the walk.
+  // The head cut (2026-09-28): the aligned image of the end of the
+  // conversation's opening — the tools and the system prompt — so the next
+  // conversation under the same opening, or the turn after a client compacted
+  // its history, attaches there instead of prefilling the head cold (the
+  // replay: 18K tokens on each of 24 post-compaction turns). A request that
+  // names no opening cuts at its first structural boundary past the start.
+  // Taken on the same walk as the deepest cut, under the same floor, only on a
+  // family whose extra snapshots preserve the walk.
   if (policy_.prefix_head_snapshots && prefix_info_.body_snapshots) {
+    const auto usable = [&](int64_t at) {
+      return at >= floor_tokens && at > plan.attach_position && at < plan.snap_position &&
+             at != plan.body_snap_position;
+    };
+    const int64_t opening = r.spec.head_boundary > 0 ? (r.spec.head_boundary / align) * align : 0;
+    // The first boundary with a prefix before it. Inside a named opening one
+    // below the floor is passed over: a template may write a short block, then
+    // the tools, then the system prompt, and a conversation with the same tools
+    // under another system prompt attaches behind the tools.
+    int64_t first = 0;
     for (const int64_t b : r.spec.boundaries) {
-      const int64_t head = (b / align) * align;
-      if (head <= 0) continue;  // the opening marker: no prefix before it
-      if (head >= floor_tokens && head > plan.attach_position && head < plan.snap_position &&
-          head != plan.body_snap_position)
-        plan.head_snap_position = head;
-      break;
+      first = (b / align) * align;
+      if (first > 0 && (opening == 0 || first >= floor_tokens)) break;
     }
+    const int64_t head = opening > 0 ? opening : first;
+    if (head > 0 && usable(head)) plan.head_snap_position = head;
+    if (first > 0 && first < opening && usable(first)) plan.tools_snap_position = first;
   }
   // The cold tier (issue #26): a disk entry deeper than what memory offers
   // is worth a restore first; one at the same cut is the memory entry's
@@ -404,14 +414,28 @@ int64_t Scheduler::new_blocks(const Request& r, const PrefixPlan& plan) const {
   if (plan.snap_position > 0) blocks += snapshot_blocks(plan.snap_position);
   if (plan.body_snap_position > 0) blocks += snapshot_blocks(plan.body_snap_position);
   if (plan.head_snap_position > 0) blocks += snapshot_blocks(plan.head_snap_position);
+  if (plan.tools_snap_position > 0) blocks += snapshot_blocks(plan.tools_snap_position);
   if (cache_on(r) && bt > std::max<int64_t>(1, prefix_info_.align)) blocks += 1;
   return std::max<int64_t>(blocks, 0);
 }
 
-bool Scheduler::evict_to_fit(const Request& r, int64_t& free_blocks) {
+bool Scheduler::evict_to_fit(Request& r, int64_t& free_blocks) {
+  const int64_t total = engine_->pool_blocks_total();
   for (;;) {
     const PrefixPlan plan = plan_prefix(r);
-    if (new_blocks(r, plan) <= free_blocks) return true;
+    const int64_t need = new_blocks(r, plan);
+    if (need <= free_blocks) return true;
+    // Losing an attach can raise the quote even as eviction frees blocks.
+    // Recheck against the whole pool on every plan, so temporary pressure
+    // from another reader never disables caching by itself.
+    if (need > total && cache_on(r) && reserve_blocks(r) <= total) {
+      r.cache_off = true;
+      DGPP_LOG_INFO(
+          "sched: request '{}' runs without the prefix cache — the pool "
+          "({} blocks) cannot hold its reservation and the cache's blocks",
+          r.spec.id, total);
+      continue;
+    }
     if (plan.attach_entry >= 0) cache_.touch(plan.attach_entry, ticks_);
     const int slot = evict_memory_entry();
     if (slot < 0) return false;
@@ -442,28 +466,7 @@ int Scheduler::next_admissible() {
     if (free_slot() < 0) return -1;
     int64_t free_blocks =
         engine_->pool_blocks_total() - engine_->pool_blocks_in_use();
-    // A pool too small for the request WITH the cache's blocks (the cut
-    // entry's copy, the rolling headroom) but large enough without them
-    // admits the request cache-less rather than never: the same decision on
-    // every rank, from the same journaled request against the same pool.
-    if (cache_on(requests_[i]) &&
-        new_blocks(requests_[i], plan_prefix(requests_[i])) >
-            engine_->pool_blocks_total() &&
-        reserve_blocks(requests_[i]) <= engine_->pool_blocks_total()) {
-      requests_[i].cache_off = true;
-      DGPP_LOG_INFO(
-          "sched: request '{}' runs without the prefix cache — the pool "
-          "({} blocks) cannot hold its reservation and the cache's blocks",
-          requests_[i].spec.id, engine_->pool_blocks_total());
-    }
-    if (new_blocks(requests_[i], plan_prefix(requests_[i])) <= free_blocks)
-      return static_cast<int>(i);
-    // The prefix cache's entries pin blocks; the LRU unattached ones give
-    // way to a request that needs them (never a block a live request
-    // holds). Only reached when the request does not fit yet, so a fit
-    // from evict_to_fit implies at least one eviction happened.
-    if (cache_.enabled() && evict_to_fit(requests_[i], free_blocks))
-      return static_cast<int>(i);
+    if (evict_to_fit(requests_[i], free_blocks)) return static_cast<int>(i);
   }
   return -1;
 }
@@ -532,6 +535,12 @@ void Scheduler::validate_new(const SchedulerRequest& request) const {
           "' boundaries must be ascending positions inside the prompt");
     last = b;
   }
+  if (request.head_boundary < -1 ||
+      (request.head_boundary > 0 &&
+       !std::binary_search(request.boundaries.begin(), request.boundaries.end(),
+                           request.head_boundary)))
+    throw std::invalid_argument("Scheduler: request '" + request.id +
+                                "' head_boundary must be -1, 0 or one of its boundaries");
 }
 
 int Scheduler::queued_count() const {
@@ -770,6 +779,13 @@ void Scheduler::admit(int arrival) {
       else
         ++cache_.stats().skipped_no_slot;
     }
+    if (plan.tools_snap_position > 0) {
+      pp.tools_snap_slot = acquire_arena_slot(r.spec.id, plan.tools_snap_position);
+      if (pp.tools_snap_slot >= 0)
+        pp.tools_snap_position = plan.tools_snap_position;
+      else
+        ++cache_.stats().skipped_no_slot;
+    }
     try {
       engine_->prefill_monitor()->begin(slot, r.spec.id, static_cast<int64_t>(r.spec.prompt.size()),
                                        pp.attach_position);
@@ -780,6 +796,7 @@ void Scheduler::admit(int arrival) {
       if (plan.attach_entry >= 0) cache_.detach(plan.attach_entry);
       if (snap_slot >= 0) free_arena_slot(snap_slot);
       if (pp.head_snap_slot >= 0) free_arena_slot(pp.head_snap_slot);
+      if (pp.tools_snap_slot >= 0) free_arena_slot(pp.tools_snap_slot);
       if (pp.body_snap_slot >= 0) free_arena_slot(pp.body_snap_slot);
       throw;
     }
@@ -794,6 +811,8 @@ void Scheduler::admit(int arrival) {
     }
     finish_prefill_snapshot(r, snap_slot, plan.snap_position, pp.snap_taken);
     finish_prefill_snapshot(r, pp.head_snap_slot, pp.head_snap_position, pp.head_snap_taken,
+                            /*head=*/true);
+    finish_prefill_snapshot(r, pp.tools_snap_slot, pp.tools_snap_position, pp.tools_snap_taken,
                             /*head=*/true);
     finish_prefill_snapshot(r, pp.body_snap_slot, pp.body_snap_position, pp.body_snap_taken);
   }
@@ -854,6 +873,15 @@ void Scheduler::begin_prefill(int arrival, int64_t budget) {
         } else
           ++cache_.stats().skipped_no_slot;
       }
+      if (plan.tools_snap_position > 0) {
+        r.prefill_tools_slot = acquire_arena_slot(r.spec.id, plan.tools_snap_position);
+        r.prefill_tools_position = plan.tools_snap_position;
+        if (r.prefill_tools_slot >= 0) {
+          pp.tools_snap_slot = r.prefill_tools_slot;
+          pp.tools_snap_position = plan.tools_snap_position;
+        } else
+          ++cache_.stats().skipped_no_slot;
+      }
     }
     const int64_t reserved = initial_reserve_tokens(r.spec);
     engine_->prefill_monitor()->begin(slot, r.spec.id, static_cast<int64_t>(r.spec.prompt.size()),
@@ -878,6 +906,10 @@ void Scheduler::begin_prefill(int arrival, int64_t budget) {
     if (r.prefill_head_slot >= 0) {
       free_arena_slot(r.prefill_head_slot);
       r.prefill_head_slot = -1;
+    }
+    if (r.prefill_tools_slot >= 0) {
+      free_arena_slot(r.prefill_tools_slot);
+      r.prefill_tools_slot = -1;
     }
     throw;
   }
@@ -1006,6 +1038,9 @@ void Scheduler::apply_prefill_progress(int arrival, const SchedulerEngine::Prefi
   finish_prefill_snapshot(r, r.prefill_head_slot, r.prefill_head_position,
                           progress.head_snap_taken, /*head=*/true);
   r.prefill_head_slot = -1;
+  finish_prefill_snapshot(r, r.prefill_tools_slot, r.prefill_tools_position,
+                          progress.tools_snap_taken, /*head=*/true);
+  r.prefill_tools_slot = -1;
   finish_prefill_snapshot(r, r.prefill_body_slot, r.prefill_body_position,
                           progress.body_snap_taken);
   r.prefill_body_slot = -1;
@@ -1346,6 +1381,10 @@ void Scheduler::retire(int arrival, Result::Status status,
   if (r.prefill_head_slot >= 0) {
     free_arena_slot(r.prefill_head_slot);
     r.prefill_head_slot = -1;
+  }
+  if (r.prefill_tools_slot >= 0) {
+    free_arena_slot(r.prefill_tools_slot);
+    r.prefill_tools_slot = -1;
   }
   // The prefix cache's retire-time snapshot (M7): when the answer completed
   // with its committed position aligned — the exact position the close
@@ -1778,12 +1817,11 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
         // existing eligibility rules.
         if ((!policy_.prefill_early_admission || !requests_[i].spec.images.empty()) &&
             !needs_chunked_prefill(static_cast<int>(i), budget)) continue;
-        int64_t need = new_blocks(requests_[i], plan_prefix(requests_[i]));
-        if (need > free_blocks && !evict_to_fit(requests_[i], free_blocks)) continue;
+        if (!evict_to_fit(requests_[i], free_blocks)) continue;
         // The victim may have been the plan's attach entry; recompute so
         // the bookkeeping below matches the plan the begin itself takes.
         const PrefixPlan plan = plan_prefix(requests_[i]);
-        need = new_blocks(requests_[i], plan);
+        const int64_t need = new_blocks(requests_[i], plan);
         begins.push_back(static_cast<int>(i));
         planned_prefixes.retain(plan.attach_entry);
         if (!group_advance) break;

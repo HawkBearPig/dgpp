@@ -335,6 +335,11 @@ class SchedulerEngine {
     int head_snap_slot = -1;
     int64_t head_snap_position = 0;
     bool head_snap_taken = false;
+    // The first boundary at or above the floor when the opening goes on past
+    // it: a long tool list ahead of the system prompt.
+    int tools_snap_slot = -1;
+    int64_t tools_snap_position = 0;
+    bool tools_snap_taken = false;
   };
   struct PrefillProgress {
     int64_t computed_tokens = 0;
@@ -342,6 +347,7 @@ class SchedulerEngine {
     bool snap_taken = false;
     bool body_snap_taken = false;
     bool head_snap_taken = false;
+    bool tools_snap_taken = false;
   };
   virtual void begin_prefill(int, const std::vector<int64_t>&, int64_t, int64_t,
                              const PrefixPrefill&) {
@@ -636,6 +642,11 @@ struct SchedulerRequest {
   // the prompt ids. Empty: cuts at chunk multiples only. `no_cache` opts
   // the request out: no attach, no snapshot. Both ride the journal.
   std::vector<int64_t> boundaries;
+  // The boundary where the conversation's opening ends: the tools and the
+  // system messages, before the first user message. The head snapshot stands
+  // there. 0: the prompt has no such opening. -1: unknown (a raw prompt). For
+  // both the first boundary past the start stands in for it.
+  int64_t head_boundary = -1;
   bool no_cache = false;
   // prompt_cache_key: pins the prefix-cache entries this request creates
   // or attaches to — memory and the NVMe tier evict unpinned entries
@@ -689,8 +700,8 @@ struct AdmissionPolicy {
   // probe's entries must not push a 180K conversation out of the arena
   // (the single-Spark replay of 2026-09-28: three probes per turn emptied
   // a 13-slot arena every turn). With prefix_head_snapshots a cold prefill
-  // also keeps the cut at its first structural boundary past the start —
-  // a long system prompt's end — where the next conversation under that
+  // also keeps the cut at the end of its opening — the tools and the
+  // system prompt — where the next conversation under that
   // prompt, or the turn after a client compacted its history, attaches.
   int prefix_min_tokens = 0;
   bool prefix_head_snapshots = false;
@@ -1021,6 +1032,8 @@ class Scheduler {
     int64_t prefill_body_position = 0;
     int prefill_head_slot = -1;
     int64_t prefill_head_position = 0;
+    int prefill_tools_slot = -1;
+    int64_t prefill_tools_position = 0;
     int64_t prefill_computed = 0;
     int64_t attached_tokens = 0;
     int decode_passes = 0;
@@ -1034,6 +1047,7 @@ class Scheduler {
     int64_t snap_position = 0;
     int64_t body_snap_position = 0;
     int64_t head_snap_position = 0;
+    int64_t tools_snap_position = 0;
     int disk_entry = -1;  // a cold tier entry deeper than the memory attach (issue #26)
   };
   bool cache_on(const Request& r) const {
@@ -1122,9 +1136,10 @@ class Scheduler {
   // its own refcount on every reserved block, and a victim only drops the
   // cache's extra ref). The planned attach is touched first so it is
   // evicted last; the plan is recomputed after every eviction, because the
-  // victim may have been that entry. True when the request's new blocks
-  // fit; false when nothing evictable remains and they do not.
-  bool evict_to_fit(const Request& r, int64_t& free_blocks);
+  // victim may have been that entry. Fall back to an uncached request if
+  // only its reservation fits the whole pool. Return whether the resulting
+  // plan fits the caller's remaining blocks.
+  bool evict_to_fit(Request& r, int64_t& free_blocks);
   // The oldest queued request whose reservation fits a free slot (no
   // head-of-line blocking), or -1. With the prefix cache on it may EVICT
   // unattached entries (LRU) to make the blocks a request needs.

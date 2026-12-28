@@ -10,6 +10,7 @@
 //
 // Also asserts the loud-refusal contract: constructs outside the
 // supported subset must fail at compile time, naming the construct.
+#include <algorithm>
 #include <cstdio>
 #include <chrono>
 #include <cstdlib>
@@ -35,6 +36,7 @@ char** g_argv = nullptr;
 #include "models/glm/config.hpp"
 #include "serve/checkpoint_asset.hpp"
 #include "serve/frontend.hpp"
+#include "serve/prompt_opening.hpp"
 
 namespace {
 
@@ -315,26 +317,21 @@ DGPP_TEST(reasoning_effort_edge_nativeControlsForEveryCheckpoint) {
   require(none_rejected == !tpl.reads("enable_thinking"), "always-on checkpoint explicitly refuses none");
 }
 
-// The prompt-tail rules over every checkpoint cached on this node that
-// serves through a chat template (2026-10-22, the Flint rule): each
-// family's generation prompt — thinking on, thinking off where the
-// template reads a switch — rendered by the engine's template renderer
-// and tokenized by the checkpoint's tokenizer, under the family's
-// declaration (ChatMarkers::model_opens_thinking, the ServeFamily's
-// statement: Flint and MiMo-V2.6) and without it. The contract: no
-// prompt leaves thinking to the model without the declaration; under it
-// only a prompt the template left unsettled does — Flint's and MiMo's
-// generation prompts, never a GLM or Qwen one (they open <think> or
-// close the block), so the declaration is the family's alone and a
-// prompt's tokens never select it. DeepSeek and Ergo use native prompt
-// builders covered by their own prompt tests.
-DGPP_TEST(generation_prompt_tails_across_the_cached_checkpoints) {
+struct CachedChatTemplate {
+  std::string tag;
+  std::filesystem::path snap;
+  dgpp::ModelArchitecture arch;
+};
+
+std::vector<CachedChatTemplate> cached_chat_templates() {
   namespace fs = std::filesystem;
   const char* hub_env = std::getenv("HF_HUB_CACHE");
-  const fs::path hub = hub_env && *hub_env ? fs::path(hub_env)
-                                            : fs::path(std::getenv("HOME") ? std::getenv("HOME") : "") / ".cache/huggingface/hub";
+  const fs::path hub =
+      hub_env && *hub_env
+          ? fs::path(hub_env)
+          : fs::path(std::getenv("HOME") ? std::getenv("HOME") : "") / ".cache/huggingface/hub";
   if (!fs::is_directory(hub)) dgpp::test::skip("no Hugging Face cache on this node");
-  int checked = 0, declared = 0;
+  std::vector<CachedChatTemplate> templates;
   for (const auto& entry : fs::directory_iterator(hub)) {
     const std::string name = entry.path().filename().string();
     if (name.rfind("models--", 0) != 0 || !fs::is_directory(entry.path() / "snapshots")) continue;
@@ -359,9 +356,126 @@ DGPP_TEST(generation_prompt_tails_across_the_cached_checkpoints) {
     } catch (const std::exception&) {
       continue;  // a drafter or another non-served checkpoint
     }
-    if (arch == dgpp::ModelArchitecture::DeepseekV41 || arch == dgpp::ModelArchitecture::DeepseekV4 ||
-        arch == dgpp::ModelArchitecture::Ergo)
+    // Native prompt builders never run the checkpoint's Jinja template.
+    using Arch = dgpp::ModelArchitecture;
+    if (arch == Arch::DeepseekV41 || arch == Arch::DeepseekV4 || arch == Arch::Ergo ||
+        arch == Arch::NemoChonkFlash || arch == Arch::NemoChonkNano)
       continue;
+    templates.push_back({name.substr(8), snap, arch});
+  }
+  if (templates.empty()) dgpp::test::skip("no served chat template in the Hugging Face cache");
+  return templates;
+}
+
+// The opening of a conversation (tools and system messages) under every
+// chat template cached on this node: two conversations that share it get the
+// same head boundary, it is the last boundary before their prompts part, and
+// the tools and the system prompt stand whole in front of it.
+DGPP_TEST(opening_boundary_across_the_cached_checkpoints) {
+  const auto text = [](const std::string& word, int n) {
+    std::string out;
+    for (int i = 0; i < n; ++i) out += word + std::to_string(i) + " ";
+    return out;
+  };
+  const auto globals = [&](int tools, const std::string& system, const std::string& user,
+                           bool later_turns) {
+    std::string json = "{\"messages\":[";
+    if (!system.empty()) json += "{\"role\":\"system\",\"content\":\"" + system + "\"},";
+    json += "{\"role\":\"user\",\"content\":\"" + user + "\"}";
+    if (later_turns)
+      json +=
+          ",{\"role\":\"assistant\",\"content\":\"Done.\"},{\"role\":\"user\",\"content\":\"And "
+          "the next one?\"}";
+    json += "]";
+    if (tools > 0) {
+      json += ",\"tools\":[";
+      for (int i = 0; i < tools; ++i)
+        json += std::string(i ? "," : "") +
+                "{\"type\":\"function\",\"function\":{\"name\":\"tool_" + std::to_string(i) +
+                "\",\"description\":\"" + text("detail", 60) +
+                "\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":"
+                "\"string\"}}}}}";
+      json += "]";
+    }
+    return json + "}";
+  };
+  int checked = 0;
+  for (const auto& [tag, snap, arch] : cached_chat_templates()) {
+    const auto tok = dgpp::text::Tokenizer::load(
+        dgpp::serve::checkpoint_text_asset(snap.string(), "tokenizer.json").string());
+    const auto tpl = dgpp::text::ChatTemplate::load(
+        dgpp::serve::checkpoint_text_asset(snap.string(), "chat_template.jinja").string());
+    const dgpp::serve::TextFrontend frontend(&tok, &tpl);
+    std::vector<int64_t> ids = frontend.boundary_token_ids();
+    if (ids.empty()) continue;
+    std::sort(ids.begin(), ids.end());
+    struct Read {
+      std::vector<int64_t> prompt, cuts;
+      int64_t head;
+    };
+    const auto read = [&](int tools, const std::string& system, const std::string& user,
+                          bool later_turns = false) {
+      const std::string json =
+          globals(tools, system, user, later_turns);  // the parsed values point into it
+      const auto doc = dgpp::minijson::parse(json);
+      Read r;
+      r.prompt = frontend.prepare_chat(doc.root).tokens;
+      r.cuts = dgpp::serve::role_boundaries(r.prompt, ids, frontend.self_opened_turn_marker());
+      r.head = dgpp::serve::opening_boundary(frontend, doc.root, r.prompt, r.cuts);
+      return r;
+    };
+    const std::string system = text("rule", 400) + "END_OF_SYSTEM";
+    for (const int tools : {0, 2, 20}) {
+      const std::string at = tag + ", " + std::to_string(tools) + " tools: ";
+      const Read a = read(tools, system, "Explain this file."),
+                 b = read(tools, system, "Rename one thing.");
+      const int64_t common =
+          std::mismatch(a.prompt.begin(), a.prompt.end(), b.prompt.begin(), b.prompt.end()).first -
+          a.prompt.begin();
+      const auto after = std::upper_bound(a.cuts.begin(), a.cuts.end(), common);
+      require(
+          a.head > 0 && a.head == b.head && after != a.cuts.begin() && a.head == *std::prev(after),
+          at + "both conversations open on their last shared boundary, got " +
+              std::to_string(a.head) + " and " + std::to_string(b.head) + " of " +
+              std::to_string(common) + " shared tokens");
+      const std::string opening =
+          tok.decode(std::vector<int64_t>(a.prompt.begin(), a.prompt.begin() + a.head),
+                     /*skip_special_tokens=*/false);
+      require(opening.find("END_OF_SYSTEM") != std::string::npos,
+              at + "the opening holds the whole system prompt");
+      if (tools > 0)
+        require(opening.find("tool_" + std::to_string(tools - 1)) != std::string::npos,
+                at + "the opening holds the whole tool list");
+      require(opening.find("Explain") == std::string::npos,
+              at + "the opening ends before the user message");
+      require(read(tools, system, "Explain this file.", /*later_turns=*/true).head == a.head,
+              at + "later turns do not move the opening");
+      std::printf("[ .. ] %s opening %lld of %zu tokens\n", at.c_str(),
+                  static_cast<long long>(a.head), a.prompt.size());
+    }
+    require(read(0, "", "Explain this file.").head == 0,
+            tag + ": a prompt that opens with the user has no opening");
+    ++checked;
+  }
+  if (checked == 0) dgpp::test::skip("no served chat template in the Hugging Face cache");
+}
+
+// The prompt-tail rules over every checkpoint cached on this node that
+// serves through a chat template (2026-10-22, the Flint rule): each
+// family's generation prompt — thinking on, thinking off where the
+// template reads a switch — rendered by the engine's template renderer
+// and tokenized by the checkpoint's tokenizer, under the family's
+// declaration (ChatMarkers::model_opens_thinking, the ServeFamily's
+// statement: Flint and MiMo-V2.6) and without it. The contract: no
+// prompt leaves thinking to the model without the declaration; under it
+// only a prompt the template left unsettled does — Flint's and MiMo's
+// generation prompts, never a GLM or Qwen one (they open <think> or
+// close the block), so the declaration is the family's alone and a
+// prompt's tokens never select it. DeepSeek and Ergo use native prompt
+// builders covered by their own prompt tests.
+DGPP_TEST(generation_prompt_tails_across_the_cached_checkpoints) {
+  int checked = 0, declared = 0;
+  for (const auto& [tag, snap, arch] : cached_chat_templates()) {
     // The family's declaration, as apps/dgpp_serve.cpp's ServeFamily states it.
     const bool family_declares = arch == dgpp::ModelArchitecture::Flint ||
                                  arch == dgpp::ModelArchitecture::MimoV2 ||
@@ -386,7 +500,6 @@ DGPP_TEST(generation_prompt_tails_across_the_cached_checkpoints) {
       if (thinking >= 0) g.emplace_back("enable_thinking", dgpp::text::Value::boolean(thinking == 1));
       return tok.encode(tpl.render(dgpp::text::Value::map_value(std::move(g))));
     };
-    const std::string tag = name.substr(8);
     const auto tail_of = [&](const std::vector<int64_t>& prompt) {
       std::string out = " [tail:";
       for (size_t i = prompt.size() >= 4 ? prompt.size() - 4 : 0; i < prompt.size(); ++i) {

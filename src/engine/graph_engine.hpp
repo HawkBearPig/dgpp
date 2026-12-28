@@ -1833,7 +1833,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if (plan == nullptr || plan->boundaries == nullptr)
       throw std::invalid_argument("graph engine: prefill_cached without a plan");
     return open_slot(req, prompt, [&] {
-      typename Model::SnapshotRequest snap, body_snap, head_snap;
+      typename Model::SnapshotRequest snap, body_snap, head_snap, tools_snap;
       typename Model::SnapshotRequest* snap_ptr = nullptr;
       if (plan->snap_slot >= 0) {
         snap = arena_.request(plan->snap_slot, plan->snap_position);
@@ -1849,6 +1849,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         head_snap.next = snap_ptr;
         snap_ptr = &head_snap;
       }
+      if (plan->tools_snap_slot >= 0) {
+        tools_snap = arena_.request(plan->tools_snap_slot, plan->tools_snap_position);
+        tools_snap.next = snap_ptr;
+        snap_ptr = &tools_snap;
+      }
       const auto commit = [&] {
         if (plan->snap_slot >= 0) {
           arena_.commit(plan->snap_slot, snap);
@@ -1861,6 +1866,10 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
         if (plan->head_snap_slot >= 0) {
           arena_.commit(plan->head_snap_slot, head_snap);
           plan->head_snap_taken = head_snap.taken;
+        }
+        if (plan->tools_snap_slot >= 0) {
+          arena_.commit(plan->tools_snap_slot, tools_snap);
+          plan->tools_snap_taken = tools_snap.taken;
         }
       };
       typename Model::Outputs out;

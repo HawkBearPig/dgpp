@@ -9,7 +9,9 @@ the response's usage (prompt_tokens_details.cached_tokens).
         [--system-words W] [--tool-words K] [--side-every M]
         [--keep-reasoning | --hermes-replay {verbatim,padded}] [--require-tool-close]
         [--mutate-system-at TURN] [--reasoning-effort E]
-        [--max-tokens N] [--stagger S] [--out DIR] [--label L]
+        [--max-tokens N] [--stagger S] [--differ-at {all,start,end,user}]
+        [--tool-list N]
+        [--out DIR] [--label L]
 Each stream: a system prompt of ~W words unique to the stream, a user
 request, then T turns of `tool_choice: required` calls answered with a
 synthetic ~K-word tool result. The default strips reasoning. Hermes replay
@@ -20,6 +22,12 @@ through the prior tool answer, excluding its final unconsumed token. Every
 agent's summary or memory calls). --mutate-system-at T appends a line to
 the system prompt before turn T (a saved memory injected by the client):
 the turn must miss and the server's INFO line must name the divergence.
+--differ-at says where the streams' prompts part: the whole system prompt
+(all, the default), one line near its start or at its end (a client that
+writes the folder or the date there), or the first user message (sessions
+of one agent client). --tool-list N pads the tool list, the same for every
+stream, to N tools (~120 words each). With either option the summary adds
+what each later stream's first turn reused.
 Per request: prompt, cached and computed tokens, TTFT, completion tokens,
 the decode pace, the finish reason, the tool called; a summary per stream
 and per turn; the misses listed. Artifacts: OUT/requests.jsonl, summary.txt.
@@ -52,6 +60,10 @@ ap.add_argument("--mutate-system-at", type=int, default=0)
 ap.add_argument("--reasoning-effort", default="low")
 ap.add_argument("--max-tokens", type=int, default=400)
 ap.add_argument("--stagger", type=float, default=0.0, help="seconds between stream starts")
+ap.add_argument("--differ-at", choices=["all", "start", "end", "user"], default="all",
+                help="where the streams' prompts part: the whole system prompt, a line near its start "
+                     "or at its end, or the first user message")
+ap.add_argument("--tool-list", type=int, default=0, help="pad the tool list to N tools")
 ap.add_argument("--out", default="agentic_out")
 ap.add_argument("--label", default="")
 ap.add_argument("--seed", type=int, default=7)
@@ -96,6 +108,13 @@ TOOLS = [
             "limit": {"type": "integer", "minimum": 1, "maximum": 2000}},
             "required": ["offset"], "additionalProperties": False}}},
 ]
+
+
+for n in range(len(TOOLS), args.tool_list):
+    TOOLS.append({"type": "function", "function": {
+        "name": "extra_%d" % n,
+        "description": "Not needed for this plan. " + words(random.Random(args.seed * 7919 + n), 120),
+        "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}})
 
 
 def post_stream(body):
@@ -197,18 +216,22 @@ def side_request(stream, turn, rng):
 def run_stream(idx):
     rng = random.Random(args.seed * 1000 + idx)
     name = "S%d" % idx
+    own_line = "Working folder: /work/stream-%d\n" % idx
     system = ("You are an autonomous operator working through a plan with tools. "
+              + ("\n" + own_line if args.differ_at == "start" else "") +
               "Call exactly one tool per turn: run_step with the next step index, or "
               "read_log to inspect the log. Keep any reasoning brief.\n\nReference notes for this run:\n"
-              + words(rng, args.system_words))
-    messages = [{"role": "system", "content": system},
-                {"role": "user", "content": "Begin the plan. Start with step 1 and keep going; "
-                                            "after each result, call the next step."}]
+              + words(rng if args.differ_at == "all" else random.Random(args.seed), args.system_words)
+              + ("\n" + own_line if args.differ_at == "end" else ""))
+    if args.prompt_mode == "essay":
+        user = "Write a long, detailed essay (many paragraphs) about the history of navigation at sea."
+    else:
+        user = "Begin the plan. Start with step 1 and keep going; after each result, call the next step."
+    if args.differ_at == "user":
+        user = "Plan %d. " % idx + user
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     prev_prompt = 0
     prev_close = 0
-    if args.prompt_mode == "essay":
-        messages[1] = {"role": "user", "content": "Write a long, detailed essay (many paragraphs) "
-                                                  "about the history of navigation at sea."}
     for turn in range(1, args.turns + 1):
         if args.mutate_system_at and turn == args.mutate_system_at:
             messages[0]["content"] += "\n\nSaved memory: the operator prefers concise notes."
@@ -254,8 +277,9 @@ def run_stream(idx):
                                 (name, turn, rec["prompt_tokens"]))
         prev_prompt = rec["prompt_tokens"]
         prev_close = prev_prompt + rec["completion_tokens"] - 1
-        # The assistant message as the client sends it back.
-        assistant = {"role": "assistant", "content": content or None}
+        # A short budget can end during reasoning. Without a tool call the
+        # next request still needs a string for the assistant's content.
+        assistant = {"role": "assistant", "content": (content or None) if calls else content}
         if calls:
             assistant["tool_calls"] = [
                 {"id": c["id"] or ("call_%d_%d" % (idx, turn)), "type": "function",
@@ -333,6 +357,14 @@ if args.prompt_mode == "tools" and (args.hermes_replay or args.require_tool_clos
     followups = [r for r in turns if r["expected_hit"]]
     full = sum(r["cached_tokens"] >= r["prev_close_tokens"] > 0 for r in followups)
     lines.append("full prior answer reused on %d of %d unchanged follow-ups" % (full, len(followups)))
+if args.differ_at != "all" or args.tool_list:
+    # The earliest first turn reads the shared part; the others can reuse it.
+    first = sorted((r for r in turns if r["turn"] == 1), key=lambda r: r["t_start"])[1:]
+    if first:
+        lines.append("later streams' first turns: prompt median %d, reused %s, ttft median %.2f s" % (
+            sorted(r["prompt_tokens"] for r in first)[len(first) // 2],
+            ", ".join(str(r["cached_tokens"]) for r in first),
+            sorted(r["ttft_s"] for r in first)[len(first) // 2]))
 if hits:
     # Where the attach landed: at the previous prompt's end (a header-cut
     # attach re-prefills the previous answer) or past it (a close entry).

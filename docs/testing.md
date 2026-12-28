@@ -328,6 +328,13 @@ The entry floor and the head cut (2026-09-28) are covered by `scheduler_test`
 (`entryFloorKeepsShortPromptsOutOfTheArena`, `headCutServesTheNextConversation…`,
 `headCutYieldsToTheDeepestCutWhenSlotsAreScarce`, `headCutThroughChunkedPrefill`),
 `cluster_config_test` (the keys) and `fabric_serve_test` (the journal records).
+Where the head cut stands is covered by `scheduler_test`
+(`headCutStandsAtTheRequestsOpening`, `headCutPassesAShortBlockBelowTheFloor`,
+`sameToolsUnderAnotherSystemPromptAreReused`), `serve_test`
+(`serve_openingBoundary_`), `chat_template_test` and `nemochonk_test` (the
+opening in the real templates) and `glm_tp_test`
+(`DGPP_TEST_FILTER=opening_snapshots`: replies behind each snapshot against
+an empty cache, on both engines).
 Real-checkpoint checks also cover 32K/260K prompts, KV sharing and the recipe
 memory plan.
 

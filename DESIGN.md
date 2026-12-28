@@ -1951,14 +1951,14 @@ this leaves 2048–4095 tokens for a changed question after the shared document.
 Both snapshots use existing cuts; the final snapshot gets an arena slot
 first. Short prompts and one-slot arenas retain the original policy.
 
-A cold prefill also keeps the cut at the prompt's first structural
-boundary past its start — the aligned image of the first role marker
-after position 0, which is where a system prompt ends — when
-`engine.prefix_head_snapshots` is on (the default). The next conversation
+A cold prefill also keeps the cut where the conversation's opening ends —
+the last role marker before the first user message, behind the tools and the
+system prompt — when `engine.prefix_head_snapshots` is on (the default), and
+the first cut past the entry floor when that stands earlier. The next conversation
 under the same system prompt, or the turn after an agent client compacted
 its history, attaches there instead of prefilling the head cold. The head
 cut takes its slot after the deepest cut and before the body cut; the
-same walk takes all three.
+same walk takes them all.
 
 No snapshot of any kind is taken below `engine.prefix_min_tokens` (1024 by
 default): a prompt shorter than the floor attaches to whatever exists but

@@ -270,6 +270,16 @@ class FakeEngine : public SchedulerEngine {
       ops_.push_back("H:" + std::to_string(req) + ":" + std::to_string(plan->head_snap_position) +
                      "@" + std::to_string(plan->head_snap_slot));
     }
+    if (plan->tools_snap_slot >= 0) {
+      require(pinned_.count(plan->tools_snap_slot) == 0, "fake: tools snapshot slot occupied");
+      require(plan->tools_snap_position > plan->attach_position &&
+                  plan->tools_snap_position < plan->snap_position,
+              "fake: the head cut sits between the attach and the deepest cut");
+      pin(plan->tools_snap_slot, plan->tools_snap_position);
+      plan->tools_snap_taken = true;
+      ops_.push_back("T:" + std::to_string(req) + ":" + std::to_string(plan->tools_snap_position) +
+                     "@" + std::to_string(plan->tools_snap_slot));
+    }
     return token;
   }
   void prefix_snapshot(int req, int slot, int64_t position) override {
@@ -657,12 +667,18 @@ class ChunkFakeEngine : public FakeEngine {
     if (plan.boundaries) last_boundaries = *plan.boundaries;
     auto copy = plan;
     const int32_t first = plan.attach_slot >= 0 || plan.snap_slot >= 0 ||
-                                  plan.body_snap_slot >= 0 || plan.head_snap_slot >= 0
+                                  plan.body_snap_slot >= 0 || plan.head_snap_slot >= 0 ||
+                                  plan.tools_snap_slot >= 0
                               ? FakeEngine::prefill_cached(req, prompt, &copy)
                               : FakeEngine::prefill(req, prompt);
     FakeEngine::reserve(req, reserved);
-    pending_[req] = {static_cast<int64_t>(prompt.size()) - plan.attach_position, budget, first,
-                     copy.snap_taken, copy.body_snap_taken, copy.head_snap_taken};
+    pending_[req] = {static_cast<int64_t>(prompt.size()) - plan.attach_position,
+                     budget,
+                     first,
+                     copy.snap_taken,
+                     copy.body_snap_taken,
+                     copy.head_snap_taken,
+                     copy.tools_snap_taken};
   }
   PrefillProgress advance_prefill(int req, int64_t budget = 0) override {
     auto& pending = pending_.at(req);
@@ -670,7 +686,7 @@ class ChunkFakeEngine : public FakeEngine {
     pending.remaining -= count;
     ops_.push_back("PF:" + std::to_string(req) + ":" + std::to_string(count));
     PrefillProgress out{count, pending.remaining == 0 ? pending.first : -1, pending.snap,
-                        pending.body, pending.head};
+                        pending.body, pending.head, pending.tools};
     if (pending.remaining == 0) pending_.erase(req);
     return out;
   }
@@ -686,7 +702,7 @@ class ChunkFakeEngine : public FakeEngine {
   struct Pending {
     int64_t remaining, budget;
     int32_t first;
-    bool snap, body, head;
+    bool snap, body, head, tools;
   };
   std::map<int, Pending> pending_;
 };
@@ -2319,6 +2335,7 @@ class SharedPrefixEngine : public FakeEngine {
     if (plan->snap_taken) snapshot(req, plan->snap_slot, plan->snap_position);
     if (plan->body_snap_taken) snapshot(req, plan->body_snap_slot, plan->body_snap_position);
     if (plan->head_snap_taken) snapshot(req, plan->head_snap_slot, plan->head_snap_position);
+    if (plan->tools_snap_taken) snapshot(req, plan->tools_snap_slot, plan->tools_snap_position);
     return token;
   }
   void reserve(int req, int64_t tokens) override {
@@ -2373,12 +2390,18 @@ class ChunkSharedPrefixEngine : public SharedPrefixEngine {
     if (plan.boundaries) last_boundaries = *plan.boundaries;
     auto copy = plan;
     const int32_t first = plan.attach_slot >= 0 || plan.snap_slot >= 0 ||
-                              plan.body_snap_slot >= 0 || plan.head_snap_slot >= 0
-                             ? prefill_cached(req, prompt, &copy)
-                             : prefill(req, prompt);
+                                  plan.body_snap_slot >= 0 || plan.head_snap_slot >= 0 ||
+                                  plan.tools_snap_slot >= 0
+                              ? prefill_cached(req, prompt, &copy)
+                              : prefill(req, prompt);
     reserve(req, reserved);
-    pending_[req] = {static_cast<int64_t>(prompt.size()) - copy.attach_position, budget, first,
-                     copy.snap_taken, copy.body_snap_taken, copy.head_snap_taken};
+    pending_[req] = {static_cast<int64_t>(prompt.size()) - copy.attach_position,
+                     budget,
+                     first,
+                     copy.snap_taken,
+                     copy.body_snap_taken,
+                     copy.head_snap_taken,
+                     copy.tools_snap_taken};
   }
   PrefillProgress advance_prefill(int req, int64_t budget = 0) override {
     auto& pending = pending_.at(req);
@@ -2386,7 +2409,7 @@ class ChunkSharedPrefixEngine : public SharedPrefixEngine {
     pending.remaining -= count;
     ops_.push_back("PF:" + std::to_string(req) + ":" + std::to_string(count));
     PrefillProgress out{count, pending.remaining == 0 ? pending.first : -1, pending.snap,
-                        pending.body, pending.head};
+                        pending.body, pending.head, pending.tools};
     if (pending.remaining == 0) pending_.erase(req);
     return out;
   }
@@ -2412,7 +2435,7 @@ class ChunkSharedPrefixEngine : public SharedPrefixEngine {
   struct Pending {
     int64_t remaining, budget;
     int32_t first;
-    bool snap, body, head;
+    bool snap, body, head, tools;
   };
   std::map<int, Pending> pending_;
 };
@@ -3640,7 +3663,8 @@ DGPP_TEST(scheduler_prefixCache_untakenPrefillReturnsSlotsAndCountsBlockSkips) {
       if (!skip) return FakeEngine::prefill_cached(req, prompt, plan);
       skip = false;
       auto without_snapshots = *plan;
-      without_snapshots.snap_slot = without_snapshots.body_snap_slot = without_snapshots.head_snap_slot = -1;
+      without_snapshots.snap_slot = without_snapshots.body_snap_slot =
+          without_snapshots.head_snap_slot = without_snapshots.tools_snap_slot = -1;
       return FakeEngine::prefill_cached(req, prompt, &without_snapshots);
     }
   } engine;
@@ -4713,6 +4737,85 @@ DGPP_TEST(scheduler_prefixCache_headCutServesTheNextConversationUnderTheSameSyst
   }
 }
 
+DGPP_TEST(scheduler_prefixCache_headCutPassesAShortBlockBelowTheFloor) {
+  // Qwen4's template opens with a short reasoning-effort block (boundary 5)
+  // ahead of the system prompt (ends at 20). With the floor at 16 the head
+  // cut stands at 20, and the next conversation attaches there.
+  FakeEngine engine(/*slots=*/1, /*total_blocks=*/100, /*block_tokens=*/4);
+  engine.set_prefix_arena(/*slots=*/4, /*align=*/4);
+  engine.arm(0, {10}, 1);
+  engine.arm(0, {10}, 1);
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefix_head_snapshots = true;
+  policy.prefix_min_tokens = 16;
+  Scheduler sched(&engine, {kEos}, 0, policy);
+  const auto first = counted_prompt(41);
+  auto second = first;
+  for (size_t i = 20; i < second.size(); ++i) second[i] += 100000;
+  auto a = make_cached_request("a", first, {5, 20, 40}, 1);
+  auto b = make_cached_request("b", second, {5, 20, 40}, 1);
+  a.head_boundary = b.head_boundary = 20;
+  sched.submit(a);
+  sched.run_to_completion();
+  sched.submit(b);
+  sched.run_to_completion();
+  const Scheduler::Meters m = sched.meters();
+  require(m.prefix_head_snapshots == 1 && m.prefix_hits == 1 && m.prefix_tokens_saved == 20,
+          "the system prompt behind a short block is reused: " + engine.op_stream());
+}
+
+DGPP_TEST(scheduler_prefixCache_headCutStandsAtTheRequestsOpening) {
+  // The tools (ending at 16, above the floor) come before the system prompt
+  // (ending at 28). The request names 28, so the next conversation reuses the
+  // system prompt too. A prompt with no opening (0), or one that cannot be
+  // told (-1), keeps its first boundary (8) when that is above the floor. An
+  // opening below the floor (8) keeps none.
+  struct Case {
+    int64_t head;
+    int floor;
+    int snapshots;
+    int64_t saved;
+  };
+  for (const Case& c : {Case{28, 16, 2, 28}, Case{8, 16, 0, 0}, Case{-1, 16, 0, 0},
+                        Case{0, 16, 0, 0}, Case{-1, 4, 1, 8}, Case{0, 4, 1, 8}}) {
+    FakeEngine engine(/*slots=*/1, /*total_blocks=*/100, /*block_tokens=*/4);
+    engine.set_prefix_arena(/*slots=*/4, /*align=*/4);
+    engine.arm(0, {10}, 1);
+    engine.arm(0, {10}, 1);
+    dgpp::sched::AdmissionPolicy policy;
+    policy.prefix_head_snapshots = true;
+    policy.prefix_min_tokens = c.floor;
+    Scheduler sched(&engine, {kEos}, 0, policy);
+    const auto first = counted_prompt(41);
+    auto second = first;
+    for (size_t i = 28; i < second.size(); ++i) second[i] += 100000;
+    auto a = make_cached_request("a", first, {8, 16, 28, 40}, 1);
+    auto b = make_cached_request("b", second, {8, 16, 28, 40}, 1);
+    a.head_boundary = b.head_boundary = c.head;
+    sched.submit(a);
+    sched.run_to_completion();
+    const Scheduler::Meters m1 = sched.meters();
+    require(m1.prefix_head_snapshots == c.snapshots, "head snapshots at " + std::to_string(c.head));
+    sched.submit(b);
+    sched.run_to_completion();
+    require(sched.meters().prefix_tokens_saved == c.saved,
+            "tokens reused at " + std::to_string(c.head) + ": " + engine.op_stream());
+  }
+  for (const int64_t bad : {int64_t{-2}, int64_t{9}, int64_t{41}}) {
+    FakeEngine engine(/*slots=*/1, /*total_blocks=*/100, /*block_tokens=*/4);
+    Scheduler sched(&engine, {kEos}, 0);
+    auto r = make_cached_request("bad", counted_prompt(41), {8, 16}, 1);
+    r.head_boundary = bad;
+    bool refused = false;
+    try {
+      sched.submit(r);
+    } catch (const std::invalid_argument& e) {
+      refused = std::string(e.what()).find("head_boundary") != std::string::npos;
+    }
+    require(refused, "a head boundary outside the boundaries is refused by name");
+  }
+}
+
 DGPP_TEST(scheduler_prefixCache_headCutYieldsToTheDeepestCutWhenSlotsAreScarce) {
   // A one-slot arena: the deepest cut takes the slot first; the head cut
   // finds nothing free or evictable, is skipped and counted.
@@ -4757,6 +4860,39 @@ DGPP_TEST(scheduler_prefixCache_headCutThroughChunkedPrefill) {
           "the chunked prefill's head cut serves the next conversation: saved " +
               std::to_string(m.prefix_tokens_saved) + ", head " +
               std::to_string(m.prefix_head_snapshots) + ": " + engine.op_stream());
+}
+
+DGPP_TEST(scheduler_prefixCache_sameToolsUnderAnotherSystemPromptAreReused) {
+  // The tools end at 16, the system prompt at 28. The second conversation has
+  // the same tools and another system prompt (a changed folder or date, or a
+  // subagent's): it attaches at 16. The third shares both with the first and
+  // attaches at 28.
+  FakeEngine engine(/*slots=*/1, /*total_blocks=*/200, /*block_tokens=*/4);
+  engine.set_prefix_arena(/*slots=*/12, /*align=*/4);
+  for (int i = 0; i < 3; ++i) engine.arm(0, {10}, 1);
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefix_head_snapshots = true;
+  policy.prefix_min_tokens = 16;
+  Scheduler sched(&engine, {kEos}, 0, policy);
+  const auto first = counted_prompt(41);
+  auto second = first, third = first;
+  for (size_t i = 16; i < second.size(); ++i) second[i] += 100000;
+  for (size_t i = 28; i < third.size(); ++i) third[i] += 200000;
+  int64_t saved = 0;
+  const std::vector<int64_t> want = {0, 16, 28};
+  const std::vector<std::vector<int64_t>> prompts = {first, second, third};
+  for (size_t i = 0; i < prompts.size(); ++i) {
+    auto r = make_cached_request(std::string(1, static_cast<char>('a' + i)), prompts[i],
+                                 {8, 16, 28, 40}, 1);
+    r.head_boundary = 28;
+    sched.submit(r);
+    sched.run_to_completion();
+    const int64_t now = sched.meters().prefix_tokens_saved;
+    require(now - saved == want[i], "conversation " + std::to_string(i) + " reuses " +
+                                        std::to_string(now - saved) +
+                                        " tokens: " + engine.op_stream());
+    saved = now;
+  }
 }
 
 // ---- the hit inside an entry (2026-11-13) ----------------------------------------
@@ -5004,6 +5140,8 @@ class LedgerEngine : public FakeEngine {
     if (plan->snap_taken) take(req, plan->snap_slot, plan->snap_position, /*cut=*/true);
     if (plan->body_snap_taken) take(req, plan->body_snap_slot, plan->body_snap_position, /*cut=*/true);
     if (plan->head_snap_taken) take(req, plan->head_snap_slot, plan->head_snap_position, /*cut=*/true);
+    if (plan->tools_snap_taken)
+      take(req, plan->tools_snap_slot, plan->tools_snap_position, /*cut=*/true);
     return token;
   }
   void reserve(int req, int64_t tokens) override {
@@ -5121,10 +5259,43 @@ class LedgerEngine : public FakeEngine {
 };
 }  // namespace
 
+DGPP_TEST(scheduler_prefixCache_rechecksCapacityAfterEvictingTheTools) {
+  // Seven blocks for the request, two partial copies at 17 and 21, and one
+  // rolling block. The tools share one full block, but the entry holding it
+  // also occupies that block. Losing the attach raises the quote from 9 to 10.
+  for (const int blocks : {9, 10}) {
+    LedgerEngine engine(1, blocks, 6, /*lookahead=*/true, 1, /*attach_within=*/false);
+    dgpp::sched::AdmissionPolicy policy;
+    policy.prefix_head_snapshots = true;
+    Scheduler sched(&engine, {}, 0, policy);
+    engine.arm(0, {10}, 1);
+    auto warm = make_cached_request("warm", counted_prompt(6), {4}, 1);
+    warm.head_boundary = 4;
+    warm.prompt[5] += 100;
+    sched.submit(warm);
+    sched.run_to_completion();
+
+    engine.arm(0, {11}, 1);
+    auto next = make_cached_request("next", counted_prompt(25), {4, 17, 21}, 1);
+    next.head_boundary = 17;
+    sched.submit(next);
+    sched.run_to_completion();
+    engine.audit();
+    require(engine.idle() && sched.find("next")->generated == std::vector<int64_t>{11},
+            "the second request completes at either capacity");
+    if (blocks == 9)
+      require(engine.attaches == 0 && engine.pool_blocks_in_use() == 0,
+              "after eviction the request fits without caching: " + engine.op_stream());
+    else
+      require(sched.meters().prefix_tokens_saved == 4 && sched.meters().prefix_head_snapshots == 1,
+              "with room for both copies keep the tools and the new opening: " + engine.op_stream());
+  }
+}
+
 DGPP_TEST(scheduler_prefixCache_randomWorkloadsNeverAttachPastTheSharedTokens) {
   // Prompts that share heads of random length with three long texts and with
   // each other (repeats, next turns over what was generated, edits), random
-  // boundaries, cancels and opt-outs, one to three slots, small arenas and
+  // boundaries and openings, cancels and opt-outs, one to three slots, small arenas and
   // pools, one- and two-token steps, with and without the draft's lookahead.
   // The ledger refuses a wrong attach or an overdrawn pool. A replay makes
   // the same decisions, the key off attaches inside no entry, and over the
@@ -5135,7 +5306,7 @@ DGPP_TEST(scheduler_prefixCache_randomWorkloadsNeverAttachPastTheSharedTokens) {
     int64_t saved = 0, within = 0;
   };
   const auto run = [](uint32_t seed, bool partial) {
-    std::mt19937 rng(seed);
+    std::mt19937 rng(seed), openings(seed + 1000000);
     const auto pick = [&](int lo, int hi) { return lo + static_cast<int>(rng() % static_cast<uint32_t>(hi - lo + 1)); };
     const int kSteps = 12, kPrompt = 120;
     const int slots = pick(1, 3);
@@ -5185,6 +5356,8 @@ DGPP_TEST(scheduler_prefixCache_randomWorkloadsNeverAttachPastTheSharedTokens) {
       auto request = make_cached_request(id, prompt, boundaries, pick(1, kSteps));
       if (rng() % 6 == 0) request.cancel_after = pick(1, request.max_steps);
       if (rng() % 12 == 0) request.no_cache = true;
+      if (openings() % 2 == 0 && !boundaries.empty())  // it names its opening
+        request.head_boundary = boundaries[openings() % boundaries.size()];
       sched.submit(request);
       sent.emplace_back(id, std::move(prompt));
       if (rng() % 3 != 0)
