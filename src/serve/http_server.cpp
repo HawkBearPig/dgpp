@@ -150,6 +150,7 @@ void HttpResponseWriter::respond(int status, std::string_view content_type,
       c.keep_alive ? "keep-alive" : "close");
   c.out.append(head, static_cast<size_t>(n));
   c.out.append(body);
+  if (!c.keep_alive) c.closing = true;
 }
 
 void HttpResponseWriter::begin_stream(std::string_view content_type) {
@@ -210,6 +211,7 @@ void HttpResponseWriter::end_stream() {
   conn_->out.append("0\r\n\r\n", 5);
   conn_->stream = false;
   conn_->busy = false;
+  if (!conn_->keep_alive) conn_->closing = true;
 }
 
 void HttpResponseWriter::set_stream_tag(uint64_t tag) {

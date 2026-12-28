@@ -201,6 +201,8 @@ class TestHandler : public HttpHandler {
         }
       }
     }
+    // An ended stream's connection may close with this pass.
+    std::erase_if(drip_, [](const HttpResponseWriter* w) { return !w->stream_open(); });
   }
 
   void on_disconnect(uint64_t tag) override {
@@ -287,6 +289,27 @@ DGPP_TEST(http_oneShot_keepAliveSecondRequestSameConnection) {
   require(second.find("200 OK") != std::string::npos &&
               second.find("{\"ok\":true}") != std::string::npos,
           "second response (keep-alive): " + second);
+}
+
+DGPP_TEST(http_connectionClose_closesOnceTheReplyIsSent) {
+  ServerHandle sh(/*max_connections=*/1);
+  // A one-shot reply, a stream answered at once, and one written by idle().
+  for (const auto& [path, end] :
+       {std::pair{"/hello", "{\"ok\":true}"}, std::pair{"/stream", "\r\n0\r\n\r\n"},
+        std::pair{"/drip", "\r\n0\r\n\r\n"}}) {
+    const std::string get = std::string("GET ") + path + " HTTP/1.1\r\nHost: t\r\n";
+    Client c(sh.port());  // the only place: the last client's must be free again
+    c.send_all(get + "\r\n");
+    const std::string kept = c.read_available(300);
+    require(kept.ends_with(end) && !c.closed(), "the connection stays open by default: " + kept);
+    const int before = sh.handler.requests;
+    c.send_all(get + "Connection: close\r\n\r\n" + kGetHello);
+    const std::string last = c.read_available(1000);
+    require(last.find("Connection: close\r\n") != std::string::npos && last.ends_with(end),
+            "the whole reply arrives: " + last);
+    require(c.closed(), std::string("the server closes after ") + path);
+    require(sh.handler.requests == before + 1, "a request after the last one is not read");
+  }
 }
 
 DGPP_TEST(http_postBody_contentLengthDeliveredVerbatim) {
