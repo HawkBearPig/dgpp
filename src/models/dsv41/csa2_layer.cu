@@ -335,7 +335,6 @@ void Csa2Layer::rebind(const Csa2LayerWeights& w, int layer) {
 bool Csa2Layer::prepare(int tokens) {
   if (tokens <= 0 || tokens > max_tokens_) throw std::invalid_argument("csa2 layer: prepare rows out of range");
   dsa_prepare_kernel_smem();
-  csa2_prepare_kernel_smem();
   bool ok = true;
   ok &= gemm_.ensure_plan(tokens, kCsa2Latent, cfg_.hidden, DType::BF16, GemmOut::F32, size_t(cfg_.hidden));
   ok &= gemm_.ensure_plan(tokens, kCsa2Latent, cfg_.hidden, DType::BF16, GemmOut::BF16, size_t(cfg_.hidden));

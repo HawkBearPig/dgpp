@@ -918,6 +918,19 @@ int check_flash_expert_layout(int routes_per_token) {
   failures += gate != project(0, true);
   failures += up != project(1, true);
   failures += down != project(2, true);
+  // An odd row stride and a shifted base exercise both vector and
+  // scalar stores. Include the segment boundary and check the padding.
+  {
+    constexpr int stride = H + 3;
+    std::vector<uint16_t> padded(T * stride + 1, 0xdead);
+    auto* dest = dev(padded);
+    launch_moe_grouped_a8w4_bf16(ac, I, as, 20, nullptr, segs, 2, 65, views, 2, dest + 1,
+                                 stride, H, I, nullptr, tiles, size, 4, true);
+    for (int row = 0; row < T; ++row)
+      std::copy_n(down.first.data() + row * H, H, padded.data() + 1 + stride * row);
+    failures += host(dest, int(padded.size())) != padded;
+    DGPP_CUDA_OK(cudaFree(dest));
+  }
   if (routes_per_token == kFlashExpertRoutes) {
     // A partially occupied second tile and a different expert. Check
     // both the rounded activation codes and their individual scales.

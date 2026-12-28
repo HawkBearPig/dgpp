@@ -519,9 +519,12 @@ __launch_bounds__(a8w4::kThreads, (W8 || K == 5120 ? 1 : 2)) void moe_grouped_a8
   }
   cp_wait<0>();
 
-  if constexpr (Combine) {
-    // Retire the operand ring and use it to exchange the rounded
-    // shared projection for eight adjacent columns per thread.
+  constexpr bool kFlashDown = Tiled && !W8 && K == 576 && BM == 64 && !SwiGLU && !Relu2 &&
+                              std::is_same_v<OutT, uint16_t>;
+  if constexpr (Combine || kFlashDown) {
+    // The Flash down projection has 5120 columns, so every tile is full
+    // width. Exchange rounded pairs through the retired operand ring to
+    // write eight adjacent columns per thread on both expert paths.
     __syncthreads();
     constexpr int pitch = BN + 8;
     static_assert(BM * pitch * sizeof(uint16_t) <= Layout::bytes);
@@ -542,19 +545,29 @@ __launch_bounds__(a8w4::kThreads, (W8 || K == 5120 ? 1 : 2)) void moe_grouped_a8
     for (int i = 0; i < BM / 16; ++i) {
       const int m = tid / 16 + i * 16, col = (tid % 16) * 8;
       if (m >= m_rows) continue;
-      Vec routed[6];
-#pragma unroll
-      for (int j = 0; j < 6; ++j)
-        routed[j] = *reinterpret_cast<const Vec*>(combine.down + size_t(ordered[m][j]) * 5120 + n0 + col);
       Vec result = *reinterpret_cast<const Vec*>(shared + m * pitch + col);
+      if constexpr (Combine) {
+        Vec routed[6];
 #pragma unroll
-      for (int e = 0; e < 8; ++e) {
-        float sum = 0.f;
+        for (int j = 0; j < 6; ++j)
+          routed[j] = *reinterpret_cast<const Vec*>(combine.down + size_t(ordered[m][j]) * 5120 + n0 + col);
 #pragma unroll
-        for (int j = 0; j < 6; ++j) sum = __fadd_rn(sum, bf16_bits_to_float(routed[j].data[e]));
-        result.data[e] = float_to_bf16_bits(__fadd_rn(sum, bf16_bits_to_float(result.data[e])));
+        for (int e = 0; e < 8; ++e) {
+          float sum = 0.f;
+#pragma unroll
+          for (int j = 0; j < 6; ++j) sum = __fadd_rn(sum, bf16_bits_to_float(routed[j].data[e]));
+          result.data[e] = float_to_bf16_bits(__fadd_rn(sum, bf16_bits_to_float(result.data[e])));
+        }
+        *reinterpret_cast<Vec*>(out + size_t(m0 + m) * 5120 + n0 + col) = result;
+      } else {
+        auto* dst = out + size_t(seg.row0 + m0 + m) * out_stride + n0 + col;
+        if ((reinterpret_cast<uintptr_t>(dst) & 15) == 0) {
+          *reinterpret_cast<Vec*>(dst) = result;
+        } else {
+#pragma unroll
+          for (int e = 0; e < 8; ++e) dst[e] = result.data[e];
+        }
       }
-      *reinterpret_cast<Vec*>(out + size_t(m0 + m) * 5120 + n0 + col) = result;
     }
   } else if constexpr (SwiGLU || Relu2) {
     // Four lanes own 32 values. Keep both BF16 rounding points from

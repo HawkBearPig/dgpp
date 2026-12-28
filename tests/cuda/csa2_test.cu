@@ -694,6 +694,70 @@ void long_decode_selection_replays(const int select_k) {
 DGPP_TEST(csa2_long_decode_selection_replays) { long_decode_selection_replays(512); }
 DGPP_TEST(csa2_long_decode_selection_replays_at_2048) { long_decode_selection_replays(2048); }
 
+DGPP_TEST(csa2_decode_score_bits) {
+  // Check every composite key, including entries far from the cutoff.
+  // Non-power-of-two scales and signed weights exercise the final products.
+  constexpr int n = 1031, rows = 3, keep = 512;
+  SelectFixture fx(n, 64, {n - 1, 512, 1020}, 0x1214, false);
+  for (size_t i = 0; i < fx.wf.size(); ++i)
+    fx.wf[i] = float(int(i * 17 % 101) - 50) / 3217.f;
+  for (size_t i = 0; i < fx.ks.size(); ++i) fx.ks[i] = float(i % 53 + 1) / 1327.f;
+  fx.dwf.upload(fx.wf.data(), fx.wf.size() * 4);
+  fx.dks.upload(fx.ks.data(), fx.ks.size() * 4);
+  DevBuf work(dgpp::csa2_select_workspace_bytes(rows, n)), selected(rows * keep * 4), counts(rows * 4);
+  dgpp::csa2_select_listed_decode(
+      fx.dq8.p, static_cast<const float*>(fx.dwf.p), fx.ri(), fx.ps(), rows, fx.tab(), fx.bpr(),
+      fx.dk.p, static_cast<const float*>(fx.dks.p), fx.epb, 32, nullptr, 0, nullptr, 0, keep,
+      static_cast<uint64_t*>(work.p), n, static_cast<int32_t*>(selected.p), static_cast<int32_t*>(counts.p), 0);
+  sync();
+  const auto keys = download<uint64_t>(work, rows * n);
+  for (int r = 0; r < rows; ++r) {
+    for (int e = 0; e <= fx.pos_sel[r]; ++e) {
+      const int slot = fx.table[e / fx.epb] * fx.epb + e % fx.epb;
+      float sums[32];
+      for (int h = 0; h < 32; ++h) {
+        float dot = 0;
+        for (int i = 0; i < 128; ++i)
+          dot += dgpp::fp8_e4m3_bits_to_float(fx.q8[(r * 32 + h) * 128 + i]) *
+                 dgpp::fp8_e4m3_bits_to_float(fx.k[slot * 128 + i]);
+        sums[h] = (fx.wf[r * 32 + h] * fx.ks[slot]) * std::max(0.f, dot);
+      }
+      for (int off = 16; off; off /= 2)
+        for (int h = 0; h < off; ++h) sums[h] += sums[h + off];
+      uint32_t bits;
+      std::memcpy(&bits, sums, sizeof(bits));
+      const uint32_t sortable = bits & 0x80000000u ? ~bits : bits ^ 0x80000000u;
+      const uint64_t expected = (uint64_t(~sortable) << dgpp::kIdxBits) | uint64_t(e);
+      require(keys[r * n + e] == expected, "decode score row " + std::to_string(r) + " entry " + std::to_string(e));
+    }
+  }
+}
+
+DGPP_TEST(csa2_prefill_block_ranking) {
+  // Rows straddle the all-fit boundary and the newest-block pin. More
+  // than 256 tied blocks force the selection into the ID suffix.
+  constexpr int stride = 32771, keep = 2048;
+  for (int block : {5, 8}) {
+    const int fit = keep * block;
+    const std::vector<int64_t> pos{-1, 0, fit - 1, fit, fit + block - 1, 32767, 32768, stride - 1};
+    const int rows = int(pos.size());
+    std::vector<float> logits(size_t(rows) * stride, 0.f);
+    for (int i = 0; i < stride; ++i) logits[(rows - 1) * stride + i] = float((i * 37) % 193 - 96);
+    DevBuf scores = upload(logits), positions = upload(pos), blocks(rows * keep * 4), counts(rows * 4);
+    dgpp::csa2_select_candidates_prefill(static_cast<const float*>(scores.p), stride,
+        static_cast<const int64_t*>(positions.p), rows, block, keep, static_cast<int32_t*>(blocks.p),
+        static_cast<int32_t*>(counts.p), 0);
+    sync();
+    const auto actual = download<int32_t>(blocks, rows * keep), sizes = download<int32_t>(counts, rows);
+    for (int r = 0; r < rows; ++r) {
+      auto expected = ref_candidate_blocks(logits.data() + r * stride, pos[r] + 1, block, keep);
+      require(sizes[r] == int(expected.size()), "prefill block count");
+      expected.resize(keep, -1);
+      require(std::equal(expected.begin(), expected.end(), actual.begin() + r * keep), "prefill block IDs");
+    }
+  }
+}
+
 DGPP_TEST(csa2_grouped_prefill_matches_full_selection) {
   constexpr int n = 65537, stride = n + 8, k = 512;
   const std::vector<int64_t> pos{-1, n - 1, 0, k, 16383, 16384, 42172, n - 2, n - 1};

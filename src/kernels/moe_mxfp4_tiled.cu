@@ -131,27 +131,30 @@ __global__ void plan_kernel(const int32_t* ids, const int64_t* positions, Plan* 
   g.slots[pos % 8] = i + token;
 }
 
-// Two E2M1 magnitudes from a byte, followed by the sign bits and a
-// shared power-of-two multiplier. PRMT uses the low two selector nibbles.
-__device__ __forceinline__ uint32_t expand(uint32_t data, unsigned scale) {
-  const unsigned sel = data & 0x77;
+// Look up all four E2M1 magnitudes in a halfword with one pair of
+// permutations. Interleave their BF16 bytes in pairs, restore the four
+// signs and apply the original shared power-of-two multiplier.
+__device__ __forceinline__ uint2 expand_four(uint32_t data, unsigned scale) {
+  const unsigned sel = data & 0x7777;
   const unsigned lo = __byte_perm(0xc0800000u, 0xc0804000u, sel);
   const unsigned hi = __byte_perm(0x3f3f3f00u, 0x40404040u, sel);
   const unsigned v = __byte_perm(lo, hi, 0x5140) | ((data & 8) << 12) | ((data & 0x80) << 24);
+  const unsigned w = __byte_perm(lo, hi, 0x7362) | ((data & 0x800) << 4) | ((data & 0x8000) << 16);
   const unsigned ss = scale ? scale * 0x00800080u : 0x00400040u;
-  unsigned result;
-  asm("mul.rn.bf16x2 %0,%1,%2;" : "=r"(result) : "r"(v), "r"(ss));
+  uint2 result;
+  asm("mul.rn.bf16x2 %0,%1,%2;" : "=r"(result.x) : "r"(v), "r"(ss));
+  asm("mul.rn.bf16x2 %0,%1,%2;" : "=r"(result.y) : "r"(w), "r"(ss));
   return result;
 }
 
 __device__ __forceinline__ void dot16(float (&c)[4], uint32_t w0, uint32_t w1, uint32_t x0,
                                       uint32_t x1, unsigned s0, unsigned s1) {
+  const uint2 a = expand_four(w0, s0), b = expand_four(w1, s1);
   asm volatile(
       "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
       "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
       : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-      : "r"(expand(w0, s0)), "r"(expand(w1, s1)), "r"(expand(w0 >> 8, s0)),
-        "r"(expand(w1 >> 8, s1)), "r"(x0), "r"(x1));
+      : "r"(a.x), "r"(b.x), "r"(a.y), "r"(b.y), "r"(x0), "r"(x1));
 }
 
 __device__ __forceinline__ uint32_t word(const uint4& x, int i) {

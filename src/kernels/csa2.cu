@@ -428,36 +428,59 @@ __global__ void compress_decode_update_kernel(const float* kv, const float* scor
 }
 
 // ---- the selections -----------------------------------------------------------------------
-// One entry's logit, warp-cooperative (lane = head): the fp8 dot in fp32
-// with contraction-proof arithmetic, relu, the folded weight, the entry's
-// scale, the warp sum (the chain dsa_select_decode scored with until it
-// moved to the tensor cores, 2026-11-15: the two agree to the fp32 sums'
-// rounding). q8:
-// smem [16 chunks][32 heads] uint2 (8 e4m3 each); krow: smem [32] u32
-// (the entry's 128 codes, lane l loads word l).
-__device__ __forceinline__ float entry_logit(const uint2* q8, const uint32_t* krow, const float* w,
-                                             float ks) {
+// Each lane expands four bytes for all 32 heads in its warp.
+struct alignas(16) IndexWord {
+  float2 pair[2];
+};
+
+// A lane owns one head. Reuse each converted query pair across four
+// independent dot products, in the original dimension order. A product
+// of finite E4M3 values has at most eight significant bits and magnitude
+// zero or in [2^-18, 448^2], so it is exact in FP32. Fusing its add
+// still rounds only the running sum. Keep both scale multiplies separate.
+__device__ __forceinline__ void entry_logits(const uint2* q8, const float* w, const uint8_t* index_k,
+                                              const float* index_scale, const int64_t (&slots)[4],
+                                              IndexWord* staged, float (&logits)[4]) {
   const int lane = threadIdx.x & 31;
-  const uint2* k2 = reinterpret_cast<const uint2*>(krow);
-  float partial = 0.0f;
-#pragma unroll 8
+  uint32_t words[4];
+  float scales[4];
+#pragma unroll
+  for (int u = 0; u < 4; ++u) {
+    words[u] = slots[u] >= 0
+                   ? reinterpret_cast<const uint32_t*>(index_k + slots[u] * kCsa2IndexDim)[lane]
+                   : 0;
+    scales[u] = slots[u] >= 0 ? index_scale[slots[u]] : 0.f;
+  }
+#pragma unroll
+  for (int u = 0; u < 4; ++u)
+    staged[u * 32 + lane] = {{e4m3x2_to_float2(uint16_t(words[u])),
+                              e4m3x2_to_float2(uint16_t(words[u] >> 16))}};
+  __syncwarp();
+
+  float partial[4]{};
+#pragma unroll 2
   for (int p = 0; p < 16; ++p) {
     const uint2 qv = q8[p * 32 + lane];
-    const uint2 kv = k2[p];
-    const uint16_t* qq = reinterpret_cast<const uint16_t*>(&qv);
-    const uint16_t* kk = reinterpret_cast<const uint16_t*>(&kv);
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-      const float2 a = e4m3x2_to_float2(qq[j]);
-      const float2 b = e4m3x2_to_float2(kk[j]);
-      partial = __fadd_rn(partial, __fmul_rn(a.x, b.x));
-      partial = __fadd_rn(partial, __fmul_rn(a.y, b.y));
+      const unsigned word = j < 2 ? qv.x : qv.y;
+      const float2 a = e4m3x2_to_float2(uint16_t(word >> (16 * (j % 2))));
+#pragma unroll
+      for (int u = 0; u < 4; ++u) {
+        const float2 b = staged[u * 32 + p * 2 + j / 2].pair[j % 2];
+        partial[u] = __fmaf_rn(a.x, b.x, partial[u]);
+        partial[u] = __fmaf_rn(a.y, b.y, partial[u]);
+      }
     }
   }
-  partial = fmaxf(partial, 0.0f);
-  const float contrib = __fmul_rn(__fmul_rn(w[lane], ks), partial);
-  return warp_sum(contrib);
+#pragma unroll
+  for (int u = 0; u < 4; ++u) {
+    const float contrib = __fmul_rn(__fmul_rn(w[lane], scales[u]), fmaxf(partial[u], 0.0f));
+    logits[u] = warp_sum(contrib);
+  }
+  __syncwarp();  // all lanes have finished reading staged before the next four keys
 }
+
 // Stages a row's q (32 heads x 128 e4m3) chunk-major into smem and its
 // folded weights.
 __device__ __forceinline__ void stage_query(const uint8_t* q_fp8_row, const float* w_row,
@@ -478,13 +501,13 @@ __device__ __forceinline__ uint64_t make_key(float logit, int64_t idx) {
   return (uint64_t(~sortable_f32_dev(logit)) << kIdxBits) | uint64_t(idx);
 }
 
-constexpr int kCandTile = 2 * kSelectTile;  // prefill top-2048 block selection
+// Spread the scoring over multiple waves even for a single decode row.
+constexpr int kCsaScoreStripes = 288;
 
 // The candidate pool's i-th entry: the listed complete blocks' entries in
 // list order, then the newest partial block's [nb * bs, visible).
 __device__ __forceinline__ int64_t pool_entry(const int32_t* cand, int n_blocks, int block_size, int64_t visible,
                                               int64_t i) {
-  dgpp_pdl_wait();
   const int64_t listed = int64_t(n_blocks) * block_size;
   if (i < listed) {
     const int32_t b = cand[i / block_size];
@@ -604,8 +627,8 @@ __device__ inline void csa_select_radix(KeyAt key_at, int64_t visible, int selec
 }
 
 // Independent scoring stripes fill the existing decode key workspace.
-// Four index rows are fetched before their dots, preserving entry_logit's
-// per-head arithmetic while hiding the dependent table/key/scale loads.
+// Stage four index rows at a time to share query conversions and hide
+// dependent table, key and scale loads. Mask absent entries after scoring.
 template <bool Candidates>
 __global__ void csa_decode_scores_kernel(
     const uint8_t* q_fp8, const float* w_folded, const int32_t* req_ids, const int64_t* pos_sel,
@@ -615,7 +638,7 @@ __global__ void csa_decode_scores_kernel(
   dgpp_pdl_wait();
   __shared__ uint2 q8[16 * 32];
   __shared__ float w[32];
-  __shared__ uint32_t krows[8 * 4 * 32];
+  __shared__ IndexWord krows[8 * 4 * 32];
   const int r = blockIdx.y;
   const int64_t p = pos_sel[r];
   if (p < 0) return;
@@ -630,7 +653,7 @@ __global__ void csa_decode_scores_kernel(
   stage_query(q_fp8 + int64_t(r) * 32 * kCsa2IndexDim, w_folded + int64_t(r) * 32, q8, w);
   __syncthreads();
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  uint32_t* staged = krows + warp * 4 * 32;
+  IndexWord* staged = krows + warp * 4 * 32;
   const int64_t stripe = (n + gridDim.x - 1) / gridDim.x;
   const int64_t lo = min(n, int64_t(blockIdx.x) * stripe), hi = min(n, lo + stripe);
   const int64_t sub = (hi - lo + 7) / 8;
@@ -644,28 +667,16 @@ __global__ void csa_decode_scores_kernel(
       } else {
         for (int j = 0; j < block_size; j += 4) {
           int64_t slots[4];
-          uint32_t words[4];
-          float scales[4];
 #pragma unroll
           for (int u = 0; u < 4; ++u)
             slots[u] = j + u < block_size
                            ? entry_slot(table, entries_per_block, b * block_size + j + u)
                            : -1;
-#pragma unroll
-          for (int u = 0; u < 4; ++u) {
-            words[u] =
-                slots[u] >= 0
-                    ? reinterpret_cast<const uint32_t*>(index_k + slots[u] * kCsa2IndexDim)[lane]
-                    : 0;
-            scales[u] = slots[u] >= 0 ? index_scale[slots[u]] : 0.f;
-          }
-#pragma unroll
-          for (int u = 0; u < 4; ++u) staged[u * 32 + lane] = words[u];
-          __syncwarp();
+          float logits[4];
+          entry_logits(q8, w, index_k, index_scale, slots, staged, logits);
 #pragma unroll
           for (int u = 0; u < 4; ++u)
-            if (slots[u] >= 0) best = fmaxf(best, entry_logit(q8, staged + u * 32, w, scales[u]));
-          __syncwarp();
+            if (slots[u] >= 0) best = fmaxf(best, logits[u]);
         }
       }
       if (lane == 0) keys[int64_t(r) * keys_stride + b] = make_key(best, b);
@@ -673,8 +684,6 @@ __global__ void csa_decode_scores_kernel(
   } else {
     for (int64_t i = wlo; i < whi; i += 4) {
       int64_t ids[4], slots[4];
-      uint32_t words[4];
-      float scales[4];
 #pragma unroll
       for (int u = 0; u < 4; ++u) {
         ids[u] = i + u < whi
@@ -682,25 +691,14 @@ __global__ void csa_decode_scores_kernel(
                      : -1;
         slots[u] = ids[u] >= 0 && ids[u] <= p ? entry_slot(table, entries_per_block, ids[u]) : -1;
       }
-#pragma unroll
-      for (int u = 0; u < 4; ++u) {
-        words[u] = slots[u] >= 0
-                       ? reinterpret_cast<const uint32_t*>(index_k + slots[u] * kCsa2IndexDim)[lane]
-                       : 0;
-        scales[u] = slots[u] >= 0 ? index_scale[slots[u]] : 0.f;
-      }
-#pragma unroll
-      for (int u = 0; u < 4; ++u) staged[u * 32 + lane] = words[u];
-      __syncwarp();
+      float logits[4];
+      entry_logits(q8, w, index_k, index_scale, slots, staged, logits);
 #pragma unroll
       for (int u = 0; u < 4; ++u) {
         if (i + u >= whi) break;
-        const uint64_t key = slots[u] >= 0
-                                 ? make_key(entry_logit(q8, staged + u * 32, w, scales[u]), ids[u])
-                                 : kCsa2KeyMax;
+        const uint64_t key = slots[u] >= 0 ? make_key(logits[u], ids[u]) : kCsa2KeyMax;
         if (lane == 0) keys[int64_t(r) * keys_stride + i + u] = key;
       }
-      __syncwarp();
     }
   }
 }
@@ -748,12 +746,18 @@ __global__ void csa_select_kernel(const Input* keys, int64_t keys_stride,
   const auto key_at = [&](int64_t i) -> uint64_t {
     if constexpr (std::is_same_v<Input, uint64_t>) {
       return row[i];
+    } else if constexpr (Candidates) {
+      // Rank complete blocks by their maximum. With no partial tail the
+      // newest block is pinned. The block ID breaks ties just as in decode.
+      if (visible % block_size == 0 && i == n - 1) return make_key(INFINITY, i);
+      float best = -INFINITY;
+      for (int j = 0; j < block_size; ++j) best = fmaxf(best, row[i * block_size + j]);
+      return make_key(best, i);
     } else if constexpr (Contiguous) {
       // Encoder queries consider every visible key. No pool lookup or
       // per-entry visibility check is needed in any of the radix passes.
       return make_key(row[i], i);
     } else {
-      static_assert(!Candidates);
       // A complete, ascending list of every block gives the identity map.
       const int64_t e = cand && n_blocks < visible / block_size
                             ? pool_entry(cand + int64_t(r) * cand_stride, n_blocks, block_size, visible, i)
@@ -941,56 +945,6 @@ score_prefill_kernel(const uint8_t* q_fp8, const uint8_t* k, const float* w_fold
     if (lane == 0 && e < visible) maxima[int64_t(r) * ((logits_stride + 31) / 32) + e / 32] = best;
   }
 }
-struct RowBlockKeyFn {
-  static constexpr bool kWarpCooperative = false;
-  const float* logits;
-  int block_size;
-  int64_t pinned;
-  __device__ uint64_t operator()(int64_t b) const {
-    if (b == pinned) return make_key(INFINITY, b);
-    float best = -INFINITY;
-    for (int k = 0; k < block_size; ++k) best = fmaxf(best, logits[b * block_size + k]);
-    return make_key(best, b);
-  }
-};
-__global__ void select_candidates_prefill_kernel(const float* logits, int64_t logits_stride,
-                                                 const int64_t* pos_sel, int block_size, int topk_blocks,
-                                                 int cand_stride, int32_t* cand_out, int32_t* cand_counts) {
-  dgpp_pdl_wait();
-  extern __shared__ uint8_t smem_raw[];
-  uint32_t* best_hi = reinterpret_cast<uint32_t*>(smem_raw);
-  uint32_t* best_lo = best_hi + topk_blocks;
-  uint32_t* tile_hi = best_lo + topk_blocks;
-  uint32_t* tile_lo = tile_hi + kCandTile;
-  int32_t* scratch = reinterpret_cast<int32_t*>(tile_lo + kCandTile);
-  __shared__ int smem_count;
-  const int r = blockIdx.x;
-  const int64_t p = pos_sel[r];
-  int32_t* out = cand_out + int64_t(r) * cand_stride;
-  if (p < 0) {
-    for (int i = threadIdx.x; i < cand_stride; i += blockDim.x) out[i] = -1;
-    if (threadIdx.x == 0) cand_counts[r] = 0;
-    return;
-  }
-  const int64_t visible = p + 1;
-  const int64_t nb = visible / block_size;
-  if (nb <= topk_blocks) {
-    for (int i = threadIdx.x; i < cand_stride; i += blockDim.x) out[i] = i < nb ? i : -1;
-    if (threadIdx.x == 0) cand_counts[r] = int32_t(nb);
-    return;
-  }
-  for (int i = threadIdx.x; i < topk_blocks; i += blockDim.x) {
-    best_hi[i] = 0xFFFFFFFFu;
-    best_lo[i] = 0xFFFFFFFFu;
-  }
-  __syncthreads();
-  RowBlockKeyFn fn{logits + int64_t(r) * logits_stride, block_size,
-                   (visible % block_size == 0) ? nb - 1 : -1};
-  select_topk_stream<kCandTile>(fn, 0, nb, best_hi, best_lo, tile_hi, tile_lo, topk_blocks);
-  const int n = expand_from_best(best_hi, best_lo, topk_blocks, nb - 1, 1, cand_stride, out, scratch,
-                                 &smem_count);
-  if (threadIdx.x == 0) cand_counts[r] = n;
-}
 
 // ---- the attention finish ---------------------------------------------------------------------
 // One block per (row, head): the splits' weights exp(m - mhat) and the
@@ -1166,21 +1120,7 @@ __global__ void attn_finish_kernel(const float* m_main, const float* l_main, con
   }
 }
 
-int g_csa2_smem_cap = -1;
-size_t cand_prefill_smem(int topk_blocks) {
-  return size_t(topk_blocks) * 8 + size_t(kCandTile) * 8 + size_t(topk_blocks) * 4;
-}
-
 }  // namespace
-
-void csa2_prepare_kernel_smem() {
-  if (g_csa2_smem_cap >= 0) return;
-  int cap = 0;
-  DGPP_CUDA_OK(cudaDeviceGetAttribute(&cap, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0));
-  g_csa2_smem_cap = cap - 1024;
-  DGPP_CUDA_OK(cudaFuncSetAttribute(select_candidates_prefill_kernel,
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize, g_csa2_smem_cap));
-}
 
 void csa2_rmsnorm_bf16(const void* x, int64_t x_stride, const void* w, void* y, int64_t y_stride,
                        int rows, int dim, float eps, cudaStream_t stream) {
@@ -1382,7 +1322,7 @@ void csa2_select_candidates_decode(const void* q_fp8, const float* w_folded, con
   if (topk_blocks > kCsa2CandidateMaxBlocks)
     throw std::invalid_argument("csa2_select_candidates_decode: topk_blocks exceeds the select bound");
   (void)csa2_select_workspace_bytes(rows, max_entries);
-  const int stripes = std::max(1, 96 / rows);
+  const int stripes = std::max(1, kCsaScoreStripes / rows);
   csa_decode_scores_kernel<true>
       <<<dim3(unsigned(stripes), unsigned(rows)), kCsa2Threads, 0, stream>>>(
           static_cast<const uint8_t*>(q_fp8), w_folded, req_ids, pos_sel, block_tables,
@@ -1412,7 +1352,7 @@ void csa2_select_listed_decode(const void* q_fp8, const float* w_folded, const i
   if (entries_per_block <= 0 || blocks_per_request <= 0 || keys_ws == nullptr)
     throw std::invalid_argument("csa2_select_listed_decode: shape or workspace");
   (void)csa2_select_workspace_bytes(rows, max_entries);
-  const int stripes = std::max(1, 96 / rows);
+  const int stripes = std::max(1, kCsaScoreStripes / rows);
   csa_decode_scores_kernel<false>
       <<<dim3(unsigned(stripes), unsigned(rows)), kCsa2Threads, 0, stream>>>(
           static_cast<const uint8_t*>(q_fp8), w_folded, req_ids, pos_sel, block_tables,
@@ -1476,10 +1416,10 @@ void csa2_select_candidates_prefill(const float* logits, int64_t logits_stride, 
   check_select_common(32, topk_blocks, "csa2_select_candidates_prefill");
   if (block_size <= 0 || topk_blocks > kCsa2CandidateMaxBlocks)
     throw std::invalid_argument("csa2_select_candidates_prefill: shape");
-  csa2_prepare_kernel_smem();
-  const int cand_stride = topk_blocks;
-  select_candidates_prefill_kernel<<<unsigned(rows), kCsa2Threads, cand_prefill_smem(topk_blocks), stream>>>(
-      logits, logits_stride, pos_sel, block_size, topk_blocks, cand_stride, cand_out, cand_counts);
+  csa_select_kernel<true>
+      <<<unsigned(rows), kCsa2Threads, csa_select_smem(topk_blocks), stream>>>(
+          logits, logits_stride, pos_sel, nullptr, 0, nullptr, block_size, topk_blocks, cand_out,
+          cand_counts);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

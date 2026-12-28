@@ -235,7 +235,6 @@ void Dsv4AttnLayer::rebind(const Dsv4AttnWeights& w, int layer) {
 bool Dsv4AttnLayer::prepare(int tokens) {
   if (tokens <= 0 || tokens > max_tokens_) throw std::invalid_argument("dsv4 attention: prepare rows out of range");
   dsa_prepare_kernel_smem();
-  csa2_prepare_kernel_smem();
   bool ok = true;
   // The compressors' projections (fp32 out) and the indexer's weights (bf16 out).
   ok &= gemm_.ensure_plan(tokens, kDsv4Latent, cfg_.hidden, DType::BF16, GemmOut::F32, size_t(cfg_.hidden));

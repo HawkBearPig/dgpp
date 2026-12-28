@@ -36,10 +36,6 @@ constexpr int kCsa2Rope = 64;       // the rotated tail (qk_rope_head_dim)
 constexpr int kCsa2IndexDim = 128;  // index_head_dim
 constexpr int kCsa2CandidateMaxBlocks = 2048;  // candidate_topk_blocks (the select bound)
 
-// Opts the candidate-select kernels into large dynamic shared memory
-// (idempotent; must run outside graph capture).
-void csa2_prepare_kernel_smem();
-
 // ---- norms and rotations ---------------------------------------------------
 // y = bf16(w * (x * rsqrt(mean(x^2) + eps))): the reference's RMSNorm —
 // fp32 interior, the weight applied in fp32, ONE bf16 rounding (unlike
