@@ -1632,6 +1632,12 @@ DGPP_TEST(moe_router_tiled_path_is_the_warp_path_at_decode_rows) {
     for (auto& v : h_hidden) v = float_to_bf16_bits(U(rng) * 2.0f);
     for (auto& v : h_gate) v = float_to_bf16_bits(U(rng) * 0.05f);
     for (auto& v : h_bias) v = U(rng) * 0.01f;
+    if (H == 8192) {
+      // Ergo: seven tied leaders in the first lane. Break the tie
+      // for the eighth place by ID across lanes and register slots.
+      std::fill_n(h_hidden.begin(), H, uint16_t{0});
+      for (int e = 0; e < E; ++e) h_bias[e] = e % 32 == 0 && e < 224 ? 0.f : -0.625f;
+    }
     if (K == 16) {
       // Hy4.1: on the first row, fourteen tied zeros and a tie for
       // the last two places among negative scores across the warp.
@@ -1659,7 +1665,7 @@ DGPP_TEST(moe_router_tiled_path_is_the_warp_path_at_decode_rows) {
       cfg.routed_scaling_factor = mode == dgpp::MoeRouterMode::SoftmaxTopk ? 1.0f : 2.5f;
       cfg.norm_topk_prob = true;
       cfg.router_mode = mode;
-      for (const int rows : {1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 24, 25, 32, 33, 48, 49, 64, 65, 96}) {
+      for (const int rows : {1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 20, 21, 24, 25, 32, 33, 48, 49, 64, 65, 96}) {
         dgpp::launch_moe_router(d_hidden, d_gate, d_bias, d_ids_a, d_w_a, d_scores_a, d_biased_a,
                                 cfg, rows, nullptr, nullptr, /*allow_tiled=*/false);
         dgpp::launch_moe_router(d_hidden, d_gate, d_bias, d_ids_b, d_w_b, d_scores_b, d_biased_b,
@@ -1689,6 +1695,11 @@ DGPP_TEST(moe_router_matches_oracle_real_geometry) {
   MoeConfig no_norm = cfg;
   no_norm.norm_topk_prob = false;
   check_router(no_norm, 17, 0xB0B);
+  MoeConfig ergo = cfg;
+  ergo.hidden = 8192;
+  ergo.n_experts = 256;
+  ergo.routed_scaling_factor = std::sqrt(8.f);
+  for (int tokens : {1, 3, 8, 13, 25, 33, 65}) check_router(ergo, tokens, 0xE460 + tokens);
   MoeConfig hy = cfg;
   hy.hidden = 3072;
   hy.n_experts = 512;

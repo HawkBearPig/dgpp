@@ -6,6 +6,7 @@
 #include <string>
 
 #include "common/cuda_check.hpp"
+#include "common/dtypes.hpp"
 #include "common/log.hpp"
 #include "kernels/ergo.hpp"
 #include "kernels/exl3_gemv.hpp"
@@ -767,15 +768,22 @@ bool ErgoModel::gather_sparse_activations(const int32_t* act_units, int tokens) 
   const int32_t* packet_units = gather_layout(packet_map_, kErgoPacketElems, groups, false);
   const size_t capacity = static_cast<size_t>(tokens) * moe_->routes_per_token() * moe_->out_unit_elems();
   if (!packet_units || static_cast<size_t>(packet_map_.units) * kErgoPacketElems > capacity) return false;
-  ergo_sparse_pack(act_wire_, act_units, routes_, packet_units, packet_map_.units, squares_, max_tokens_,
-                   tokens, rank_, stream_);
+  // Keep the original stripe ownership. Only shorten the bytes sent
+  // for each packet. Reuse the overflow vote for the global bound.
+  ergo_packet_size(act_wire_, act_units, squares_, max_tokens_, tokens, rank_, stream_);
   fold(squares_, 1, 8, false);
-  uint16_t overflow;
-  DGPP_CUDA_OK(cudaMemcpyAsync(&overflow, squares_, sizeof(overflow), cudaMemcpyDeviceToHost, stream_));
+  uint16_t votes[8];
+  DGPP_CUDA_OK(cudaMemcpyAsync(votes, squares_, sizeof(votes), cudaMemcpyDeviceToHost, stream_));
   DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
-  if (overflow != 0) return false;
-  gather(routes_, packet_map_, kErgoPacketElems, groups, false);
-  ergo_sparse_unpack(routes_, packet_units, act_wire_, act_units, max_tokens_, tokens, rank_, stream_);
+  int width = 0;
+  for (int r = 0; r < world_; ++r)
+    width = std::max(width, static_cast<int>(bf16_bits_to_float(votes[2 * r])));
+  if (width > kErgoPacketElems) return false;
+  ergo_sparse_pack(act_wire_, act_units, routes_, packet_units, packet_map_.units, squares_, max_tokens_,
+                   tokens, rank_, stream_, width);
+  if (!boundary_->stream_ordered()) DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
+  if (!boundary_->all_gather_packed(routes_, packet_map_.units, kErgoPacketElems, width)) return false;
+  ergo_sparse_unpack(routes_, packet_units, act_wire_, act_units, max_tokens_, tokens, rank_, stream_, width);
   return true;
 }
 

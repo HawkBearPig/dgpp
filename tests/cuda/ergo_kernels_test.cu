@@ -237,6 +237,22 @@ void test_merge() {
 
 // Four local packet builders and a byte-copy gather. Exercise the last
 // partial group, unaligned bit masks, signed zero and arbitrary BF16 bits.
+void test_packet_limit() {
+  // Header has one bit per value and one offset per 128 values.
+  constexpr int rows = dgpp::kErgoPacketRows, cells = rows * dgpp::kErgoActWidth;
+  constexpr int capacity = dgpp::kErgoPacketElems - cells / 16 - cells / 128;
+  std::vector<uint16_t> data(cells);
+  Dev<uint16_t> wire(data), votes(8);
+  for (int n : {capacity, capacity + 1}) {
+    std::fill_n(data.begin(), n, uint16_t{0x8000});
+    wire.put(data);
+    dgpp::ergo_packet_size(wire.p, nullptr, votes.p, rows, rows, 0, 0);
+    const float size = bf16_bits_to_float(votes.get()[0]);
+    if (n == capacity ? size != dgpp::kErgoPacketElems : size <= dgpp::kErgoPacketElems)
+      throw std::runtime_error("incorrect capacity vote at the packet limit");
+  }
+}
+
 void test_sparse_exchange() {
   constexpr int width = dgpp::kErgoActWidth;
   constexpr int packet = dgpp::kErgoPacketElems;
@@ -263,25 +279,45 @@ void test_sparse_exchange() {
     const int32_t* units = mapped ? raw.p : nullptr;
     const int32_t* packet_units = mapped ? small.p : nullptr;
     Dev<uint16_t> wire(expected), packets(gathered.size()), flags(8 + groups * 2);
+    int bound = 0;
     for (int rank = 0; rank < 4; ++rank) {
-      dgpp::ergo_sparse_pack(wire.p, units, packets.p, packet_units, groups * 4, flags.p, stride, rows, rank, 0);
-      if (flags.get()[0]) throw std::runtime_error("unexpected overflow packing sparse rows");
-      const auto data = packets.get();
+      dgpp::ergo_packet_size(wire.p, units, flags.p, stride, rows, rank, 0);
+      const auto votes = flags.get();
+      for (int j = 0; j < 8; ++j)
+        if (j != rank * 2 && votes[j]) throw std::runtime_error("bad packet vote");
+      int longest = 0;
       for (int g = 0; g < groups; ++g) {
-        const int start = packed_map[rank * stride + g] * packet;
-        std::copy_n(data.data() + start, packet, gathered.data() + start);
+        int words = width * group / 16 + width * group / 128;
+        for (int t = g * group; t < std::min(rows, (g + 1) * group); ++t) {
+          const auto* src = expected.data() + map[rank * stride + t] * width;
+          words += static_cast<int>(std::count_if(src, src + width, [](uint16_t x) { return x != 0; }));
+        }
+        longest = std::max(longest, (words + 127) / 128 * 128);
       }
+      if (bf16_bits_to_float(votes[rank * 2]) != longest) throw std::runtime_error("bad packet bound");
+      bound = std::max(bound, longest);
     }
-    packets.put(gathered);
-    for (int rank = 0; rank < 4; ++rank) {
-      std::vector<uint16_t> local(expected.size(), 0xffff);
-      for (int t = 0; t < rows; ++t) {
-        const int start = map[rank * stride + t] * width;
-        std::copy_n(expected.data() + start, width, local.data() + start);
+    for (int size : {packet, bound}) {
+      for (int rank = 0; rank < 4; ++rank) {
+        dgpp::ergo_sparse_pack(wire.p, units, packets.p, packet_units, groups * 4, flags.p, stride, rows, rank, 0, size);
+        if (flags.get()[0]) throw std::runtime_error("unexpected overflow packing sparse rows");
+        const auto data = packets.get();
+        for (int g = 0; g < groups; ++g) {
+          const int start = packed_map[rank * stride + g] * size;
+          std::copy_n(data.data() + start, size, gathered.data() + start);
+        }
       }
-      wire.put(local);
-      dgpp::ergo_sparse_unpack(packets.p, packet_units, wire.p, units, stride, rows, rank, 0);
-      require_same(wire.get(), expected, "remote activation pieces");
+      packets.put(gathered);
+      for (int rank = 0; rank < 4; ++rank) {
+        std::vector<uint16_t> local(expected.size(), 0xffff);
+        for (int t = 0; t < rows; ++t) {
+          const int start = map[rank * stride + t] * width;
+          std::copy_n(expected.data() + start, width, local.data() + start);
+        }
+        wire.put(local);
+        dgpp::ergo_sparse_unpack(packets.p, packet_units, wire.p, units, stride, rows, rank, 0, size);
+        require_same(wire.get(), expected, "remote activation pieces");
+      }
     }
     if (rows >= group) {
       for (int t = 0; t < group; ++t)
@@ -571,7 +607,9 @@ void test_single_route_order() {
   }
 }
 
-void test_combine() {
+// The exchange first sums each output shard, then adds the partials in
+// rank order. Test its rounding separately from the whole-row combine.
+void test_combine(bool exchange) {
   Rng rng(0xE463);
   struct Case {
     int hidden, top_k, experts, rows;
@@ -599,7 +637,11 @@ void test_combine() {
     std::vector<float> x(static_cast<size_t>(R) * (K + 1));
     for (int s = 0; s < R * (K + 1); ++s) {
       const uint16_t* row = y.data() + static_cast<size_t>(s) * H;
-      x[static_cast<size_t>(s)] = mean_plus_eps(row_squares(H, [&](int e) { return bf16_bits_to_float(row[e]); }), H, kEps);
+      const int cols = exchange ? H / 4 : H;
+      float sum = 0.f;
+      for (int c = 0; c < H; c += cols)
+        sum += row_squares(cols, [&](int e) { return bf16_bits_to_float(row[c + e]); });
+      x[static_cast<size_t>(s)] = mean_plus_eps(sum, H, kEps);
     }
     const std::vector<float> rs = device_rsqrt(x);
     std::vector<uint16_t> want(static_cast<size_t>(R) * H);
@@ -623,6 +665,39 @@ void test_combine() {
     Dev<uint16_t> dy(y), dout(want.size());
     Dev<int32_t> dids(ids);
     Dev<float> dw(weights), dscale(scale), dshared(shared), drnorm(static_cast<size_t>(R) * (K + 1));
+    if (exchange) {
+      const int cols = H / 4, pitch = R + 1;
+      std::vector<int64_t> positions(R, 0);
+      positions[1] = -1;
+      Dev<int64_t> pos(positions);
+      Dev<uint16_t> shards(y.size()), squares(4 * R * dgpp::ergo_square_unit_elems(K));
+      std::vector<int32_t> units(4 * pitch, -1);
+      for (int rank = 0; rank < 4; ++rank) {
+        for (int r = 0; r < R; ++r) units[rank * pitch + r] = r * 4 + rank;
+        auto* shard = shards.p + rank * R * (K + 1) * cols;
+        DGPP_CUDA_OK(cudaMemcpy2D(shard, cols * 2, dy.p + rank * cols, H * 2, cols * 2, R * (K + 1),
+                                  cudaMemcpyDeviceToDevice));
+        dgpp::ergo_route_squares(shard, R, cols, K, squares.p, rank, 0, pos.p);
+      }
+      std::fill_n(want.begin() + H, H, 0);
+      Dev<int32_t> map(units);
+      for (bool mapped : {false, true}) {
+        DGPP_CUDA_OK(cudaMemset(dout.p, 0xff, dout.n * 2));
+        for (int rank = 0; rank < 4; ++rank)
+          dgpp::ergo_moe_combine_cols(shards.p + rank * R * (K + 1) * cols, squares.p, 4, dids.p, dw.p, dscale.p,
+                                      dshared.p, dout.p, mapped ? map.p : nullptr, pitch, rank, R, H, rank * cols,
+                                      cols, cols, K, kEps, 0, pos.p);
+        const auto got = dout.get();
+        std::vector<uint16_t> ordered(want.size());
+        for (int r = 0; r < R; ++r)
+          for (int rank = 0; rank < 4; ++rank) {
+            const int unit = mapped ? units[rank * pitch + r] : rank * R + r;
+            std::copy_n(got.begin() + unit * cols, cols, ordered.begin() + r * H + rank * cols);
+          }
+        require_same(ordered, want, "gathered combine at hidden " + std::to_string(H));
+      }
+      continue;
+    }
     dgpp::ergo_moe_combine(dy.p, dids.p, dw.p, dscale.p, dshared.p, dout.p, drnorm.p, R, H, K, kEps, 0);
     require_same(dout.get(), want, "combine at hidden " + std::to_string(H) + ", top " + std::to_string(K));
   }
@@ -1061,6 +1136,7 @@ int main() {
   };
   const Case cases[] = {{"norm into a branch", test_norm},
                         {"sparse activation exchange", test_sparse_exchange},
+                        {"sparse packet limit", test_packet_limit},
                         {"branch merge", test_merge},
                         {"rotary table", test_rope},
                         {"qkv finish", test_qkv_finish},
@@ -1068,7 +1144,8 @@ int main() {
                         {"relu squared", test_relu2},
                         {"a rank's columns placed and widened", test_place_cols},
                         {"shared-first singleton route order", test_single_route_order},
-                        {"MoE combine", test_combine},
+                        {"MoE combine", [] { test_combine(false); }},
+                        {"TP4 MoE combine", [] { test_combine(true); }},
                         {"TP4 activation exchange with shared-first runs and padding", test_activation_exchange_tp4},
                         {"embedding gather, terms and merge", test_embedding},
                         {"window snapshot and restore", test_window},

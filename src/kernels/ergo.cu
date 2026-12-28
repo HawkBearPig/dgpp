@@ -17,22 +17,26 @@ namespace {
 constexpr int kRowThreads = 256;  // a block per row: eight warps
 constexpr int kRowWarps = kRowThreads / 32;
 
-// The sum of one value per thread over the block, in a fixed order: the
-// lanes of a warp in a shuffle tree, the warps in ascending order. `slot`
-// is the caller's shared scratch of kRowWarps + 1 floats; every thread
-// returns the block's sum.
-__device__ __forceinline__ float block_sum(float v, float* slot) {
+// Keep the reduction order fixed. First the shuffle tree inside a
+// warp, then its partial sums in ascending warp order.
+__device__ __forceinline__ void block_partials(float v, float* slot) {
 #pragma unroll
   for (int o = 16; o > 0; o >>= 1) v = __fadd_rn(v, __shfl_xor_sync(0xFFFFFFFFu, v, o));
-  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-  if (lane == 0) slot[warp] = v;
+  if (threadIdx.x % 32 == 0) slot[threadIdx.x / 32] = v;
   __syncthreads();
-  if (threadIdx.x == 0) {
-    float s = slot[0];
+}
+
+__device__ __forceinline__ float sum_partials(const float* slot) {
+  float s = slot[0];
 #pragma unroll
-    for (int w = 1; w < kRowWarps; ++w) s = __fadd_rn(s, slot[w]);
-    slot[kRowWarps] = s;
-  }
+  for (int w = 1; w < kRowWarps; ++w) s = __fadd_rn(s, slot[w]);
+  return s;
+}
+
+// Broadcast the result through the extra word of shared scratch.
+__device__ __forceinline__ float block_sum(float v, float* slot) {
+  block_partials(v, slot);
+  if (threadIdx.x == 0) slot[kRowWarps] = sum_partials(slot);
   __syncthreads();
   const float total = slot[kRowWarps];
   __syncthreads();  // the scratch is free for the next sum
@@ -693,14 +697,16 @@ __global__ __launch_bounds__(kRowThreads) void ergo_route_squares_kernel(const u
                                                                          int unit_elems,
                                                                          const int64_t* __restrict__ positions) {
   dgpp_pdl_wait();
-  __shared__ float slot[kRowWarps + 1];
+  __shared__ float slot[kRowWarps];
   const size_t t = blockIdx.x / static_cast<unsigned>(top_k + 1);
   if (positions && positions[t] < 0) return;
   const int j = static_cast<int>(blockIdx.x % static_cast<unsigned>(top_k + 1));
   const uint16_t* yj = y + static_cast<size_t>(blockIdx.x) * cols;
-  const float ss = block_sum(thread_squares(cols, [&](int c) { return bf16_bits_to_float(yj[c]); }), slot);
+  // Only four lanes need the result, one per byte. They can each
+  // finish the sum without broadcasting it across the block.
+  block_partials(thread_squares(cols, [&](int c) { return bf16_bits_to_float(yj[c]); }), slot);
   if (threadIdx.x < 4) {
-    const uint32_t bits = __float_as_uint(ss);
+    const uint32_t bits = __float_as_uint(sum_partials(slot));
     squares[t * unit_elems + j * 4 + threadIdx.x] =
         float_to_bf16_bits(static_cast<float>((bits >> (8 * threadIdx.x)) & 0xFFu));
   }
@@ -720,17 +726,22 @@ __device__ __forceinline__ float gathered_squares(const uint16_t* __restrict__ s
   return ss;
 }
 
-__global__ __launch_bounds__(kRowThreads) void ergo_moe_combine_cols_kernel(
+// With eight routes on four equal shards the compiler can issue
+// independent loads for all routes before the ordered FP32 sum.
+template <int Threads, bool TP4>
+__global__ __launch_bounds__(Threads) void ergo_moe_combine_cols_kernel(
     const uint16_t* __restrict__ y, const uint16_t* __restrict__ squares, int square_elems,
-    int world, const int32_t* __restrict__ ids, const float* __restrict__ weights,
+    int ranks, const int32_t* __restrict__ ids, const float* __restrict__ weights,
     const float* __restrict__ expert_scale, const float* __restrict__ shared_scale,
     uint16_t* __restrict__ out, const int32_t* __restrict__ units, int unit_stride, int rank,
-    int rows, int hidden, int col0, int cols, int unit_elems, int top_k, float eps,
+    int rows, int width, int col0, int local_cols, int unit_elems, int routes, float eps,
     int blocks_per_row, const int64_t* __restrict__ positions) {
   dgpp_pdl_wait();
+  const int top_k = TP4 ? 8 : routes, world = TP4 ? 4 : ranks;
+  const int hidden = TP4 ? 8192 : width, cols = TP4 ? 2048 : local_cols;
   __shared__ float r[kCombineMaxRoutes + 1];
   const size_t t = blockIdx.x / static_cast<unsigned>(blocks_per_row);
-  const int c = static_cast<int>(blockIdx.x % static_cast<unsigned>(blocks_per_row)) * kRowThreads +
+  const int c = static_cast<int>(blockIdx.x % static_cast<unsigned>(blocks_per_row)) * Threads +
                 static_cast<int>(threadIdx.x);
   const bool live = !(positions && positions[t] < 0);
   if (live && static_cast<int>(threadIdx.x) <= top_k)
@@ -770,16 +781,53 @@ constexpr int kPayloadStart = kPacketWindows * 9;
 constexpr int kPayloadCapacity = kErgoPacketElems - kPayloadStart;
 static_assert(kActWindows % kRowWarps == 0 && kPayloadCapacity > 0 && kPayloadCapacity < 65536);
 
+// Vote for a packet width before packing. Multiples of 128 through
+// 32768 are exactly representable in BF16. Use twice the maximum on
+// overflow, since 32768 + 128 can round down to 32768. Each rank owns
+// a separate pair of words, so the BF16 fold only adds zeros to it.
+__global__ void ergo_packet_size_kernel(const uint16_t* wire, const int32_t* units, uint32_t* votes,
+                                        int stride, int rows, int rank) {
+  dgpp_pdl_wait();
+  const int first = blockIdx.x * kErgoPacketRows;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  static_assert(kRowWarps == kErgoPacketRows);
+  const int t = first + warp;
+  int count = 0;
+  if (t < rows) {
+    const uint16_t* src = wire + gather_unit(units, stride, rows, rank, t) * kErgoActWidth;
+    for (int i = lane * 8; i < kErgoActWidth; i += 32 * 8) {
+      const uint4 v = *reinterpret_cast<const uint4*>(src + i);
+      const uint32_t pair[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        count += (pair[j] & 0xffffu) != 0;
+        count += (pair[j] >> 16) != 0;
+      }
+    }
+  }
+  __shared__ int counts[kRowWarps];
+  count = __reduce_add_sync(0xffffffffu, count);
+  if (!lane) counts[warp] = count;
+  __syncthreads();
+  if (!threadIdx.x) {
+    int need = kPayloadStart;
+#pragma unroll
+    for (int w = 0; w < kRowWarps; ++w) need += counts[w];
+    const int bound = need > kErgoPacketElems ? 2 * kErgoPacketElems : (need + 127) / 128 * 128;
+    atomicMax(votes + rank, static_cast<uint32_t>(float_to_bf16_bits(static_cast<float>(bound))));
+  }
+}
+
 __global__ void ergo_sparse_pack_kernel(const uint16_t* wire, const int32_t* units, uint16_t* packets,
                                         const int32_t* packet_units, uint32_t* counters, int stride,
-                                        int rows, int groups, int rank) {
+                                        int rows, int groups, int rank, int packet_elems) {
   dgpp_pdl_wait();
   const int lane = threadIdx.x % 32;
   const int w = blockIdx.x * kRowWarps + threadIdx.x / 32;
   const int t = w / kActWindows, g = t / kErgoPacketRows;
   const int j = w % kPacketWindows;
   const uint16_t* src = wire + gather_unit(units, stride, rows, rank, t) * kErgoActWidth + w % kActWindows * 128;
-  uint16_t* pkt = packets + gather_unit(packet_units, stride, groups, rank, g) * kErgoPacketElems;
+  uint16_t* pkt = packets + gather_unit(packet_units, stride, groups, rank, g) * packet_elems;
   uint16_t v[4];
   uint32_t mask[4];
   int count = 0, index[4];
@@ -792,7 +840,7 @@ __global__ void ergo_sparse_pack_kernel(const uint16_t* wire, const int32_t* uni
   }
   unsigned base = lane == 0 ? atomicAdd(counters + 4 + g, static_cast<unsigned>(count)) : 0;
   base = __shfl_sync(0xffffffffu, base, 0);
-  if (base + count > kPayloadCapacity) {
+  if (base + count > static_cast<unsigned>(packet_elems - kPayloadStart)) {
     // The low BF16 word is 1.0, suitable for the ranks' BF16 sum.
     if (lane == 0) atomicExch(counters, 0x00003f80u);
     return;
@@ -807,14 +855,15 @@ __global__ void ergo_sparse_pack_kernel(const uint16_t* wire, const int32_t* uni
 }
 
 __global__ void ergo_sparse_unpack_kernel(const uint16_t* packets, const int32_t* packet_units, uint16_t* wire,
-                                          const int32_t* units, int stride, int rows, int groups, int rank) {
+                                          const int32_t* units, int stride, int rows, int groups, int rank,
+                                          int packet_elems) {
   dgpp_pdl_wait();
   const int owner = blockIdx.y < static_cast<unsigned>(rank) ? blockIdx.y : blockIdx.y + 1;
   const int lane = threadIdx.x % 32;
   const int w = blockIdx.x * kRowWarps + threadIdx.x / 32;
   const int t = w / kActWindows, g = t / kErgoPacketRows;
   const int j = w % kPacketWindows;
-  const uint16_t* pkt = packets + gather_unit(packet_units, stride, groups, owner, g) * kErgoPacketElems;
+  const uint16_t* pkt = packets + gather_unit(packet_units, stride, groups, owner, g) * packet_elems;
   uint16_t* dst = wire + gather_unit(units, stride, rows, owner, t) * kErgoActWidth + w % kActWindows * 128;
   const uint4 m = reinterpret_cast<const uint4*>(pkt)[j];
   const uint32_t mask[4] = {m.x, m.y, m.z, m.w};
@@ -1128,36 +1177,58 @@ void ergo_moe_combine_cols(const uint16_t* y, const uint16_t* squares, int world
               top_k > 0 && top_k <= kCombineMaxRoutes && top_k < kRowThreads && rank >= 0 &&
               rank < world && (!units || unit_stride > 0),
           "ergo_moe_combine_cols: arguments outside the contract");
-  const int blocks_per_row = (cols + kRowThreads - 1) / kRowThreads;
-  ergo_moe_combine_cols_kernel<<<static_cast<unsigned>(rows) *
-                                     static_cast<unsigned>(blocks_per_row),
-                                 kRowThreads, 0, stream>>>(
-      y, squares, ergo_square_unit_elems(top_k), world, ids, weights, expert_scale, shared_scale,
-      out, units, unit_stride, rank, rows, hidden, col0, cols, unit_elems, top_k, eps,
-      blocks_per_row, positions);
+  const auto launch = [&]<int Threads, bool TP4>() {
+    const int blocks = (cols + Threads - 1) / Threads;
+    ergo_moe_combine_cols_kernel<Threads, TP4><<<static_cast<unsigned>(rows) * blocks, Threads, 0, stream>>>(
+        y, squares, ergo_square_unit_elems(top_k), world, ids, weights, expert_scale, shared_scale,
+        out, units, unit_stride, rank, rows, hidden, col0, cols, unit_elems, top_k, eps, blocks, positions);
+  };
+  // Double the blocks per row for small grids. Large prefills already
+  // fill the device and benefit from sharing each normalizer more widely.
+  if (world == 4 && hidden == 8192 && cols == 2048 && top_k == 8 && rows < 512)
+    launch.template operator()<128, true>();
+  else
+    launch.template operator()<kRowThreads, false>();
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void ergo_packet_size(const uint16_t* wire, const int32_t* units, uint16_t* votes, int stride, int rows,
+                      int rank, cudaStream_t stream) {
+  if (rows <= 0) return;
+  require(wire && votes && reinterpret_cast<uintptr_t>(wire) % 16 == 0 &&
+              reinterpret_cast<uintptr_t>(votes) % 4 == 0 && stride >= rows && rank >= 0 && rank < 4,
+          "ergo_packet_size: invalid geometry");
+  const int groups = (rows + kErgoPacketRows - 1) / kErgoPacketRows;
+  DGPP_CUDA_OK(cudaMemsetAsync(votes, 0, 8 * sizeof(uint16_t), stream));
+  ergo_packet_size_kernel<<<groups, kRowThreads, 0, stream>>>(wire, units, reinterpret_cast<uint32_t*>(votes),
+                                                            stride, rows, rank);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
 void ergo_sparse_pack(const uint16_t* wire, const int32_t* units, uint16_t* packets, const int32_t* packet_units,
-                      int packet_count, uint16_t* scratch, int stride, int rows, int rank, cudaStream_t stream) {
+                      int packet_count, uint16_t* scratch, int stride, int rows, int rank, cudaStream_t stream,
+                      int packet_elems) {
   if (rows <= 0) return;
   const int groups = (rows + kErgoPacketRows - 1) / kErgoPacketRows;
-  require(wire && packets && scratch && rank >= 0 && rank < 4 && stride >= rows && packet_count >= 4 * groups,
+  require(packet_elems >= kPayloadStart && packet_elems <= kErgoPacketElems && packet_elems % 128 == 0 &&
+              wire && packets && scratch && rank >= 0 && rank < 4 && stride >= rows && packet_count >= 4 * groups,
           "ergo_sparse_pack: invalid geometry");
   DGPP_CUDA_OK(cudaMemsetAsync(scratch, 0, (groups + 4) * sizeof(uint32_t), stream));
-  DGPP_CUDA_OK(cudaMemsetAsync(packets, 0, static_cast<size_t>(packet_count) * kErgoPacketElems * 2, stream));
+  DGPP_CUDA_OK(cudaMemsetAsync(packets, 0, static_cast<size_t>(packet_count) * packet_elems * 2, stream));
   ergo_sparse_pack_kernel<<<rows * (kActWindows / kRowWarps), kRowThreads, 0, stream>>>(
-      wire, units, packets, packet_units, reinterpret_cast<uint32_t*>(scratch), stride, rows, groups, rank);
+      wire, units, packets, packet_units, reinterpret_cast<uint32_t*>(scratch), stride, rows, groups, rank, packet_elems);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
 void ergo_sparse_unpack(const uint16_t* packets, const int32_t* packet_units, uint16_t* wire, const int32_t* units,
-                        int stride, int rows, int rank, cudaStream_t stream) {
+                        int stride, int rows, int rank, cudaStream_t stream, int packet_elems) {
   if (rows <= 0) return;
-  require(wire && packets && rank >= 0 && rank < 4 && stride >= rows, "ergo_sparse_unpack: invalid geometry");
+  require(packet_elems >= kPayloadStart && packet_elems <= kErgoPacketElems && packet_elems % 128 == 0 &&
+              wire && packets && rank >= 0 && rank < 4 && stride >= rows, "ergo_sparse_unpack: invalid geometry");
   const int groups = (rows + kErgoPacketRows - 1) / kErgoPacketRows;
   const dim3 grid(rows * (kActWindows / kRowWarps), 3);
-  ergo_sparse_unpack_kernel<<<grid, kRowThreads, 0, stream>>>(packets, packet_units, wire, units, stride, rows, groups, rank);
+  ergo_sparse_unpack_kernel<<<grid, kRowThreads, 0, stream>>>(packets, packet_units, wire, units, stride, rows,
+                                                               groups, rank, packet_elems);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

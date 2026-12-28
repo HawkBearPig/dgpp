@@ -142,12 +142,19 @@ inline int ergo_square_unit_elems(int top_k) { return ((top_k + 1) * 4 + 7) / 8 
 constexpr int kErgoActWidth = 10240;
 constexpr int kErgoPacketRows = 8;
 constexpr int kErgoPacketElems = 32768;
+// Eight BF16 scratch words. Rank r writes its largest required packet
+// width at 2*r, rounded up to 128 words, or a value above the limit.
+// All ranks must use the same width and leave the source intact between
+// this count and pack. Wire and votes need 16 and 4 byte alignment.
+void ergo_packet_size(const uint16_t* wire, const int32_t* units, uint16_t* votes, int stride, int rows,
+                      int rank, cudaStream_t stream);
 // Scratch holds 8 BF16 flags followed by one uint32 counter per packet.
 // Pack leaves source intact. Unpack writes only other ranks' pieces.
 void ergo_sparse_pack(const uint16_t* wire, const int32_t* units, uint16_t* packets, const int32_t* packet_units,
-                      int packet_count, uint16_t* scratch, int stride, int rows, int rank, cudaStream_t stream);
+                      int packet_count, uint16_t* scratch, int stride, int rows, int rank, cudaStream_t stream,
+                      int packet_elems = kErgoPacketElems);
 void ergo_sparse_unpack(const uint16_t* packets, const int32_t* packet_units, uint16_t* wire, const int32_t* units,
-                        int stride, int rows, int rank, cudaStream_t stream);
+                        int stride, int rows, int rank, cudaStream_t stream, int packet_elems = kErgoPacketElems);
 
 // Rotate the gathered down inputs for TP4's contiguous rank runs. Each
 // token has eight 4096-wide routed slots and one 8192-wide shared slot.
