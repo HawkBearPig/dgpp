@@ -175,7 +175,7 @@ prefetched lines survived in L2. Use the campaign in
 
 ### Profiling single-request DFlash2 verification
 
-For an adaptive Xylolabs run, record rank zero with CUDA graph node
+For an adaptive Xylolabs run, use the single-request confidence scheduling settings below and record rank zero with CUDA graph node
 tracing. To include routed weight traffic, set `DGPP_GLM_VERIFY_ROUTES`
 on the same process, using a fresh private path. Capture several requests
 so the trace contains a distinct sequence of verification widths. Keep
@@ -332,8 +332,10 @@ establishes full-vocabulary KL or held-out BF16 fidelity.
 
 ## Serving with DFlash2
 
-Use `deploy/cluster_glm-5.4_exl3-dflash2_w4.example.json` for one active
-sequence on four ranks. All nodes must resolve the drafter's config and
+Both GLM-5.4 DFlash2 templates serve up to four active requests on
+four ranks. The 65,536 KV positions are shared across the active requests.
+Use `cluster_glm-5.4_exl3-dflash2_w4.example.json` for HawkBearPig or
+`cluster_glm-5.4_xylolabs-dflash2_w4.example.json` for Xylolabs. All nodes must resolve the drafter's config and
 weight shard. Use a complete Hub snapshot or set `engine.dflash_model` to
 a directory with those two files at the same path on each rank.
 Keep `mtp` false and graph decode enabled. The example converts query-block
@@ -362,18 +364,20 @@ outweighed the saved reads. The optional fourth argument to
 `glm_loop_screen_check` writes binary top-16 IDs and scores at cap 16
 for a bytewise comparison between runs.
 
-The example uses the existing confidence scheduler to choose 1, 3, 5 or
-7 proposals. The 67 ms base and 14 ms per row are initial cost estimates.
-To reproduce a more conservative depth decision, set
-`engine.mtp_schedule_lambda` to `0.04` in a copy. This puts a floor of
-0.56 on the marginal cost of another proposal (0.04 tokens/ms × 14 ms).
-The scheduler compares the total expected gain across each available
-graph, so a single proposal below that floor can still be included.
-The stricter floor reduced decode time on the original short panel but
-did not improve the second panel overall. Leave it unset by default.
-Disable `mtp_schedule` for fixed depth. For two active requests a separate
-option is `dflash_batch_rows: 8` with scheduling disabled. It keeps the
-batched verification width within the native projection kernels.
+The templates set `engine.max_concurrency` to 4 and
+`engine.dflash_batch_rows` to 8. A single request can verify seven
+proposals plus its anchor. A two-slot batch verifies up to three
+proposals per slot. A four-slot batch verifies one proposal per slot.
+All three shapes fit the eight-row projection kernels. The target still
+checks every proposed token that can be accepted.
+
+The fixed batch budget and `engine.mtp_schedule` are mutually exclusive.
+For a single-request confidence scheduling study, copy the template,
+remove `dflash_batch_rows`, set `max_concurrency` to 1 and enable
+`mtp_schedule` with `mtp_schedule_min_depth` 1, `mtp_schedule_options` 4,
+`mtp_schedule_row_ms` 14, `mtp_schedule_base_ms` 67,
+`mtp_schedule_best_option` true and `mtp_schedule_drawn` true.
+
 The 65,536-token English/code head below remains an offline experiment.
 
 To check a change, use identical prefill shapes and identical checkpoint,
@@ -515,7 +519,7 @@ ranking and slot reordering and do not isolate the cost of either operation.
 
 ### Predicting expert traffic during verification
 
-Use the single-request DFlash2 template with greedy prompts. To include
+Use the single-request confidence scheduling settings above with greedy prompts. To include
 rejected proposals, add `--head-wrap 'env DGPP_GLM_VERIFY_ROUTES=/absolute/private/path'`
 to the launcher. Use a fresh path in a private directory. This diagnostic
 adds kernel nodes on rank zero and writes input-dependent routing data.

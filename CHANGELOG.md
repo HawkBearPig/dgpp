@@ -7,7 +7,7 @@ project procedures and design guidance live in `docs/`.
 
 - Serve [GLM-5.4 EXL3](docs/glm54.md) on four Sparks with separate attention histories for both loop visits and FP32 loop gates and blending.
 - Support the HawkBearPig 4.00 bpw v2 and Xylolabs 3.0 bpw checkpoints, including fractional expert widths and compressed projections.
-- Add single-request Red Hat DFlash2 templates for both checkpoints and a four-slot plain deployment for the HawkBearPig pack.
+- Add four-slot Red Hat DFlash2 templates for both checkpoints and a four-slot plain deployment for the HawkBearPig pack.
 
 ## v0.4.17 — 2026-12-27
 

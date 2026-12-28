@@ -3,7 +3,7 @@
   "world_size": 4,
   "release": "",
   "engine": {
-    "max_concurrency": 1,
+    "max_concurrency": 4,
     "kv_capacity": 65536,
     "kv_dtype": "fp8",
     "bf16_weights": "checkpoint",
@@ -24,13 +24,7 @@
     "dflash_weights": "fp8",
     "draft_head": "screen",
     "draft_head_blocks": 16,
-    "mtp_schedule": true,
-    "mtp_schedule_row_ms": 14.0,
-    "mtp_schedule_base_ms": 67.0,
-    "mtp_schedule_min_depth": 1,
-    "mtp_schedule_options": 4,
-    "mtp_schedule_best_option": true,
-    "mtp_schedule_drawn": true
+    "dflash_batch_rows": 8
   },
   "paths": {
     "resident_cache": "~/.cache/dgpp/resident"
