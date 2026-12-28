@@ -7,12 +7,13 @@ from pathlib import Path
 try:
     import numpy as np
 except ImportError:
-    raise unittest.SkipTest("requires numpy")
+    np = None
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    import glm_loop_predict as study
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-import glm_loop_predict as study
 
-
+@unittest.skipIf(np is None, "requires numpy")
 class PredictTest(unittest.TestCase):
     def test_address_scope(self):
         from contextlib import redirect_stdout

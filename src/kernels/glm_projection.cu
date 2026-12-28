@@ -245,6 +245,30 @@ void glm_project(const GlmProjection& w, const void* x, void* out, int rows, voi
     case 8:
       launch.template operator()<8>();
       break;
+    case 9:
+      launch.template operator()<9>();
+      break;
+    case 10:
+      launch.template operator()<10>();
+      break;
+    case 11:
+      launch.template operator()<11>();
+      break;
+    case 12:
+      launch.template operator()<12>();
+      break;
+    case 13:
+      launch.template operator()<13>();
+      break;
+    case 14:
+      launch.template operator()<14>();
+      break;
+    case 15:
+      launch.template operator()<15>();
+      break;
+    case 16:
+      launch.template operator()<16>();
+      break;
   }
   DGPP_CUDA_OK(cudaGetLastError());
 }

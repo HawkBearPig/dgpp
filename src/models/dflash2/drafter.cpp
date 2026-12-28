@@ -380,8 +380,14 @@ void DFlash2Drafter::project_tap(int tap, const uint16_t* features, int rows, bo
                                     df_t32_, H, H, H, h_.stream);
   } else {
     const uint16_t* slice = w_.fc + static_cast<size_t>(tap) * H * H;
-    h_.gemm->matmul(features, slice, df_t32_, rows, H, H, DType::BF16, GemmOut::F32, static_cast<size_t>(H),
-                    h_.gemm_ws, h_.gemm_ws_bytes, h_.stream);
+    // The wide GLM tap GEMM can select a split-K plan with a copy-engine
+    // accumulator reset. Keep all five projections on compute during capture.
+    if (capture && cfg_.head_dim == 64 && rows > 16 && rows <= h_.max_decode_rows)
+      launch_mma_gemv_bf16_f32(features, H, slice, df_t32_, rows, H, H, H, h_.stream,
+                               h_.gemm_ws, h_.gemm_ws_bytes);
+    else
+      h_.gemm->matmul(features, slice, df_t32_, rows, H, H, DType::BF16, GemmOut::F32, static_cast<size_t>(H),
+                      h_.gemm_ws, h_.gemm_ws_bytes, h_.stream);
   }
   dflash2_acc_f32(df_acc_, df_t32_, static_cast<int64_t>(rows) * H, tap == 0 ? 0 : 1, h_.stream);
 }
@@ -723,13 +729,23 @@ void DFlash2Drafter::block_layers(int slots, const int* reqs, bool capture) {
   const int bt = h_.block_tokens;
   const size_t qkv_stride = static_cast<size_t>(QW) + 2 * KV;
   const float scale = 1.0f / std::sqrt(static_cast<float>(HD));
+  // The two delta projections per layer can also pick a split-K plan
+  // with a memset at 48 and 64 stacked draft rows.
+  const auto project_delta = [&](const uint16_t* weight) {
+    const int width = 2 * TAPS * G;
+    if (capture && HD == 64 && R > 32)
+      launch_mma_gemv_bf16_bf16(df_x_, H, weight, df_delta_, R, width, H, width, h_.stream,
+                                 h_.gemm_ws, h_.gemm_ws_bytes);
+    else
+      h_.gemm->matmul(df_x_, weight, df_delta_, R, width, H, DType::BF16, GemmOut::BF16,
+                      static_cast<size_t>(H), h_.gemm_ws, h_.gemm_ws_bytes, h_.stream);
+  };
   for (int l = 0; l < L; ++l) {
     const DFlash2LayerWeights& w = w_.layers[l];
     dflash2_rmsnorm_bf16(df_resid_, w.input_norm, df_x_, R, H, eps, h_.stream);
     // The attention conv: deltas from the normed input, one GEMM; side 0
     // conditions the qkv input, side 1 the attention output.
-    h_.gemm->matmul(df_x_, w.attn_conv_kp, df_delta_, R, 2 * TAPS * G, H, DType::BF16, GemmOut::BF16,
-                    static_cast<size_t>(H), h_.gemm_ws, h_.gemm_ws_bytes, h_.stream);
+    project_delta(w.attn_conv_kp);
     dflash2_grouped_conv_bf16(df_x_, df_delta_, w.attn_conv_base, df_xc_, R, QR, H, TAPS,
                               cfg_.conv_group_size, 2 * TAPS * G, h_.stream);
     const auto* packed = h_.nvfp4.views ? h_.nvfp4.views + l * DFlash2Nvfp4::Count : nullptr;
@@ -777,8 +793,7 @@ void DFlash2Drafter::block_layers(int slots, const int* reqs, bool capture) {
                               cfg_.conv_group_size, 2 * TAPS * G, h_.stream);
     dflash2_add_rmsnorm_bf16(df_resid_, df_xc_, w.post_norm, df_x_, R, H, eps, h_.stream);
     // The MLP conv: same shape around the SwiGLU.
-    h_.gemm->matmul(df_x_, w.mlp_conv_kp, df_delta_, R, 2 * TAPS * G, H, DType::BF16, GemmOut::BF16,
-                    static_cast<size_t>(H), h_.gemm_ws, h_.gemm_ws_bytes, h_.stream);
+    project_delta(w.mlp_conv_kp);
     dflash2_grouped_conv_bf16(df_x_, df_delta_, w.mlp_conv_base, df_xc_, R, QR, H, TAPS,
                               cfg_.conv_group_size, 2 * TAPS * G, h_.stream);
     if (packed) {

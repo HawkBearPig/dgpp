@@ -9,12 +9,13 @@ try:
     import torch
     import safetensors
 except ImportError:
-    raise unittest.SkipTest("requires torch and safetensors")
+    torch = None
+else:
+    from glm_loop_draft import block_fp8, conv, depth_study, select
+    from glm_loop_head import shortlist
 
-from glm_loop_draft import block_fp8, conv, depth_study, select
-from glm_loop_head import shortlist
 
-
+@unittest.skipIf(torch is None, "requires torch and safetensors")
 class DraftStudyTest(unittest.TestCase):
     def test_shortlist(self):
         # Late punctuation and digits must survive an exhausted merge budget.

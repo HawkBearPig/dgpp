@@ -110,11 +110,14 @@ struct DsaLayerWeights {
 
 class DsaLayer {
  public:
+  // Eight DFlash2 requests, each with an anchor and seven proposals.
+  static constexpr int kMaxDecodeRows = 64;
+
   // Carves the fixed scratch layout (see scratch_bytes) out of `scratch`,
   // which must be at least scratch_bytes(cfg, ...) bytes. `max_tokens`
   // bounds both prefill chunks and decode batches; `max_cache_tokens`
   // bounds the context length any request will reach (sizes the prefill
-  // gather buffer); `max_decode_rows` (<= 16, the decode batch's cap; the
+  // gather buffer); `max_decode_rows` (<= 64, the decode batch's cap; the
   // select runs them in groups of eight) and `decode_n_split` shape the
   // decode attention split. `dot_budget`
   // bounds the prefill dot/key buffer; query tiles use the current visible

@@ -181,8 +181,9 @@ void measure(const SafetensorsFile& file, const std::string& key, int n, int k) 
     std::copy_n(scales + r * stride, groups, scale.data() + r * groups);
   }
   Buffer<uint8_t> dc(copies * codes.size());
-  Buffer<uint16_t> ds(copies * scale.size()), dx(8 * k), dy(8 * n), dense(n * k);
-  Buffer<float> rot(8 * k);
+  constexpr int width = kGlmProjectionRows;
+  Buffer<uint16_t> ds(copies * scale.size()), dx(width * k), dy(width * n), dense(n * k);
+  Buffer<float> rot(width * k);
   for (int j = 0; j < copies; j++) {
     DGPP_CUDA_OK(
         cudaMemcpy(dc.p + j * codes.size(), codes.data(), codes.size(), cudaMemcpyHostToDevice));
@@ -191,8 +192,8 @@ void measure(const SafetensorsFile& file, const std::string& key, int n, int k) 
   }
   w.codes = dc.p;
   w.scales = ds.p;
-  std::vector<uint16_t> x(8 * k);
-  for (int j = 0; j < 8 * k; j++)
+  std::vector<uint16_t> x(width * k);
+  for (int j = 0; j < width * k; j++)
     x[j] = float_to_bf16_bits(float(std::sin(j * 0.382) + std::cos(j * 0.037)));
   dx.upload(x.data(), x.size());
   glm_expand(w, dense.p, nullptr);
@@ -200,7 +201,7 @@ void measure(const SafetensorsFile& file, const std::string& key, int n, int k) 
   // Independent sign and unnormalized Sylvester transform of the inputs.
   constexpr unsigned signs[] = {0x2e02373b, 0x1ddbace6, 0x2e0c9db9, 0x13af4e02};
   std::vector<double> xr(x.size());
-  for (int i = 0; i < 8 * k; i += 128) {
+  for (int i = 0; i < width * k; i += 128) {
     for (int c = 0; c < 128; c++)
       xr[i + c] = bf16_bits_to_float(x[i + c]) * ((signs[c / 32] >> (c % 32)) & 1 ? -1 : 1);
     for (int step = 1; step < 128; step *= 2)
@@ -211,24 +212,24 @@ void measure(const SafetensorsFile& file, const std::string& key, int n, int k) 
           xr[i + j + step] = a - z;
         }
   }
-  glm_project(w, dx.p, dy.p, 8, rot.p, nullptr);
-  auto y = dy.read(8 * n);
+  glm_project(w, dx.p, dy.p, width, rot.p, nullptr);
+  auto y = dy.read(width * n);
   double ref2 = 0, err2 = 0, bridge2 = 0;
   for (int r = 0; r < n; r += std::max(1, n / 128)) {
-    double ref[8] = {}, baseline[8] = {};
+    double ref[width] = {}, baseline[width] = {};
     for (int j = 0; j < k; j++) {
       int code = 1 - (1 << (b - 1));
       for (int bit = 0; bit < b; bit++)
         code += ((planes[((r * stride + j / 128) * b + bit) * 16 + (j % 128) / 8] >> (j % 8)) & 1)
                 << bit;
       double val = code * fp16_bits_to_float(scales[r * stride + j / 128]) / std::sqrt(128.);
-      for (int m = 0; m < 8; m++) {
+      for (int m = 0; m < width; m++) {
         ref[m] += xr[m * k + j] * val;
         baseline[m] +=
             double(bf16_bits_to_float(x[m * k + j])) * bf16_bits_to_float(mat[r * k + j]);
       }
     }
-    for (int m = 0; m < 8; m++) {
+    for (int m = 0; m < width; m++) {
       double actual = bf16_bits_to_float(y[m * n + r]);
       ref2 += ref[m] * ref[m];
       err2 += std::pow(actual - ref[m], 2);
@@ -240,7 +241,7 @@ void measure(const SafetensorsFile& file, const std::string& key, int n, int k) 
   cudaEvent_t a, z;
   DGPP_CUDA_OK(cudaEventCreate(&a));
   DGPP_CUDA_OK(cudaEventCreate(&z));
-  for (int m = 1; m <= 8; m++) {
+  for (int m = 1; m <= width; m++) {
     glm_project(w, dx.p, dy.p, m, rot.p, nullptr);
     auto got = dy.read(m * n);
     if (!std::equal(got.begin(), got.end(), y.begin())) throw std::runtime_error("row dependence");
@@ -288,10 +289,10 @@ void measure(const SafetensorsFile& file, const std::string& key, int n, int k) 
       w.storage = bits;
       glm_expand(w, dense.p, nullptr);
       auto compact = dense.read(n * k);
-      glm_project(w, dx.p, dy.p, 8, rot.p, nullptr);
-      const auto actual = dy.read(8 * n);
+      glm_project(w, dx.p, dy.p, width, rot.p, nullptr);
+      const auto actual = dy.read(width * n);
       double norm = 0, rounding = 0, loss = 0;
-      for (int i = 0; i < 8 * n; ++i) {
+      for (int i = 0; i < width * n; ++i) {
         double reference = 0;
         for (int j = 0; j < k; ++j)
           reference += double(bf16_bits_to_float(x[(i / n) * k + j])) *

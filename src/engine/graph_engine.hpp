@@ -1227,6 +1227,16 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
               depth_options_.size() - 1, {{nullptr, nullptr}}));
       sched_hist_.assign(depth_options_.size(), 0);
       for (BatchFamily& f : families_) {
+        // A block drafter may need more rows of feed storage than the
+        // target's fast verification kernels handle. Use the existing
+        // depth-capped family only when the schedule has a fitting option.
+        if constexpr (requires { model_->preferred_verify_rows(); }) {
+          if (block_ && !f.max_rows) {
+            const int cap = model_->preferred_verify_rows() / f.requests;
+            if (cap >= 1 + depth_options_[first_sched_option()] && cap < rows_per_request_)
+              f.max_rows = cap;
+          }
+        }
         f.sched_execs.assign(depth_options_.size() - 1, {{nullptr, nullptr}});
         f.sched_hist.assign(depth_options_.size(), 0);
       }
@@ -1452,7 +1462,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
             if (families_[f].requests == 1 && !compact_batches()) continue;
             const int cap = families_[f].max_rows;  // > 0: no full-block variant, the options that fit
             if (cap > 0 && !family_usable(f)) continue;
-            if (cap == 0) ensure_batch_graph(static_cast<int>(f));
+            if (cap == 0) {
+              const int di = fixed_block_option(families_[f].requests);
+              if (di >= 0) ensure_sched_batch_graph(static_cast<int>(f), di);
+              else ensure_batch_graph(static_cast<int>(f));
+            }
             // A family's graph of one reduced depth for the batch. With the
             // per-request depths on, a family that holds the whole block has
             // no step for it: its batch replays the graph of its total of
@@ -2182,7 +2196,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                                                const std::vector<int64_t>& prefill_budgets = {}) {
     BatchFamily& fam = families_[static_cast<size_t>(family)];
     const bool capped = fam.max_rows > 0;
-    if (!capped) ensure_batch_graph(family);
+    if (!capped && fixed_block_option(fam.requests) < 0) ensure_batch_graph(family);
     ++family_steps_[static_cast<size_t>(family)];
     if (guard_verify_bursts()) verify_burst_.batch(sched_lambda_live_);
     // Each request's own depth, when the family and the step allow it.
@@ -2755,6 +2769,13 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       if ((1 + depth_options_[i]) * requests <= block_rows_budget_) di = static_cast<int>(i);
     return di;
   }
+  // With a fixed verification budget a block drafter never launches the
+  // wider graph. Capture just the selected option, including during warmup.
+  int fixed_block_option(int requests) const {
+    if (!block_ || schedule_ || !spec_enabled() || block_rows_budget_ <= 0 || depth_options_.empty()) return -1;
+    const int di = block_depth_option(requests);
+    return di < full_depth_option() ? di : -1;
+  }
   bool proposal_drafts_enabled() const {
     static const bool env_on = [] {
       const char* v = std::getenv("DGPP_SPEC_PROPOSAL");
@@ -2960,7 +2981,11 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   // The stage handshake's and the verdict's index of a family.
   int batch_index(int family) const { return slots_ + family; }
   bool batch_captured(int family) const {
-    return families_[static_cast<size_t>(family)].execs[0] != nullptr;
+    const auto& fam = families_[static_cast<size_t>(family)];
+    if (fam.execs[0]) return true;
+    for (const auto& pair : fam.sched_execs)
+      if (pair[0]) return true;
+    return false;
   }
   bool any_batch_captured() const {
     for (size_t f = 0; f < families_.size(); ++f)

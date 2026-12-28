@@ -194,6 +194,10 @@ GlmDsaModel::GlmDsaModel(const GlmDsaTextConfig& cfg, const std::string& checkpo
   // chunks to the bound, cuBLASLt's algorithm (bf16) or the streaming
   // tensor-core GEMM (the DSA layer's fp8 projections) above it.
   gemm_.set_decode_rows(std::min(max_decode_rows_, dense_gemv_rows()));
+  // Expanded GLM-5.4 projections need the same reduction order when
+  // prefill packs several prompts into one matrix. The cuBLASLt plan
+  // can otherwise change its split-K reduction with the batch shape.
+  if (cfg_.loop && !cfg_.xy_exl3) gemm_.set_decode_mma(true);
   const GlmDsaLocalGeometry& geo = loader_.geometry();
   moe_cfg_ = cfg_.moe_config(static_cast<int>(geo.local_inter));
   dsa_cfg_ = dsa_config(cfg_, tp_world, mtp_, latent_format_);
@@ -1319,6 +1323,11 @@ void GlmDsaModel::enqueue_layer(const GlmDsaLayerResident& r, int pool_layer, ui
     const int combined_from = r.moe ? kPackqMmaFromRows
                                     : std::min(max_decode_rows_, dense_gemv_rows()) + 1;
     rows.run->for_each_kernel_group([&](int count, int next) {
+      // Combining short prompts can move the dense MLP from native
+      // rotated weights to rounded BF16 expansion. Preserve the kernel
+      // each prompt uses alone. Decode rows stay in one group.
+      if (r.dense.gate_rot.codes && (count <= kGlmProjectionRows || next <= kGlmProjectionRows))
+        return false;
       return count >= combined_from && next >= combined_from;
     }, enqueue);
   } else {

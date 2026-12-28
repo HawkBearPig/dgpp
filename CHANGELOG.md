@@ -3,11 +3,11 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
-## v0.4.18 — 2026-12-27
+## v0.4.18 — 2026-12-28
 
 - Serve [GLM-5.4 EXL3](docs/glm54.md) on four Sparks with separate attention histories for both loop visits and FP32 loop gates and blending.
 - Support the HawkBearPig 4.00 bpw v2 and Xylolabs 3.0 bpw checkpoints, including fractional expert widths and compressed projections.
-- Add four-slot Red Hat DFlash2 templates for both checkpoints and a four-slot plain deployment for the HawkBearPig pack.
+- Add eight-slot Red Hat DFlash2 templates for both checkpoints and an eight-slot plain deployment for the HawkBearPig pack.
 
 ## v0.4.17 — 2026-12-27
 

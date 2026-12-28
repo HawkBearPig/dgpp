@@ -6,12 +6,12 @@ from pathlib import Path
 try:
     import numpy as np
 except ImportError:
-    raise unittest.SkipTest("requires numpy")
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-import glm_loop_system as system
-from glm_loop_predict import Pass, VISITS
-from glm_loop_profile import xylo_payload
+    np = None
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    import glm_loop_system as system
+    from glm_loop_predict import Pass, VISITS
+    from glm_loop_profile import xylo_payload
 
 
 def block(width, accepted):
@@ -19,6 +19,7 @@ def block(width, accepted):
     return Pass(0, accepted, np.zeros(width - 1), ids, np.ones_like(ids))
 
 
+@unittest.skipIf(np is None, "requires numpy")
 class SystemTest(unittest.TestCase):
     def test_placements(self):
         p = block(2, 2)

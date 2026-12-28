@@ -119,6 +119,7 @@
 #include "models/qwen/forward.hpp"
 #include "models/qwen/model35.hpp"
 #include "net/collective_bus.hpp"
+#include "net/bus_kernel.hpp"
 #include "sched/scheduler.hpp"
 #include "serve/checkpoint_asset.hpp"
 #include "serve/cluster_config.hpp"
@@ -792,8 +793,8 @@ struct GlmDsaFamily final : ServeFamily {
     return "";
   }
   const char* kv_format_name() const override { return dgpp::latent_format_name(kv_format); }
-  // The fused decode select serves eight rows (plan D9).
-  int decode_rows_cap() const override { return dgpp::GlmDsaModel::decode_rows_cap(); }
+  // The loop drafter stacks eight full blocks. Keep the original cap elsewhere.
+  int decode_rows_cap() const override { return cfg.loop ? dgpp::GlmDsaModel::decode_rows_cap() : 32; }
   // The widest fold the decode graph records: a block output [rows, hidden].
   size_t lat_slot_bytes(int decode_rows) const override {
     return static_cast<size_t>(decode_rows) * static_cast<size_t>(cfg.hidden_size) * 2;
@@ -4708,7 +4709,16 @@ int main(int argc, char** argv) {
                               dgpp::net::kBusMaxGraphGens)
             : 0;
     const bool split_glm = loop_family && loop_family->cfg.split_qkv;
-    const int extra_graph_nodes = (split_glm ? loop_family->cfg.visits() : 0) + adapter_graph_nodes + route_graph_nodes + exchange_graph_nodes + nemo_graph_nodes;
+    // Narrow GLM graphs fold QKV-A, attention and FFN once per visit.
+    // Wide graphs drop the QKV-A fold but may split both residual folds
+    // into reduce-scatter and gather. Leave the base headroom for drafting.
+    int glm_graph_nodes = split_glm ? loop_family->cfg.visits() : 0;
+    if (split_glm && collective_transport == "write" &&
+        dgpp::net::bus_write_two_stage(true, world, dgpp::net::configured_lane_devices().size(),
+                                       static_cast<size_t>(decode_rows) * loop_family->cfg.hidden_size))
+      glm_graph_nodes *= 2;
+    const int extra_graph_nodes = glm_graph_nodes + adapter_graph_nodes + route_graph_nodes +
+                                  exchange_graph_nodes + nemo_graph_nodes;
     const auto bus_profiling = profiling == "detailed" ? dgpp::net::BusProfiling::kDetailed
                                : profiling == "timing" ? dgpp::net::BusProfiling::kTiming
                                                        : dgpp::net::BusProfiling::kOff;

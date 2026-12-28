@@ -3,8 +3,8 @@
   "world_size": 4,
   "release": "",
   "engine": {
-    "max_concurrency": 4,
-    "kv_capacity": 65536,
+    "max_concurrency": 8,
+    "kv_capacity": 81920,
     "kv_dtype": "fp8",
     "bf16_weights": "checkpoint",
     "attention_weights": "glm54-split-o6",
@@ -15,6 +15,8 @@
     "decode_graph": true,
     "mtp": false,
     "prefix_cache_gib": 1,
+    "prefill_idle_floor_tokens": 1024,
+    "prefill_initial_tokens": 1024,
     "admission": "full",
     "admission_window": 256,
     "sampling_candidates": 128,
@@ -24,7 +26,13 @@
     "dflash_weights": "fp8",
     "draft_head": "screen",
     "draft_head_blocks": 16,
-    "dflash_batch_rows": 8
+    "mtp_schedule": true,
+    "mtp_schedule_row_ms": 14.0,
+    "mtp_schedule_base_ms": 67.0,
+    "mtp_schedule_min_depth": 1,
+    "mtp_schedule_options": 4,
+    "mtp_schedule_best_option": true,
+    "mtp_schedule_drawn": true
   },
   "paths": {
     "resident_cache": "~/.cache/dgpp/resident"

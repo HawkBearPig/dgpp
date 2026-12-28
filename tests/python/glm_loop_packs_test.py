@@ -7,12 +7,13 @@ from types import SimpleNamespace
 try:
     import numpy as np
 except ImportError:
-    raise unittest.SkipTest("requires numpy")
+    np = None
+else:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+    import glm_loop_packs as packs
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-import glm_loop_packs as packs
 
-
+@unittest.skipIf(np is None, "requires numpy")
 class PackTests(unittest.TestCase):
     def test_shared_visits_and_repeated_rows(self):
         ids = np.tile(np.arange(8), (103, 4, 1))

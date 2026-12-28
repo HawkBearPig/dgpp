@@ -78,12 +78,10 @@ DsaLayer::ScratchLayout DsaLayer::scratch_layout(
   if (max_tokens <= 0 || max_cache_tokens <= 0)
     throw std::invalid_argument(
         "dsa layer: max_tokens and max_cache_tokens must be positive");
-  // 32 since 2026-10-13 (16 from 2026-09-13; the decode batch's cap, eight
-  // slots at depth 3): the fused select runs the rows in groups of eight
-  // over a workspace laid out for 32, the attention tiles and the (row,
-  // split) workspace below scale with the count.
-  if (max_decode_rows <= 0 || max_decode_rows > 32)
-    throw std::invalid_argument("dsa layer: max_decode_rows must be in [1, 32]");
+  // Selection works in groups of eight with a 96-row layout. The
+  // attention tiles and split workspace below scale with the row count.
+  if (max_decode_rows <= 0 || max_decode_rows > DsaLayer::kMaxDecodeRows)
+    throw std::invalid_argument("dsa layer: max_decode_rows out of range");
   if (max_decode_rows > max_tokens)
     throw std::invalid_argument(
         "dsa layer: max_decode_rows must not exceed max_tokens");

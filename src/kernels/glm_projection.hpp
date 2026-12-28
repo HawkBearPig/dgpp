@@ -20,7 +20,7 @@ struct GlmProjection {
   size_t scale_bytes() const { return size_t(rows) * cols / 64; }
 };
 
-inline constexpr int kGlmProjectionRows = 8;
+inline constexpr int kGlmProjectionRows = 16;
 // Workspace: rows * cols floats for rotated inputs.
 void glm_project(const GlmProjection& w, const void* x, void* out, int rows, void* scratch,
                  cudaStream_t stream, const GlmProjection* swiglu_up = nullptr);

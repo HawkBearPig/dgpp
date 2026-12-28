@@ -8,8 +8,8 @@ number in each filename is part of the key.
 
 This path serves text with thinking enabled by the pack's chat template.
 The vision tower, projection editing and runtime adapters
-are outside its scope. The example provisions 65,536 total cache slots
-across four concurrent requests. Each rank retains the latent history for
+are outside its scope. The example provisions 81,920 total cache slots
+across eight concurrent requests. Each rank retains the latent history for
 every visit. A million slots would require a different cache layout.
 
 ## Xylolabs 3.0 bpw
@@ -122,12 +122,13 @@ separate row offsets for grouped requests.
   stages for one or two tokens and eight stages for larger verify graphs.
   These settings change buffering only. They preserve accumulation order.
 * Six- and seven-bit signed projection codes widen to bytes once, with the
-  original scale per 128 columns. For one to eight rows, apply the signed
+  original scale per 128 columns. For one to sixteen rows, apply the signed
   Walsh transform to the activation and accumulate the dot product in FP32.
   The narrow MLP rotates its input once. Paired warps evaluate gate and up
   in the same block and apply SwiGLU without writing two temporary rows.
   Wider prefill expands one matrix at a time into reusable BF16 scratch.
-  This changes rounding order between narrow and wide rows.
+  The dense MLP keeps short prompt spans on the same path when grouped.
+  Expanded projections use a fixed accumulation order across batch sizes.
 * KV-B and the indexer use BF16 expansions. The vocabulary head uses its
   own unrotated encoding. Each rank holds a vocabulary shard.
 * The decode walk issues L2 prefetches for the router during the attention
@@ -291,7 +292,7 @@ Reproduce them with `scripts/glm_loop_trace.py --weights` and the relevant
 `--split` and `--output-bits 4|5|6|8` flags.
 
 Split modes require TP4, two network lanes, graph decode and write or
-flag transport. On graphs with one to eight rows each rank reads 656 of 2,624
+flag transport. On graphs with one to sixteen rows each rank reads 656 of 2,624
 QKV-A rows, writing its result into the attention output stage. A
 four-way gather publishes the slices before normalization and RoPE.
 RMSNorm addresses the rank-major slices directly. RoPE reads the last
@@ -332,8 +333,11 @@ establishes full-vocabulary KL or held-out BF16 fidelity.
 
 ## Serving with DFlash2
 
-Both GLM-5.4 DFlash2 templates serve up to four active requests on
-four ranks. The 65,536 KV positions are shared across the active requests.
+Both GLM-5.4 DFlash2 templates serve up to eight active requests on
+four ranks. The 81,920 KV positions are shared across active requests.
+With full admission, eight default 8,192-token output reservations
+leave 16,384 positions for prompts, rounding and speculative lookahead.
+Longer requests can queue until sufficient blocks are available.
 Use `cluster_glm-5.4_exl3-dflash2_w4.example.json` for HawkBearPig or
 `cluster_glm-5.4_xylolabs-dflash2_w4.example.json` for Xylolabs. All nodes must resolve the drafter's config and
 weight shard. Use a complete Hub snapshot or set `engine.dflash_model` to
@@ -364,19 +368,31 @@ outweighed the saved reads. The optional fourth argument to
 `glm_loop_screen_check` writes binary top-16 IDs and scores at cap 16
 for a bytewise comparison between runs.
 
-The templates set `engine.max_concurrency` to 4 and
-`engine.dflash_batch_rows` to 8. A single request can verify seven
-proposals plus its anchor. A two-slot batch verifies up to three
-proposals per slot. A four-slot batch verifies one proposal per slot.
-All three shapes fit the eight-row projection kernels. The target still
-checks every proposed token that can be accepted.
+The templates set `engine.max_concurrency` to 8. The drafter processes
+one eight-row block per slot in parallel. The target uses the confidence
+schedule to select a prefix of 1, 3, 5 or 7 proposals per slot. The
+anchor adds one verification row. The schedule limits the batch to
+16 verification rows so that split QKV-A and compressed projections
+stay on their native decode paths.
 
-The fixed batch budget and `engine.mtp_schedule` are mutually exclusive.
-For a single-request confidence scheduling study, copy the template,
-remove `dflash_batch_rows`, set `max_concurrency` to 1 and enable
-`mtp_schedule` with `mtp_schedule_min_depth` 1, `mtp_schedule_options` 4,
-`mtp_schedule_row_ms` 14, `mtp_schedule_base_ms` 67,
-`mtp_schedule_best_option` true and `mtp_schedule_drawn` true.
+| Graph slots | Draft rows | Maximum proposals per slot | Maximum verification rows |
+| ---: | ---: | ---: | ---: |
+| 1 | 8 | 7 | 8 |
+| 2 | 16 | 7 | 16 |
+| 3 | 24 | 3 | 12 |
+| 4 | 32 | 3 | 16 |
+| 6 | 48 | 1 | 12 |
+| 8 | 64 | 1 | 16 |
+
+The scheduler selects a graph covering all occupied slot indices.
+Five contiguous slots use the six-slot graph and seven use the
+eight-slot graph. Every accepted proposal passes target verification.
+
+The initial prefill budget and idle floor are 1,024 tokens. This lets a
+burst of short prompts share one prefill pass. For a single-request
+confidence scheduling study, copy the template and set
+`max_concurrency` to 1. To study a fixed verification budget instead,
+remove the `mtp_schedule*` keys and set `dflash_batch_rows` to 16.
 
 The 65,536-token English/code head below remains an offline experiment.
 
@@ -488,7 +504,7 @@ consume compute and may route differently.
 
 Set `DGPP_GLM_EXPERT_PREFETCH` in the environment of `scripts/dgpp-cluster up`
 to test this experiment on all ranks. Leave it unset or use `off` for the
-control. The captured TP4 decode path supports one to eight rows with
+control. The captured TP4 decode path supports one to sixteen rows with
 resident weights and the light, load-based L2 prefetcher.
 
 | Setting | Prefetch starts | Gate and up per repeated layer per rank |

@@ -68,6 +68,7 @@
 #include "kernels/glm_expert_prefetch.hpp"
 #include "kernels/latent_format.hpp"
 #include "models/dsa_geometry.hpp"
+#include "kernels/glm_projection.hpp"
 #include "models/dsa_layer.hpp"
 #include "models/dsa_state.hpp"
 #include "models/moe_layer.hpp"
@@ -119,6 +120,7 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
   static int dflash_depth() { return dflash_depth_; }
   bool dflash2_enabled() const { return dflash2_; }
   int dflash2_drafts() const { return dflash2_ ? df_.drafts() : 0; }
+  int preferred_verify_rows() const { return cfg_.loop ? kGlmProjectionRows : max_decode_rows(); }
   int block_draft_rows() const { return dflash2_ ? df_.query_rows() : 0; }
   bool dflash2_draft(int req, int64_t bonus, std::vector<int32_t>* drafts);
   void dflash2_draft_batch(const std::vector<int>& reqs,
@@ -190,10 +192,9 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
 
   static constexpr int prefill_chunk_tokens() { return kPrefillChunkTokens; }
   static constexpr int kv_block_tokens_static() { return kBlockTokens; }
-  // The decode batch's cap (plan D9): sixteen rows since 2026-09-13 (eight
-  // slots at MTP depth 1, five at depth 2); the fused select launches
-  // them in groups of eight, the pick kernels verdict sixteen requests.
-  static constexpr int decode_rows_cap() { return 32; }  // 16 until 2026-10-13: eight slots x depth 3
+  // Keep one complete draft block per live slot even when the
+  // verification graph consumes a shorter prefix of each block.
+  static constexpr int decode_rows_cap() { return DsaLayer::kMaxDecodeRows; }
   // The same number for a shape that is not built yet (the memory plan).
   static size_t session_snapshot_bytes(const GlmDsaTextConfig& cfg, int tp_world, bool mtp);
   using Base::session_snapshot_bytes;
