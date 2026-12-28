@@ -65,6 +65,22 @@ prefill progress, active/queued load, KV occupancy and latency-target misses.
 Use the same interval in compared runs; polling adds work and snapshots can
 span several engine passes. See the [MiMo investigation procedure](../docs/continuous-batching.md#mixed-prefill-controller-investigation).
 
+## GLM-5.4 diagnostics
+
+See the [deployment guide](../docs/glm54.md) for inputs and examples.
+
+| Script | Purpose |
+| --- | --- |
+| [glm_loop_packs.py](glm_loop_packs.py) | Compare logical TP4 target payloads with fixed GLM-5.4 verifier routes. |
+| [glm_loop_predict.py](glm_loop_predict.py) | Offline, greedy-only suffix decisions on recorded GLM verification blocks. |
+| [glm_loop_probe.py](glm_loop_probe.py) | Compare GLM-5.4 serving paths at fixed thinking-mode prefixes. |
+| [glm_loop_profile.py](glm_loop_profile.py) | Attribute rank-zero GLM-5.4 single-request decode time from an Nsight SQLite export. |
+| [glm_loop_quality.py](glm_loop_quality.py) | Compare next-token predictions on identical GLM-5.4 thinking prefixes. |
+| [glm_loop_spec_check.py](glm_loop_spec_check.py) | Capture or check greedy GLM thinking continuations against a plain deployment. |
+| [glm_loop_system.py](glm_loop_system.py) | Whole-pass counterfactuals for single-request Xylolabs TP4 verification. |
+| [glm_loop_trace.py](glm_loop_trace.py) | Summarize a rank-zero GLM-5.4 Nsight Systems CUDA node trace. |
+| [glm_loop_verify.py](glm_loop_verify.py) | Estimate TP4 GLM-5.4 verification work from single-sequence prefill traces. |
+
 ## Build, configuration, and deployment
 
 | File | What it does | When to use it |

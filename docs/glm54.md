@@ -14,7 +14,7 @@ every visit. A million slots would require a different cache layout.
 
 ## Xylolabs 3.0 bpw
 
-Use `deploy/cluster_glm-5.4_xylolabs-dflash2_w4.example.json` with the
+Use `deploy/cluster_glm-5.4_exl3-3.0bpw_w4.example.json` with the
 [December 26 snapshot](https://huggingface.co/Xylolabs/GLM-5.4-EXL3-3.0bpw/tree/075e74aaeb4d2eab1d406bf16f6f3e1b4dccbabc).
 Its 82 weight shards use fully qualified tensor names. The resident image
 key includes the snapshot path so that different Hub revisions with
@@ -338,8 +338,8 @@ four ranks. The 81,920 KV positions are shared across active requests.
 With full admission, eight default 8,192-token output reservations
 leave 16,384 positions for prompts, rounding and speculative lookahead.
 Longer requests can queue until sufficient blocks are available.
-Use `cluster_glm-5.4_exl3-dflash2_w4.example.json` for HawkBearPig or
-`cluster_glm-5.4_xylolabs-dflash2_w4.example.json` for Xylolabs. All nodes must resolve the drafter's config and
+Use `cluster_glm-5.4_exl3-4.00bpw-v2_w4_dflash2.example.json` for HawkBearPig or
+`cluster_glm-5.4_exl3-3.0bpw_w4.example.json` for Xylolabs. All nodes must resolve the drafter's config and
 weight shard. Use a complete Hub snapshot or set `engine.dflash_model` to
 a directory with those two files at the same path on each rank.
 Keep `mtp` false and graph decode enabled. The example converts query-block
