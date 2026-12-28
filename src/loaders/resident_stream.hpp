@@ -372,11 +372,14 @@ ResidentLayerStream<F>::ResidentLayerStream(const Config& cfg, const std::string
   for (const auto& path : shard_paths) {
     auto f = SafetensorsFile::open(path.string());
     f->for_each([&](const TensorInfo& t) {
-      auto [it, inserted] = tensors_.emplace(t.name, &t);
+      std::string key = t.name;
+      if constexpr (requires { F::tensor_key(cfg_, path.filename().string(), t.name); })
+        key = F::tensor_key(cfg_, path.filename().string(), t.name);
+      auto [it, inserted] = tensors_.emplace(key, &t);
       if (!inserted)
         throw std::runtime_error(std::string(F::who()) + ": duplicate tensor '" + t.name + "' in " +
                                  path.string());
-      present.emplace(t.name, typename F::PresentMap::mapped_type{t.dtype, t.shape});
+      present.emplace(key, typename F::PresentMap::mapped_type{t.dtype, t.shape});
     });
     shards_.push_back(std::move(f));
   }

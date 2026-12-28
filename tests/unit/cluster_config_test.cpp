@@ -490,6 +490,11 @@ DGPP_TEST(cluster_config_parses_fills_defaults_and_derives_the_world) {
   const dgpp::serve::ClusterConfig attw = dgpp::serve::parse_cluster_config(
       R"({"model":"m","nodes":["h"],"engine":{"attention_weights":"int4"}})", "t");
   require(attw.engine.attention_weights == "int4", "attention_weights int4");
+  for (const std::string mode : {"glm54-split", "glm54-o4", "glm54-split-o4", "glm54-split-o5", "glm54-split-o6"}) {
+    auto loop = dgpp::serve::parse_cluster_config(
+        R"({"model":"m","nodes":["h"],"engine":{"attention_weights":")" + mode + R"("}})", "t");
+    require(loop.engine.attention_weights == mode, "GLM-5.4 attention mode");
+  }
   require(!refusal(R"({"model":"m","nodes":["h"],"engine":{"attention_weights":"fp8"}})").empty(),
           "attention_weights refuses an unknown form");
   require(c.paths.log_dir == "/var/log/dgpp" && c.paths.stage_dir == "/tmp/bus4" &&

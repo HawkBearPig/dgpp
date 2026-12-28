@@ -86,9 +86,10 @@ DGPP_TEST(dflash2_grouped_conv_matches_the_reference) {
 
 // ---- norm + rope -----------------------------------------------------------
 
-DGPP_TEST(dflash2_norm_rope_matches_the_reference) {
+template <int dim>
+void check_dflash2_norm_rope_matches_the_reference() {
   cudaStream_t s = test_stream();
-  const int rows = 3, heads = 2, dim = 128;
+  const int rows = 3, heads = 2;
   const double theta = 1e7;
   std::vector<float> inv(dim / 2);
   for (int i = 0; i < dim / 2; ++i)
@@ -134,6 +135,11 @@ DGPP_TEST(dflash2_norm_rope_matches_the_reference) {
   // (round each product, then the sum) differs from the fused host
   // reference by the same amount.
   require_bf16("norm_rope", compare_bf16(y, want, 2), 1e-2, 0.02);
+}
+
+DGPP_TEST(dflash2_norm_rope_matches_the_reference) {
+  check_dflash2_norm_rope_matches_the_reference<64>();
+  check_dflash2_norm_rope_matches_the_reference<128>();
 }
 
 // ---- top-K -------------------------------------------------------------------
@@ -770,9 +776,10 @@ DGPP_TEST(dflash2_selector_slots_are_each_slots_walk) {
 
 // A causal block's row r reads the block's rows 0..r: what the bidirectional
 // attention gives row r of a block that ends at it.
-DGPP_TEST(dflash_block_attention_causal_rows_read_no_later_row) {
+template <int dim>
+void check_dflash_block_attention_causal_rows_read_no_later_row() {
   cudaStream_t s = test_stream();
-  constexpr int rows = 7, dim = 128, heads = 4, kv = 2, slots = 64, p0 = 37;
+  constexpr int rows = 7, heads = 4, kv = 2, slots = 64, p0 = 37;
   const auto q = random_bf16_normal(751, rows * heads * dim, 1.f);
   const auto k = random_bf16_normal(752, slots * kv * dim, 1.f);
   const auto v = random_bf16_normal(753, slots * kv * dim, 1.f);
@@ -810,6 +817,11 @@ DGPP_TEST(dflash_block_attention_causal_rows_read_no_later_row) {
   for (int i = 0; i < heads * dim; ++i)
     moved = std::max(moved, std::fabs(dgpp::bf16_bits_to_float(got[i]) - dgpp::bf16_bits_to_float(want[i])));
   require(moved > 0.01f, "the causal block's first row equals the bidirectional block's");
+}
+
+DGPP_TEST(dflash_block_attention_causal_rows_read_no_later_row) {
+  check_dflash_block_attention_causal_rows_read_no_later_row<64>();
+  check_dflash_block_attention_causal_rows_read_no_later_row<128>();
 }
 
 // The split form stages a block's context keys once for all of its rows.

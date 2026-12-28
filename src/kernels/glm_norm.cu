@@ -10,6 +10,107 @@
 namespace dgpp {
 
 namespace {
+__device__ float loop_sum(float v) {
+  __shared__ float part[8];
+  const int lane = threadIdx.x % 32;
+  for (int d = 16; d; d /= 2) v += __shfl_down_sync(0xffffffff, v, d);
+  if (!lane) part[threadIdx.x / 32] = v;
+  __syncthreads();
+  v = lane < 8 ? part[lane] : 0;
+  __syncthreads();
+  for (int d = 4; d; d /= 2) v += __shfl_down_sync(0xffffffff, v, d);
+  return __shfl_sync(0xffffffff, v, 0);
+}
+
+__device__ float round_bf(float x) { return bf16_bits_to_float(float_to_bf16_bits(x)); }
+
+// F.rms_norm with default opmath epsilon. Keep the BF16 rounding
+// boundaries of the native GLM gate and blend, with FP32 reductions.
+__global__ void gate_rows(const uint16_t* x, const uint16_t* weight, const uint16_t* bias,
+                          uint16_t* saved, float* beta) {
+  dgpp_pdl_wait();
+  const size_t base = size_t(blockIdx.x) * 6144;
+  float sum = 0;
+  for (int c = threadIdx.x; c < 6144; c += 256) {
+    saved[base + c] = x[base + c];
+    const float a = bf16_bits_to_float(x[base + c]);
+    sum += a * a;
+  }
+  const float inv = rsqrtf(loop_sum(sum) / 6144.f + 0x1p-23f);
+  float dot = 0;
+  for (int c = threadIdx.x; c < 6144; c += 256)
+    dot += round_bf(bf16_bits_to_float(x[base + c]) * inv) * bf16_bits_to_float(weight[c]);
+  dot = loop_sum(dot);
+  if (!threadIdx.x) {
+    const float logit = round_bf(dot + bf16_bits_to_float(*bias));
+    beta[blockIdx.x] = round_bf(1.f / (1.f + expf(-logit)));
+  }
+}
+
+// Fold the eight FP32 slot contributions directly into the shared
+// projection. The ninth slot is reserved and unused. Match moe.cu's FMA order.
+__global__ void fold_slots(uint16_t* shared, const float* slots, const float* weights, const int64_t* pos) {
+  dgpp_pdl_wait();
+  const int t = blockIdx.y, c = blockIdx.x * 256 + threadIdx.x;
+  if (pos && pos[t] < 0) return;
+  float sum = 0;
+#pragma unroll
+  for (int j = 0; j < 8; ++j)
+    sum = __fmaf_rn(weights[t * 8 + j], slots[(t * 9 + j) * 6144 + c], sum);
+  shared[t * 6144 + c] = float_to_bf16_bits(bf16_bits_to_float(shared[t * 6144 + c]) + sum);
+}
+
+__global__ void add_routed(uint16_t* shared, const float* routed) {
+  dgpp_pdl_wait();
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  shared[i] = float_to_bf16_bits(bf16_bits_to_float(shared[i]) + routed[i]);
+}
+
+__global__ void blend_rows(uint16_t* y, const uint16_t* saved, const float* beta) {
+  dgpp_pdl_wait();
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  const float start = bf16_bits_to_float(saved[i]);
+  const float delta = round_bf(bf16_bits_to_float(y[i]) - start);
+  y[i] = float_to_bf16_bits(start + round_bf(beta[i / 6144] * delta));
+}
+
+__global__ void extend_tables(const int32_t* src, int32_t* dst, int blocks) {
+  dgpp_pdl_wait();
+  const int i = blockIdx.x * 256 + threadIdx.x;
+  if (i >= blocks) return;
+  const int b = src[blockIdx.y * blocks + i];
+  int* row = dst + blockIdx.y * blocks * 2;
+  row[i] = b;
+  row[i + blocks] = b < 0 ? -1 : b + blocks;
+}
+}  // namespace
+
+void glm_loop_fold_slots(uint16_t* shared, const float* slots, const float* weights, const int64_t* pos,
+                         int rows, cudaStream_t stream) {
+  fold_slots<<<dim3(24, rows), 256, 0, stream>>>(shared, slots, weights, pos);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+void glm_loop_add_routed(uint16_t* shared, const float* routed, int rows, cudaStream_t stream) {
+  add_routed<<<rows * 24, 256, 0, stream>>>(shared, routed);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void glm_loop_gate(const uint16_t* x, const uint16_t* w, const uint16_t* bias, uint16_t* saved,
+                   float* beta, int rows, cudaStream_t stream) {
+  gate_rows<<<rows, 256, 0, stream>>>(x, w, bias, saved, beta);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+void glm_loop_blend(uint16_t* y, const uint16_t* saved, const float* beta, int rows, cudaStream_t stream) {
+  blend_rows<<<rows * 24, 256, 0, stream>>>(y, saved, beta);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+void glm_loop_tables(const int32_t* src, int32_t* dst, int requests, int blocks, cudaStream_t stream) {
+  extend_tables<<<dim3((blocks + 255) / 256, requests), 256, 0, stream>>>(src, dst, blocks);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+
+namespace {
 
 constexpr int kBlock = 512;
 
@@ -591,4 +692,14 @@ void glm_embed_bcast_streams(const void* embed_table, const int64_t* tokens,
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
+__global__ void exl_logits_slice(const float* src, int stride, float* dst, int width) {
+  dgpp_pdl_wait();
+  const int col = blockIdx.x * blockDim.x + threadIdx.x;
+  if (col < width) dst[blockIdx.y * width + col] = src[blockIdx.y * stride + col];
+}
+
+void glm_exl_logits_slice(const float* src, int stride, float* dst, int width, int rows, cudaStream_t stream) {
+  exl_logits_slice<<<dim3((width + 255) / 256, rows), 256, 0, stream>>>(src, stride, dst, width);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
 }  // namespace dgpp

@@ -223,16 +223,15 @@ def run_stream(idx):
               "read_log to inspect the log. Keep any reasoning brief.\n\nReference notes for this run:\n"
               + words(rng if args.differ_at == "all" else random.Random(args.seed), args.system_words)
               + ("\n" + own_line if args.differ_at == "end" else ""))
-    messages = [{"role": "system", "content": system},
-                {"role": "user", "content": "Begin the plan. Start with step 1 and keep going; "
-                                            "after each result, call the next step."}]
+    if args.prompt_mode == "essay":
+        user = "Write a long, detailed essay (many paragraphs) about the history of navigation at sea."
+    else:
+        user = "Begin the plan. Start with step 1 and keep going; after each result, call the next step."
     if args.differ_at == "user":
-        messages[1]["content"] = "Plan %d. " % idx + messages[1]["content"]
+        user = "Plan %d. " % idx + user
+    messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     prev_prompt = 0
     prev_close = 0
-    if args.prompt_mode == "essay":
-        messages[1] = {"role": "user", "content": "Write a long, detailed essay (many paragraphs) "
-                                                  "about the history of navigation at sea."}
     for turn in range(1, args.turns + 1):
         if args.mutate_system_at and turn == args.mutate_system_at:
             messages[0]["content"] += "\n\nSaved memory: the operator prefers concise notes."
@@ -278,8 +277,9 @@ def run_stream(idx):
                                 (name, turn, rec["prompt_tokens"]))
         prev_prompt = rec["prompt_tokens"]
         prev_close = prev_prompt + rec["completion_tokens"] - 1
-        # The assistant message as the client sends it back.
-        assistant = {"role": "assistant", "content": content or None}
+        # A short budget can end during reasoning. Without a tool call the
+        # next request still needs a string for the assistant's content.
+        assistant = {"role": "assistant", "content": (content or None) if calls else content}
         if calls:
             assistant["tool_calls"] = [
                 {"id": c["id"] or ("call_%d_%d" % (idx, turn)), "type": "function",

@@ -317,11 +317,13 @@ DGPP_TEST(reasoning_effort_edge_nativeControlsForEveryCheckpoint) {
   require(none_rejected == !tpl.reads("enable_thinking"), "always-on checkpoint explicitly refuses none");
 }
 
-// The opening of a conversation (tools and system messages) under every
-// chat template cached on this node: two conversations that share it get the
-// same head boundary, it is the last boundary before their prompts part, and
-// the tools and the system prompt stand whole in front of it.
-DGPP_TEST(opening_boundary_across_the_cached_checkpoints) {
+struct CachedChatTemplate {
+  std::string tag;
+  std::filesystem::path snap;
+  dgpp::ModelArchitecture arch;
+};
+
+std::vector<CachedChatTemplate> cached_chat_templates() {
   namespace fs = std::filesystem;
   const char* hub_env = std::getenv("HF_HUB_CACHE");
   const fs::path hub =
@@ -329,6 +331,47 @@ DGPP_TEST(opening_boundary_across_the_cached_checkpoints) {
           ? fs::path(hub_env)
           : fs::path(std::getenv("HOME") ? std::getenv("HOME") : "") / ".cache/huggingface/hub";
   if (!fs::is_directory(hub)) dgpp::test::skip("no Hugging Face cache on this node");
+  std::vector<CachedChatTemplate> templates;
+  for (const auto& entry : fs::directory_iterator(hub)) {
+    const std::string name = entry.path().filename().string();
+    if (name.rfind("models--", 0) != 0 || !fs::is_directory(entry.path() / "snapshots")) continue;
+    fs::path snap;
+    for (const auto& s : fs::directory_iterator(entry.path() / "snapshots"))
+      if (fs::exists(s.path() / "config.json") &&
+          fs::exists(dgpp::serve::checkpoint_text_asset(s.path().string(), "tokenizer.json")) &&
+          fs::exists(dgpp::serve::checkpoint_text_asset(s.path().string(), "chat_template.jinja")))
+        snap = s.path();
+    if (snap.empty()) continue;
+    dgpp::ModelArchitecture arch;
+    try {
+      const auto json = read_text_file((snap / "config.json").string());
+      const auto config = dgpp::minijson::parse(json);
+      arch = dgpp::detect_architecture(config.root);
+      // Bare backbones and unquantized derivatives can have their own
+      // prompt rules. Both sections are required by Qwen35TextConfig.
+      if (arch == dgpp::ModelArchitecture::Qwen3_5) {
+        const auto* quant = config.root.find("quantization_config");
+        if (!config.root.find("text_config") || !quant || quant->is_null()) continue;
+      }
+    } catch (const std::exception&) {
+      continue;  // a drafter or another non-served checkpoint
+    }
+    // Native prompt builders never run the checkpoint's Jinja template.
+    using Arch = dgpp::ModelArchitecture;
+    if (arch == Arch::DeepseekV41 || arch == Arch::DeepseekV4 || arch == Arch::Ergo ||
+        arch == Arch::NemoChonkFlash || arch == Arch::NemoChonkNano)
+      continue;
+    templates.push_back({name.substr(8), snap, arch});
+  }
+  if (templates.empty()) dgpp::test::skip("no served chat template in the Hugging Face cache");
+  return templates;
+}
+
+// The opening of a conversation (tools and system messages) under every
+// chat template cached on this node: two conversations that share it get the
+// same head boundary, it is the last boundary before their prompts part, and
+// the tools and the system prompt stand whole in front of it.
+DGPP_TEST(opening_boundary_across_the_cached_checkpoints) {
   const auto text = [](const std::string& word, int n) {
     std::string out;
     for (int i = 0; i < n; ++i) out += word + std::to_string(i) + " ";
@@ -357,23 +400,7 @@ DGPP_TEST(opening_boundary_across_the_cached_checkpoints) {
     return json + "}";
   };
   int checked = 0;
-  for (const auto& entry : fs::directory_iterator(hub)) {
-    const std::string name = entry.path().filename().string();
-    if (name.rfind("models--", 0) != 0 || !fs::is_directory(entry.path() / "snapshots")) continue;
-    fs::path snap;
-    for (const auto& s : fs::directory_iterator(entry.path() / "snapshots"))
-      if (fs::exists(s.path() / "config.json") &&
-          fs::exists(dgpp::serve::checkpoint_text_asset(s.path().string(), "tokenizer.json")) &&
-          fs::exists(dgpp::serve::checkpoint_text_asset(s.path().string(), "chat_template.jinja")))
-        snap = s.path();
-    if (snap.empty()) continue;
-    try {
-      dgpp::detect_architecture(
-          dgpp::minijson::parse(read_text_file((snap / "config.json").string())).root);
-    } catch (const std::exception&) {
-      continue;  // a drafter or another non-served checkpoint
-    }
-    const std::string tag = name.substr(8);
+  for (const auto& [tag, snap, arch] : cached_chat_templates()) {
     const auto tok = dgpp::text::Tokenizer::load(
         dgpp::serve::checkpoint_text_asset(snap.string(), "tokenizer.json").string());
     const auto tpl = dgpp::text::ChatTemplate::load(
@@ -447,39 +474,8 @@ DGPP_TEST(opening_boundary_across_the_cached_checkpoints) {
 // prompt's tokens never select it. DeepSeek and Ergo use native prompt
 // builders covered by their own prompt tests.
 DGPP_TEST(generation_prompt_tails_across_the_cached_checkpoints) {
-  namespace fs = std::filesystem;
-  const char* hub_env = std::getenv("HF_HUB_CACHE");
-  const fs::path hub = hub_env && *hub_env ? fs::path(hub_env)
-                                            : fs::path(std::getenv("HOME") ? std::getenv("HOME") : "") / ".cache/huggingface/hub";
-  if (!fs::is_directory(hub)) dgpp::test::skip("no Hugging Face cache on this node");
   int checked = 0, declared = 0;
-  for (const auto& entry : fs::directory_iterator(hub)) {
-    const std::string name = entry.path().filename().string();
-    if (name.rfind("models--", 0) != 0 || !fs::is_directory(entry.path() / "snapshots")) continue;
-    fs::path snap;
-    for (const auto& s : fs::directory_iterator(entry.path() / "snapshots"))
-      if (fs::exists(s.path() / "config.json") &&
-          fs::exists(dgpp::serve::checkpoint_text_asset(s.path().string(), "tokenizer.json")) &&
-          fs::exists(dgpp::serve::checkpoint_text_asset(s.path().string(), "chat_template.jinja")))
-        snap = s.path();
-    if (snap.empty()) continue;
-    dgpp::ModelArchitecture arch;
-    try {
-      const auto json = read_text_file((snap / "config.json").string());
-      const auto config = dgpp::minijson::parse(json);
-      arch = dgpp::detect_architecture(config.root);
-      // Bare backbones and unquantized derivatives can have their own
-      // prompt rules. Both sections are required by Qwen35TextConfig.
-      if (arch == dgpp::ModelArchitecture::Qwen3_5) {
-        const auto* quant = config.root.find("quantization_config");
-        if (!config.root.find("text_config") || !quant || quant->is_null()) continue;
-      }
-    } catch (const std::exception&) {
-      continue;  // a drafter or another non-served checkpoint
-    }
-    if (arch == dgpp::ModelArchitecture::DeepseekV41 || arch == dgpp::ModelArchitecture::DeepseekV4 ||
-        arch == dgpp::ModelArchitecture::Ergo)
-      continue;
+  for (const auto& [tag, snap, arch] : cached_chat_templates()) {
     // The family's declaration, as apps/dgpp_serve.cpp's ServeFamily states it.
     const bool family_declares = arch == dgpp::ModelArchitecture::Flint ||
                                  arch == dgpp::ModelArchitecture::MimoV2 ||
@@ -504,7 +500,6 @@ DGPP_TEST(generation_prompt_tails_across_the_cached_checkpoints) {
       if (thinking >= 0) g.emplace_back("enable_thinking", dgpp::text::Value::boolean(thinking == 1));
       return tok.encode(tpl.render(dgpp::text::Value::map_value(std::move(g))));
     };
-    const std::string tag = name.substr(8);
     const auto tail_of = [&](const std::vector<int64_t>& prompt) {
       std::string out = " [tail:";
       for (size_t i = prompt.size() >= 4 ? prompt.size() - 4 : 0; i < prompt.size(); ++i) {

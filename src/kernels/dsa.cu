@@ -403,18 +403,29 @@ __global__ void k_layernorm_kernel(const uint16_t* k_raw, int64_t k_stride,
   }
 }
 
+template <bool Quartered, bool Exl = false>
 __global__ void fused_qkv_rmsnorm_kernel(const uint16_t* qkv, int64_t row_stride,
                                          uint16_t* q_c, uint16_t* kv_c, int q_dim,
                                          int kv_dim, const uint16_t* q_w,
                                          const uint16_t* kv_w, float eps) {
   dgpp_pdl_wait();
   const int64_t r = blockIdx.x;
-  const uint16_t* row = qkv + r * row_stride;
+  // TP4 GLM gather is [rank, row, 656]. Read it in place, keeping the
+  // reduction order of the ordinary [row, 2624] projection.
+  const auto element = [&](int d) {
+    if constexpr (Exl) {
+      // The fourth rank owns KV-A. Rank 2 ends with an unused 256-wide tail.
+      const int rank = d < 2048 ? d / 768 : 3;
+      return qkv[(rank * gridDim.x + r) * 768 + (rank == 3 ? d - 2048 : d % 768)];
+    }
+    if constexpr (Quartered) return qkv[((d / 656) * gridDim.x + r) * 656 + d % 656];
+    return qkv[r * row_stride + d];
+  };
   __shared__ float red[32];
   __shared__ float inv[2];
   float ss = 0.0f;
   for (int d = threadIdx.x; d < q_dim; d += blockDim.x) {
-    const float v = bf16_bits_to_float(row[d]);
+    const float v = bf16_bits_to_float(element(d));
     ss += v * v;
   }
   ss = warp_sum(ss);
@@ -429,7 +440,7 @@ __global__ void fused_qkv_rmsnorm_kernel(const uint16_t* qkv, int64_t row_stride
   __syncthreads();
   ss = 0.0f;
   for (int d = threadIdx.x; d < kv_dim; d += blockDim.x) {
-    const float v = bf16_bits_to_float(row[q_dim + d]);
+    const float v = bf16_bits_to_float(element(q_dim + d));
     ss += v * v;
   }
   ss = warp_sum(ss);
@@ -443,10 +454,10 @@ __global__ void fused_qkv_rmsnorm_kernel(const uint16_t* qkv, int64_t row_stride
   __syncthreads();
   for (int d = threadIdx.x; d < q_dim; d += blockDim.x)
     q_c[r * q_dim + d] = float_to_bf16_bits(
-        bf16_bits_to_float(row[d]) * inv[0] * bf16_bits_to_float(q_w[d]));
+        bf16_bits_to_float(element(d)) * inv[0] * bf16_bits_to_float(q_w[d]));
   for (int d = threadIdx.x; d < kv_dim; d += blockDim.x)
     kv_c[r * kv_dim + d] =
-        float_to_bf16_bits(bf16_bits_to_float(row[q_dim + d]) * inv[1] *
+        float_to_bf16_bits(bf16_bits_to_float(element(q_dim + d)) * inv[1] *
                            bf16_bits_to_float(kv_w[d]));
 }
 
@@ -4442,6 +4453,15 @@ void dsa_k_layernorm(const void* k_raw, int64_t k_stride, const void* w,
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
+void dsa_glm_quarter_norm(const uint16_t* qkv, uint16_t* q, uint16_t* kv, int rows,
+                          const uint16_t* qw, const uint16_t* kvw, float eps, cudaStream_t stream, bool exl) {
+  if (exl)
+    fused_qkv_rmsnorm_kernel<true, true><<<rows, 256, 0, stream>>>(qkv, 0, q, kv, 2048, 512, qw, kvw, eps);
+  else
+    fused_qkv_rmsnorm_kernel<true><<<rows, 256, 0, stream>>>(qkv, 2624, q, kv, 2048, 512, qw, kvw, eps);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
 void dsa_fused_qkv_rmsnorm(const void* qkv, void* q_c, void* kv_c, int q_dim,
                            int kv_dim, int64_t rows, const void* q_w,
                            const void* kv_w, float eps, cudaStream_t stream,
@@ -4449,7 +4469,7 @@ void dsa_fused_qkv_rmsnorm(const void* qkv, void* q_c, void* kv_c, int q_dim,
   if (row_stride <= 0) row_stride = q_dim + kv_dim;
   if (row_stride < q_dim + kv_dim)
     throw std::invalid_argument("dsa_fused_qkv_rmsnorm: row stride below q_dim + kv_dim");
-  fused_qkv_rmsnorm_kernel<<<unsigned(rows), 256, 0, stream>>>(
+  fused_qkv_rmsnorm_kernel<false><<<unsigned(rows), 256, 0, stream>>>(
       static_cast<const uint16_t*>(qkv), row_stride, static_cast<uint16_t*>(q_c),
       static_cast<uint16_t*>(kv_c), q_dim, kv_dim,
       static_cast<const uint16_t*>(q_w), static_cast<const uint16_t*>(kv_w),

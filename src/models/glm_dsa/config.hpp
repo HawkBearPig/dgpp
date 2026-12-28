@@ -43,6 +43,22 @@
 namespace dgpp {
 
 struct GlmDsaTextConfig {
+  std::string dflash_dir;
+  bool dflash_fp8 = false;
+  bool split_qkv = false;  // TP4 rank-major graph gather
+  int output_bits = 8;  // 6 preserves checkpoint codes, 4/5 refit them
+  bool xy_exl3 = false;  // Xylolabs MUL1 with separate gate/up and fractional experts
+  uint64_t xy_snapshot = 0;  // resident image namespace for same-layout revisions
+  bool loop = false;  // GLM-5.4 recurrent text checkpoint
+  int visits() const { return num_hidden_layers + (loop ? 28 : 0); }
+  int physical(int step) const { return loop && step >= 54 ? step - 28 : step; }
+  bool second(int step) const { return loop && step >= 54 && step < 82; }
+  // Adjacent cache banks let the listed kernel attend over both visits
+  // with one softmax and an extended block table.
+  int cache_layer(int step) const {
+    return loop && step >= 26 && step < 82 ? 26 + 2 * (physical(step) - 26) + second(step) : step;
+  }
+
   // --- model shape -------------------------------------------------------
   int hidden_size = 6144;
   int vocab_size = 154880;

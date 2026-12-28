@@ -5791,6 +5791,39 @@ class LedgerEngine : public FakeEngine {
 };
 }  // namespace
 
+DGPP_TEST(scheduler_prefixCache_rechecksCapacityAfterEvictingTheTools) {
+  // Seven blocks for the request, two partial copies at 17 and 21, and one
+  // rolling block. The tools share one full block, but the entry holding it
+  // also occupies that block. Losing the attach raises the quote from 9 to 10.
+  for (const int blocks : {9, 10}) {
+    LedgerEngine engine(1, blocks, 6, /*lookahead=*/true, 1, /*attach_within=*/false);
+    dgpp::sched::AdmissionPolicy policy;
+    policy.prefix_head_snapshots = true;
+    Scheduler sched(&engine, {}, 0, policy);
+    engine.arm(0, {10}, 1);
+    auto warm = make_cached_request("warm", counted_prompt(6), {4}, 1);
+    warm.head_boundary = 4;
+    warm.prompt[5] += 100;
+    sched.submit(warm);
+    sched.run_to_completion();
+
+    engine.arm(0, {11}, 1);
+    auto next = make_cached_request("next", counted_prompt(25), {4, 17, 21}, 1);
+    next.head_boundary = 17;
+    sched.submit(next);
+    sched.run_to_completion();
+    engine.audit();
+    require(engine.idle() && sched.find("next")->generated == std::vector<int64_t>{11},
+            "the second request completes at either capacity");
+    if (blocks == 9)
+      require(engine.attaches == 0 && engine.pool_blocks_in_use() == 0,
+              "after eviction the request fits without caching: " + engine.op_stream());
+    else
+      require(sched.meters().prefix_tokens_saved == 4 && sched.meters().prefix_head_snapshots == 1,
+              "with room for both copies keep the tools and the new opening: " + engine.op_stream());
+  }
+}
+
 DGPP_TEST(scheduler_prefixCache_randomWorkloadsNeverAttachPastTheSharedTokens) {
   // Prompts that share heads of random length with three long texts and with
   // each other (repeats, next turns over what was generated, edits), random

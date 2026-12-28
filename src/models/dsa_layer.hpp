@@ -51,15 +51,23 @@
 #include <cuda_runtime.h>
 
 #include "kernels/gemm.hpp"
+#include "kernels/glm_projection.hpp"
+#include "kernels/exl3_gemv.hpp"
 #include "kernels/l2_prefetch.hpp"
 #include "models/dsa_geometry.hpp"
 #include "models/quant_matrix.hpp"
 
 namespace dgpp {
+struct GlmExpertPrefetch;
 
 class DsaStatePool;
 
 struct DsaLayerWeights {
+  Exl3Matrix q_a_exl, kv_a_exl, qb_exl, out_exl, index_exl;
+  GlmProjection qkv_rot, qb_rot, out_rot;
+  size_t exl_ws_bytes = 0;
+  uint16_t* rotated_workspace = nullptr;
+
   // Indexer (replicated across TP ranks). All null on a layer that attends
   // with the last indexed layer's selection (owns_indexer() false).
   const void* wq_b = nullptr;      // bf16 [index_n_heads*128, q_lora_rank]
@@ -97,16 +105,19 @@ struct DsaLayerWeights {
   int64_t rope_table_positions = 0;
   bool quantized() const { return q_a_q.payload != nullptr; }
   bool packed_int() const { return qkv_a_p.packed != nullptr; }
-  bool owns_indexer() const { return wq_b != nullptr; }
+  bool owns_indexer() const { return wq_b != nullptr || index_exl.tiles != nullptr; }
 };
 
 class DsaLayer {
  public:
+  // Eight DFlash2 requests, each with an anchor and seven proposals.
+  static constexpr int kMaxDecodeRows = 64;
+
   // Carves the fixed scratch layout (see scratch_bytes) out of `scratch`,
   // which must be at least scratch_bytes(cfg, ...) bytes. `max_tokens`
   // bounds both prefill chunks and decode batches; `max_cache_tokens`
   // bounds the context length any request will reach (sizes the prefill
-  // gather buffer); `max_decode_rows` (<= 16, the decode batch's cap; the
+  // gather buffer); `max_decode_rows` (<= 64, the decode batch's cap; the
   // select runs them in groups of eight) and `decode_n_split` shape the
   // decode attention split. `dot_budget`
   // bounds the prefill dot/key buffer; query tiles use the current visible
@@ -142,7 +153,15 @@ class DsaLayer {
     validate_weights(w);
     w_ = w;
   }
-  bool reuses_selection() const { return !w_.owns_indexer(); }
+  bool reuses_selection() const { return loop_second_ || !w_.owns_indexer(); }
+  // A graph gather owns the QKV row until the output projection.
+  void gathered_qkv(uint16_t* row) { gathered_qkv_ = row; }
+  // The caller owns seven banks (one per loop indexer) for this walk.
+  void loop_visit(int32_t* bank, int32_t* tables, bool second) {
+    loop_list_ = bank;
+    loop_tables_ = tables;
+    loop_second_ = second;
+  }
 
   // Prefills one pool-aligned chunk [token_start, token_start+tokens) of
   // request `req` (a single request per call: the prefill gather/select
@@ -189,11 +208,12 @@ class DsaLayer {
                       const int32_t* req_spans, int num_requests, int tokens,
                       void* out, cudaStream_t stream,
                       WeightPrefetcher* prefetch = nullptr,
-                      void* tail_snapshots = nullptr);
+                      void* tail_snapshots = nullptr, const GlmExpertPrefetch* experts = nullptr);
 
   // Bytes of the output projection [hidden, local_v_rows] as resident:
   // bf16, the fp8 payload plus its scale grid, or the packed triple.
   size_t o_proj_bytes() const {
+    if (w_.out_rot.codes) return w_.out_rot.code_bytes() + w_.out_rot.scale_bytes();
     if (w_.packed_int()) return w_.o_proj_p.packed_bytes() + w_.o_proj_p.scale_bytes();
     if (w_.quantized())
       return static_cast<size_t>(w_.o_proj_q.rows) * w_.o_proj_q.cols +
@@ -208,6 +228,7 @@ class DsaLayer {
   // Bytes of the [q_a | kv_a] projection, the layer's first read: the fused
   // bf16 buffer, or the two fp8 pairs.
   size_t qkv_a_bytes() const {
+    if (w_.qkv_rot.codes) return w_.qkv_rot.code_bytes() + w_.qkv_rot.scale_bytes();
     if (w_.packed_int()) return w_.qkv_a_p.packed_bytes() + w_.qkv_a_p.scale_bytes();
     if (w_.quantized())
       return static_cast<size_t>(w_.q_a_q.rows) * w_.q_a_q.cols +
@@ -364,12 +385,17 @@ class DsaLayer {
   float logit_scale_ = 0.f;   // 128^-0.5 * heads^-0.5, reference-pinned
   float attn_scale_ = 0.f;    // (nope + rope)^-0.5
   std::unordered_map<int, SelNote> sel_notes_;  // by selection-scratch base
+  int32_t* loop_list_ = nullptr;
+  int32_t* loop_tables_ = nullptr;
+  bool loop_second_ = false;
+  void save_loop_selection(int tokens, const int64_t* pos, int slots, cudaStream_t stream);
   int sel_base_ = 0;  // this call's rows in topk_/counts_ (enqueue_prefill's row_base; decode 0)
   void* gemm_ws_ = nullptr;
   size_t gemm_ws_bytes_ = 0;
 
   // Fixed-address scratch (carved from the caller's shared buffer).
   uint8_t* scratch_ = nullptr;
+  uint16_t* gathered_qkv_ = nullptr;
   uint16_t* qkv_ = nullptr;      // [T, q_lora+kv_lora+rope]
   uint16_t* q_c_ = nullptr;      // [T, q_lora]
   uint16_t* kv_c_ = nullptr;     // [T, kv_lora]

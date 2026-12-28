@@ -15,6 +15,14 @@ void add(TensorList& out, std::string name, DType dtype, std::vector<int64_t> sh
                                      scale_fmt});
 }
 
+void add_trellis(TensorList& out, const std::string& p, int64_t n, int64_t k,
+                  int pair_bits, GlmDsaWeightClass cls, int layer, int expert = -1) {
+  add(out, p + ".trellis", DType::I16, {k / 16, n / 16, 8 * pair_bits}, cls, layer, expert);
+  add(out, p + ".suh", DType::F16, {k}, cls, layer, expert);
+  add(out, p + ".svh", DType::F16, {n}, cls, layer, expert);
+  add(out, p + ".mul1", DType::I32, {}, cls, layer, expert);
+}
+
 void add_bf16(TensorList& out, const std::string& name, std::vector<int64_t> shape,
               GlmDsaWeightClass cls, int layer) {
   add(out, name, DType::BF16, std::move(shape), cls, layer);
@@ -93,6 +101,26 @@ void expect_moe(TensorList& out, const std::string& p, const GlmDsaTextConfig& c
   // recipe); the other contracts one form a layer.
   for (int e = 0; e < cfg.n_routed_experts; ++e) {
     const std::string ep = p + "experts." + std::to_string(e) + ".";
+    if (cfg.xy_exl3) {
+      const int pair = layer < 14 ? 3 : layer < 26 ? 5 : 7;
+      const auto cls = GlmDsaWeightClass::RoutedExpert;
+      add_trellis(out, ep + "gate_proj", I, H, pair, cls, layer, e);
+      add_trellis(out, ep + "up_proj", I, H, pair, cls, layer, e);
+      add_trellis(out, ep + "down_proj", H, I, layer >= 26 && layer < 54 ? 6 : pair, cls, layer, e);
+      continue;
+    }
+    if (cfg.loop) {
+      auto matrix = [&](std::string key, int64_t n, int64_t k) {
+        const auto cls = GlmDsaWeightClass::RoutedExpert;
+        add(out, ep + key + ".trellis", DType::I16, {k / 16, n / 16, 64}, cls, layer, e);
+        add(out, ep + key + ".suh", DType::F16, {k}, cls, layer, e);
+        add(out, ep + key + ".svh", DType::F16, {n}, cls, layer, e);
+        add(out, ep + key + ".mul1", DType::I32, {}, cls, layer, e);
+      };
+      matrix("gate_up", 2 * I, H);
+      matrix("down", H, I);
+      continue;
+    }
     const int esf = draft ? kPackedScaleBf16G64 : cfg.expert_scale_fmt_of(layer, e);
     const int gb = draft ? 0 : cfg.expert_proj_bits_of(layer, e, 0);
     const int ub = draft ? 0 : cfg.expert_proj_bits_of(layer, e, 1);
@@ -115,8 +143,18 @@ int max_layer(const GlmDsaTextConfig& cfg) {
 
 }  // namespace
 
-std::string glm_dsa_layer_prefix(const GlmDsaTextConfig&, int layer) {
-  return "model.layers." + std::to_string(layer) + ".";
+std::string glm_dsa_tensor_key(const GlmDsaTextConfig& c, const std::string& shard, const std::string& name) {
+  if (c.loop && name.starts_with("mlp.experts.")) {
+    if (shard.size() != 20 || !shard.starts_with("layer-") || !shard.ends_with(".safetensors") ||
+        shard.find_first_not_of("0123456789", 6) != 8)
+      throw std::runtime_error("GLM loop expert outside layer-NN.safetensors");
+    return glm_dsa_layer_prefix(c, std::stoi(shard.substr(6, 2))) + name;
+  }
+  return name;
+}
+
+std::string glm_dsa_layer_prefix(const GlmDsaTextConfig& cfg, int layer) {
+  return (cfg.loop ? "model.language_model.layers." : "model.layers.") + std::to_string(layer) + ".";
 }
 
 const char* glm_dsa_packed_words_suffix(int scale_fmt) {
@@ -146,12 +184,55 @@ std::vector<GlmDsaExpectedTensor> glm_dsa_expected_layer_tensors(const GlmDsaTex
     expect_moe(out, p + "mlp.", cfg, layer);
   else
     expect_dense_mlp(out, p + "mlp.", cfg, layer);
+  if (cfg.loop) {
+    TensorList native;
+    for (auto& t : out) {
+      using C = GlmDsaWeightClass;
+      if (cfg.xy_exl3) {
+        if (t.name.ends_with("kv_b_proj.weight") || (t.cls == C::Indexer && !t.name.ends_with("wq_b.weight")) ||
+            (t.cls == C::Router && t.name.ends_with(".weight"))) {
+          t.dtype = DType::F16;
+        } else if (t.cls == C::DenseMlp || t.cls == C::SharedExpert || t.cls == C::Attention || t.cls == C::Indexer) {
+          const int n = t.name.ends_with("kv_a_proj_with_mqa.weight") ? 640 : t.shape[0];
+          add_trellis(native, t.name.substr(0, t.name.size() - 7), n, t.shape[1], 12, t.cls, layer);
+          continue;
+        }
+        native.push_back(std::move(t));
+        continue;
+      }
+      if (t.cls == C::DenseMlp || t.cls == C::SharedExpert || t.cls == C::Attention ||
+          (t.cls == C::Indexer && t.shape.size() == 2)) {
+        const int bits = (t.cls == C::Indexer || t.name.ends_with("kv_b_proj.weight")) ? 8 :
+                         (t.cls == C::DenseMlp || t.name.ends_with("o_proj.weight")) ? 6 : 7;
+        add(native, t.name + ".planes", DType::U8, {t.shape[0], t.shape[1] / 128, bits, 16}, t.cls, layer);
+        add(native, t.name + ".scale", DType::F16, {t.shape[0], t.shape[1] / 128}, t.cls, layer);
+      } else native.push_back(std::move(t));
+    }
+    return native;
+  }
   return out;
 }
 
 std::vector<GlmDsaExpectedTensor> glm_dsa_expected_global_tensors(const GlmDsaTextConfig& cfg) {
   TensorList out;
   const int64_t H = cfg.hidden_size;
+  if (cfg.loop) {
+    using C = GlmDsaWeightClass;
+    add_bf16(out, "model.language_model.embed_tokens.weight", {cfg.vocab_size, H}, C::Embed, -1);
+    add_bf16(out, "model.language_model.norm.weight", {H}, C::FinalNorm, -1);
+    if (cfg.xy_exl3) {
+      add_trellis(out, "lm_head", cfg.vocab_size, H, 16, C::LmHead, -1);
+    } else {
+      add(out, "lm_head.weight.planes", DType::U8, {cfg.vocab_size, H / 128, 8, 16}, C::LmHead, -1);
+      add(out, "lm_head.weight.scale", DType::F16, {cfg.vocab_size, H / 128}, C::LmHead, -1);
+    }
+    for (int i = 0; i < 2; ++i) {
+      const auto p = "loop_region_gate_1_" + std::to_string(i);
+      add_bf16(out, p + ".weight", {1, H}, C::LayerNorm, -1);
+      add_bf16(out, p + ".bias", {1}, C::LayerNorm, -1);
+    }
+    return out;
+  }
   add_bf16(out, "model.embed_tokens.weight", {cfg.vocab_size, H}, GlmDsaWeightClass::Embed, -1);
   add_bf16(out, "model.norm.weight", {H}, GlmDsaWeightClass::FinalNorm, -1);
   add_bf16(out, "lm_head.weight", {cfg.vocab_size, H}, GlmDsaWeightClass::LmHead, -1);
@@ -234,6 +315,7 @@ GlmDsaBindReport glm_dsa_validate_text_binding(
     return digits && i < name.size() && name[i] == '.' && layer >= stack_end;
   };
   for (const auto& [name, desc] : present) {
+    if (cfg.loop && name.starts_with("model.visual.")) continue;
     if (consumed.count(name)) continue;
     if (beyond_stack(name)) {
       ++rep.beyond_stack;

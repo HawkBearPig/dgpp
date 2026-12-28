@@ -33,6 +33,8 @@ ModelArchitecture detect_architecture(const minijson::Value& root) {
   // the Flash checkpoint's class starts with `Glm5` (its model_type is
   // `glm5_next`, an older release wrote `glm_moe_dsa` there too, which is
   // why the class name is read first).
+  if (type == "glm_loop" && (arch.empty() || arch == "GlmLoopForConditionalGeneration"))
+    return ModelArchitecture::GlmMoeDsa;
   if (arch.rfind("GlmMoeDsa", 0) == 0 || (arch.empty() && type == "glm_moe_dsa"))
     return ModelArchitecture::GlmMoeDsa;
   if (arch.rfind("Glm5", 0) == 0 || (arch.empty() && type == "glm5_next"))

@@ -1233,7 +1233,10 @@ JournalRecord decode_journal_line(std::string_view line) {
         (s.mtp_head != "checkpoint" && s.mtp_head != "fp8") ||
         (s.prefill_attention != "bf16" && s.prefill_attention != "fp8") ||
         (s.decode_attention != "bf16" && s.decode_attention != "fp8") ||
-        (s.attention_weights != "checkpoint" && s.attention_weights != "int4"))
+        (s.attention_weights != "checkpoint" && s.attention_weights != "int4" &&
+         s.attention_weights != "glm54-split" && s.attention_weights != "glm54-o4" &&
+         s.attention_weights != "glm54-split-o4" && s.attention_weights != "glm54-split-o5" &&
+         s.attention_weights != "glm54-split-o6"))
       throw std::runtime_error("journal: settings record with impossible values");
     return rec;
   }

@@ -226,3 +226,28 @@ DGPP_TEST(dflash2_config_cross_checks_the_flash_next_target) {
   small_ctx.context_limit = 65536;
   require(!refusal_against(c, small_ctx).empty(), "a draft past the target's context must be refused");
 }
+
+DGPP_TEST(dflash2_glm_loop_maps_completed_visits) {
+  std::string fixture = R"({
+    "architectures": ["DFlash2DraftModel"],
+    "dtype": "bfloat16", "speculators_model_type": "dflash2",
+    "sliding_window_non_causal": true, "block_size": 8,
+    "draft_vocab_size": 154880, "mask_token_id": 154856,
+    "selector_rank": 256, "selector_top_k": 16,
+    "aux_hidden_state_layer_ids": [82, 88, 94, 100, 106],
+    "transformer_layer_config": {
+      "model_type": "qwen3", "num_hidden_layers": 5, "vocab_size": 154880,
+      "hidden_size": 6144, "intermediate_size": 12288, "head_dim": 64,
+      "num_attention_heads": 96, "num_key_value_heads": 12,
+      "rope_parameters": {"rope_type": "default", "rope_theta": 8000000},
+      "max_position_embeddings": 1048576, "sliding_window": 2048
+    }
+  })";
+  const auto c = parse(fixture);
+  c.validate_against({6144, 154880, 106, 1048576});
+  require(c.target_layer_ids == std::vector<int>{81, 87, 93, 99, 105}, "GLM visit mapping");
+  require(c.rotary_dim == 64 && c.local_kv_row(4) == 192, "GLM draft geometry");
+  require(!refusal_against(c, {6144, 154880, 78, 1048576}).empty(), "physical layer count");
+  fixture.replace(fixture.find("106]"), 3, "105");
+  require(!refusal(fixture).empty(), "unexpected GLM tap");
+}

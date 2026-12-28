@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(dgpp VERSION 0.4.17 LANGUAGES CXX)
+project(dgpp VERSION 0.4.18 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -211,6 +211,8 @@ add_library(dgpp_kernels STATIC
   src/kernels/minimax_vision.cu
   src/kernels/fp32_gemm.cpp
   src/kernels/glm_norm.cu
+  src/kernels/glm_projection.cu
+  src/kernels/glm_expert_prefetch.cu
   src/kernels/pick.cu
   src/kernels/sample_pick.cu
   src/kernels/spec_step.cu
@@ -580,7 +582,7 @@ add_library(dgpp_models_glm_dsa_layers STATIC
   src/adapters/runtime.cpp)
 target_include_directories(dgpp_models_glm_dsa_layers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(dgpp_models_glm_dsa_layers
-  PUBLIC dgpp_adapters dgpp_models_glm_dsa dgpp_models_glm_dsa_loader dgpp_models_dsa dgpp_models_moe dgpp_models_glm dgpp_kernels CUDA::cudart)
+  PUBLIC dgpp_models_dflash2 dgpp_adapters dgpp_models_glm_dsa dgpp_models_glm_dsa_loader dgpp_models_dsa dgpp_models_moe dgpp_models_glm dgpp_kernels CUDA::cudart)
 dgpp_set_common(dgpp_models_glm_dsa_layers)
 
 # Full GLM-5.3 (2026-09-12, docs/glm53_plan.md): the host-side model description.
@@ -1349,7 +1351,7 @@ if(DGPP_ENABLE_IBV)
     docs/hy41_speculative.md docs/hy41_execution.md docs/hy41_critical.md docs/hy41_interval.md
     docs/hy41_tiles.md docs/hy41_issue.md docs/hy41_fold.md docs/hy41_opening.md docs/hy41_distributed.md
     docs/hy41_residual_pair.md docs/hy41_expert_reads.md docs/hy41_reader_overlap.md docs/hy41_indexed.md
-    docs/nemochonk_nano_plan.md docs/benchmarks.md DESTINATION docs)
+    docs/nemochonk_nano_plan.md docs/glm54.md docs/benchmarks.md DESTINATION docs)
   install(FILES docs/experiments/flash-1214-spark-ds41f.md
     docs/experiments/nvfp4-expert-layout.md DESTINATION docs/experiments)
   install(FILES requirements-download.txt LICENSE NOTICE DESTINATION .)
@@ -1799,6 +1801,8 @@ add_test(NAME spark_serving_test
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/python/spark_serving_test.py)
 add_test(NAME serve_campaign_test
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/python/serve_campaign_test.py)
+add_test(NAME serve_agentic_streams_test
+  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/python/serve_agentic_streams_test.py)
 add_test(NAME serve_admission_bench_test
   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/python/serve_admission_bench_test.py)
 add_test(NAME serve_cancel_prefix_check_test
@@ -3080,6 +3084,17 @@ target_link_libraries(glm_dsa_loader_test PRIVATE dgpp_models_glm_dsa_loader CUD
 dgpp_set_common(glm_dsa_loader_test)
 add_test(NAME glm_dsa_loader_test COMMAND glm_dsa_loader_test)
 
+add_executable(glm_loop_projection_check apps/glm_loop_projection_check.cpp)
+target_link_libraries(glm_loop_projection_check PRIVATE dgpp_kernels dgpp_loaders CUDA::cudart)
+dgpp_set_common(glm_loop_projection_check)
+
+add_executable(glm_loop_screen_check apps/glm_loop_screen_check.cpp)
+target_link_libraries(glm_loop_screen_check PRIVATE dgpp_kernels CUDA::cudart)
+dgpp_set_common(glm_loop_screen_check)
+add_executable(glm_loop_expert_check apps/glm_loop_expert_check.cpp apps/glm_loop_expert_read.cu)
+target_link_libraries(glm_loop_expert_check PRIVATE dgpp_kernels CUDA::cudart)
+dgpp_set_common(glm_loop_expert_check)
+
 add_executable(glm_dsa_load_check apps/glm_dsa_load_check.cpp)
 target_link_libraries(glm_dsa_load_check PRIVATE dgpp_models_glm_dsa_loader dgpp_loaders CUDA::cudart Threads::Threads)
 dgpp_set_common(glm_dsa_load_check)
@@ -3827,7 +3842,7 @@ set_tests_properties(nemochonk_layout_test kernel_sweep_test tokenizer_patterns_
   qwen_yarn_fixture_test qwen_w4a4_plan_default qwen_w4a4_plan_mode_0 qwen_w4a4_plan_mode_1
   qwen_w4a4_plan_mode_empty qwen_w4a4_plan_mode_invalid PROPERTIES LABELS "host")
 set_tests_properties(research_launcher_host research_worker_host research_inspect_test checkpoint_audit_test chat_template_generator_test route_trace_test nemochonk_profile_test sampling_profile_test spec_ab_probe_test
-  site_env_test script_reports_test timed_load_test spark_tune_test spark_serving_test serve_admission_bench_test serve_cancel_prefix_check_test qwen_yarn_release_check_test qwen_head_compare_test shared_names_check_test portability_test ring4_fabric_test spark_cross_test setup_tools_test bootstrap_test launcher_test cluster_process_swap_test PROPERTIES LABELS "host;python")
+  site_env_test script_reports_test timed_load_test spark_tune_test spark_serving_test serve_agentic_streams_test serve_admission_bench_test serve_cancel_prefix_check_test qwen_yarn_release_check_test qwen_head_compare_test shared_names_check_test portability_test ring4_fabric_test spark_cross_test setup_tools_test bootstrap_test launcher_test cluster_process_swap_test PROPERTIES LABELS "host;python")
 if(TARGET dgpp_bus)
   set_tests_properties(research_distributed_host PROPERTIES LABELS "host;python" TIMEOUT 60)
   set_tests_properties(research_distributed_int8 research_distributed_m346 PROPERTIES LABELS "gpu;rdma")

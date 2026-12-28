@@ -206,7 +206,13 @@ def completion_prompt(prompt_class, task, model=None):
             # The parser task can spend the entire budget on operator tables.
             task += " Start with a function or class definition immediately after the imports."
         return f'"""{task}"""\n\nfrom __future__ import annotations\n\n'
-    if nano and prompt_class == "chat":
+    glm54 = model in ("Xylolabs/GLM-5.4-EXL3-3.0bpw", "HawkBearPig/GLM-5.4-EXL3-4.00bpw-v2")
+    if glm54 and prompt_class == "math":
+        # A generic response heading can elicit a private reasoning turn.
+        # Ask for a worked example and leave the entire solution to generate.
+        return ("Write a textbook worked example of at least 500 words. Give the complete mathematical "
+                f"solution directly, including all steps and checks.\n\n## Problem\n{task}\n\n## Worked solution\n\n")
+    if (nano or glm54) and prompt_class == "chat":
         # A question/answer pair can lead to a second question within the cap.
         return ("Write a detailed technical article of at least 500 words. Use section headings and full "
                 f"paragraphs.\n\n{task}\n\n## Detailed explanation\n\n")

@@ -604,6 +604,8 @@ class PortabilityTest(unittest.TestCase):
             "local-inference-lab/Qwen3.8-Flash-Next-NVFP4": "qwen-3.8-flash-next_nvfp4-qad",
             "kaushikvira/Qwen3.8-Flash-Next-swift15-nvfp4-dgpp": "qwen-3.8-flash-next_nvfp4-swift15",
             "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4": "dory1.0-4b_nvfp4",
+            "HawkBearPig/GLM-5.4-EXL3-4.00bpw-v2": "glm-5.4_exl3-4.00bpw-v2",
+            "Xylolabs/GLM-5.4-EXL3-3.0bpw": "glm-5.4_exl3-3.0bpw",
             "tencent/Hy4.1-flash": "hy4.1-flash_bf16",
             "RadixArk/Hy4.1-flash-NVFP4": "hy4.1-flash_nvfp4",
             "HawkBearPig/flint-FP8-NVFP4": "flint_fp8-nvfp4",
@@ -623,7 +625,8 @@ class PortabilityTest(unittest.TestCase):
         # plain (the spec keys are refused by name at boot, not merely off) —
         # docs/dory_plan.md D4 for the Dory1.0-4B one, and the families
         # without a draft head (2026-10-22) keep MTP off the same way.
-        draftless_models = {"nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4",
+        draftless_models = {"HawkBearPig/GLM-5.4-EXL3-4.00bpw-v2",
+                            "nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4",
                             "HawkBearPig/flint-FP8-NVFP4",
                             "HawkBearPig/Ergo-EXL3-3.25bpw",
                             "HawkBearPig/Ergo-EXL3-3.08bpw",
@@ -660,6 +663,15 @@ class PortabilityTest(unittest.TestCase):
                     self.assertEqual(engine["mtp_schedule_min_depth"], 0)
                     self.assertLessEqual(engine["max_concurrency"] * (1 + engine["mtp_depth"]), 32)
                 drafter = bool(engine.get("dflash_model"))
+                if models.get(cfg["model"], "").startswith("glm-5.4_"):
+                    self.assertEqual(engine["max_concurrency"], 8)
+                    self.assertGreater(engine["kv_capacity"], 8 * engine["default_max_tokens"])
+                    self.assertEqual(drafter, cfg["model"].startswith("Xylolabs/") or
+                                     path.name.endswith("_dflash2.example.json"))
+                    if drafter:
+                        self.assertEqual(engine["dflash_model"], "RedHatAI/GLM-5.4-DFlash2")
+                        self.assertTrue(engine["mtp_schedule"])
+                        self.assertEqual(engine["mtp_schedule_min_depth"], 1)
                 if drafter:
                     self.assertFalse(engine["mtp"], "a drafter template replaces MTP, not both")
                     self.assertTrue(engine["decode_graph"], "the drafter's block proposal is recorded in the graph step")
@@ -671,14 +683,11 @@ class PortabilityTest(unittest.TestCase):
                     self.assertTrue(engine["decode_graph"])
                 # The name is the shape: cluster_<model>_<quant>_w<n>, with an
                 # optional trailing _<variant> for a template that deviates from
-                # that shape in one documented engine setting (today the Qwen
+                # that shape in a documented setting (GLM-5.4 DFlash2 or the Qwen
                 # 512K YaRN ramp) instead of in its size. A base shape stays
                 # unique, and a variant may repeat one only with its suffix;
-                # deploy/README.md carries the rule and the catalogue. The
-                # draft mechanism is never a fork of the shape: a model's
-                # drafter world is the same template with --dflash-model, so a
-                # drafter template and an MTP template of one model, quant and
-                # world share a stem and the rule below refuses the pair.
+                # deploy/README.md lists these variants. GLM-5.4's
+                # plain reference and scheduled DFlash2 share a base.
                 shape = re.fullmatch(
                     rf"cluster_{re.escape(models[cfg['model']])}_w([0-9]+)(_[a-z0-9]+)?",
                     path.name.removesuffix(".example.json"))

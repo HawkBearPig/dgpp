@@ -216,8 +216,11 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
         else if (p.key == "candidate_block_size") e.candidate_block_size = static_cast<int>(integer(x, ek, what, 0, 1024));
         else if (p.key == "attention_weights") {
           e.attention_weights = text(x, ek, what);
-          if (e.attention_weights != "checkpoint" && e.attention_weights != "int4")
-            fail(what, "'" + ek + "' must be \"checkpoint\" or \"int4\"");
+          if (e.attention_weights != "checkpoint" && e.attention_weights != "int4" &&
+              e.attention_weights != "glm54-split" && e.attention_weights != "glm54-o4" &&
+              e.attention_weights != "glm54-split-o4" && e.attention_weights != "glm54-split-o5" &&
+              e.attention_weights != "glm54-split-o6")
+            fail(what, "'" + ek + "' must be checkpoint, int4, glm54-split, glm54-o4 or glm54-split-o4/o5/o6");
         }
         else if (p.key == "mtp_head") {
           e.mtp_head = text(x, ek, what);

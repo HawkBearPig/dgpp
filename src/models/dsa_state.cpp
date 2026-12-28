@@ -308,6 +308,7 @@ std::vector<CachePlane> DsaStatePool::planes() const {
     out.push_back({reinterpret_cast<uint8_t*>(index_scale_base_ + size_t(o) * size_t(max_pool_slots_)),
                    pools * sizeof(float)});
   }
+  out.insert(out.end(), draft_planes_.begin(), draft_planes_.end());
   return out;
 }
 
@@ -316,6 +317,9 @@ void DsaStatePool::copy_block_contents(int32_t src, int32_t dst,
   if (src < 0 || src >= total_blocks_ || dst < 0 || dst >= total_blocks_)
     throw std::out_of_range("dsa state pool: block index out of range");
   if (src == dst) return;
+  for (const auto& plane : draft_planes_)
+    DGPP_CUDA_OK(cudaMemcpyAsync(plane.base + dst * plane.block_bytes, plane.base + src * plane.block_bytes,
+                                 plane.block_bytes, cudaMemcpyDeviceToDevice, stream));
   const size_t latent_blk = size_t(cfg_.block_tokens) * geo_.latent_bytes_per_token;
   const size_t pools = size_t(geo_.pools_per_block);
   const size_t k_blk = pools * geo_.index_k_bytes_per_pool;

@@ -30,6 +30,7 @@
 #include "core/graph.hpp"
 #include "kernels/dsa.hpp"
 #include "kernels/gemm.hpp"
+#include "kernels/glm_norm.hpp"
 #include "models/dsa_geometry.hpp"
 #include "models/dsa_layer.hpp"
 #include "models/dsa_reference.hpp"
@@ -5370,6 +5371,96 @@ DGPP_TEST(dsa_layer_full_packed_projections_match_reference) {
     require_output_matches(cfg, g, got_out, ref_out, got_topk, ref_topk, label, audit);
     print_near_tie_audit(label, audit_stats);
     require_cache_matches(pool, 0, 0, ref, s);
+  }
+}
+
+DGPP_TEST(glm_loop_gate_and_residual) {
+  constexpr int H = 6144;
+  std::vector<uint16_t> x(2 * H, float_to_bf16_bits(0.01f)), w(H), y(2 * H, float_to_bf16_bits(2));
+  std::fill(x.begin() + H, x.end(), float_to_bf16_bits(-0.01f));
+  w[0] = float_to_bf16_bits(1);
+  DevBuf dx(4 * H), dw(2 * H), dy(4 * H), saved(4 * H), beta(8);
+  dx.upload(x.data(), dx.bytes);
+  dw.upload(w.data(), dw.bytes);
+  dy.upload(y.data(), dy.bytes);
+  glm_loop_gate(dx.as<uint16_t>(), dw.as<uint16_t>(), dw.as<uint16_t>() + 1,
+                saved.as<uint16_t>(), beta.as<float>(), 2, nullptr);
+  glm_loop_blend(dy.as<uint16_t>(), saved.as<uint16_t>(), beta.as<float>(), 2, nullptr);
+  float got[2];
+  beta.download(got, 8);
+  dy.download(y.data(), dy.bytes);
+  const auto bf = [](float v) { return bf16_bits_to_float(float_to_bf16_bits(v)); };
+  for (int r = 0; r < 2; ++r) {
+    const float b = bf(1.f / (1.f + std::exp(r ? 1.f : -1.f)));
+    if (b != got[r]) throw std::runtime_error("scalar gate or epsilon");
+    const float start = bf16_bits_to_float(x[r * H]);
+    const float result = bf(start + bf(b * bf(2.f - start)));
+    for (int i = 0; i < H; ++i)
+      if (bf16_bits_to_float(y[r * H + i]) != result) throw std::runtime_error("loop blend");
+  }
+}
+
+// Identical prefix values and zero queries on visit two give an exact
+// uniform distribution over prefix + window, even after top-k pruning.
+DGPP_TEST(glm_loop_shared_prefix_and_window) {
+  for (auto fmt : {LatentFormat::kBf16, LatentFormat::kFp8}) {
+    auto s = dgpp::kda_test::test_stream();
+    auto cfg = full_cfg(2);
+    cfg.num_index_layers = 1;
+    cfg.latent_format = fmt;
+    cfg.num_heads = 16;
+    cfg.kv_lora_rank = 512;
+    constexpr int T = 130, slots = 256;
+    TestWeights tw(cfg, 7411);
+    LayerEnv env(cfg, T, slots, 2, slots, s);
+    DsaStatePool pool;
+    pool.init(env.arena, cfg, 2, slots, {0, -1});
+    const auto bytes = DsaLayer::scratch_bytes(cfg, T, slots);
+    DsaLayer layer(env.gemm, tw.layer_views, cfg, T, slots,
+                   env.arena.alloc_persistent(MemClass::DeviceHot, bytes, 256), bytes, env.ws.p, env.ws.bytes);
+    if (!layer.prepare(T) || !layer.prepare(1)) throw std::runtime_error("gemm plans");
+    const int H = cfg.hidden, k = cfg.index_topk;
+    auto x = random_bf16_bits(7412, (T + 1) * H, -2, 1);
+    for (int r = 1; r <= T; ++r) std::copy_n(x.begin(), H, x.begin() + r * H);
+    DevBuf a(x.size() * 2), z(a.bytes), first(a.bytes), second(a.bytes);
+    DevBuf bank(T * (k + 129) * 4), tables(pool.total_blocks() * 2 * 2 * 4);
+    a.upload(x.data(), a.bytes);
+    DGPP_CUDA_OK(cudaMemset(z.p, 0, z.bytes));
+    if (!pool.ensure_request_blocks(0, 1, s) || !pool.ensure_request_blocks(1, T + 1, s))
+      throw std::runtime_error("pool exhaustion");
+    glm_loop_tables(pool.block_tables(), tables.as<int32_t>(), 2, pool.total_blocks(), s);
+    layer.loop_visit(bank.as<int32_t>(), tables.as<int32_t>(), false);
+    layer.enqueue_prefill(a.p, pool, 0, 1, 0, T, first.p, s);
+    layer.loop_visit(bank.as<int32_t>(), tables.as<int32_t>(), true);
+    layer.enqueue_prefill(z.p, pool, 1, 1, 0, T, second.p, s);
+    DevBuf req(4), pos(8), spans(8);
+    int id = 1, bounds[] = {0, 1};
+    int64_t position = T;
+    req.upload(&id, 4);
+    pos.upload(&position, 8);
+    spans.upload(bounds, 8);
+    for (int pass = 0; pass <= 1; ++pass) {
+      layer.loop_visit(bank.as<int32_t>(), tables.as<int32_t>(), pass);
+      layer.enqueue_decode(pass ? z.p : a.p, pool, pass, req.as<int32_t>(), pos.as<int64_t>(),
+                           spans.as<int32_t>(), 1, 1, (pass ? second : first).as<uint16_t>() + T * H, s);
+    }
+    DGPP_CUDA_OK(cudaStreamSynchronize(s));
+    auto y = x;
+    first.download(x.data(), first.bytes);
+    second.download(y.data(), second.bytes);
+    for (int r : {0, 15, 16, 126, 127, 128, 129, 130}) {
+      const int n = std::min(r + 1, k), window = std::min(r + 1, 128);
+      double ref = 0, err = 0;
+      for (int i = 0; i < H; ++i) {
+        double target = bf16_bits_to_float(x[i]) * double(n) / (n + window);
+        double delta = bf16_bits_to_float(y[r * H + i]) - target;
+        ref += target * target;
+        err += delta * delta;
+      }
+      if (!(ref > 0 && err < 0.0004 * ref))
+        throw std::runtime_error("loop joint softmax row " + std::to_string(r) +
+                                 " relative error " + std::to_string(std::sqrt(err / ref)));
+    }
   }
 }
 

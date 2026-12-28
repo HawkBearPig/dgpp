@@ -81,6 +81,10 @@ it. Rank 0 serves metrics on its HTTP endpoint. See the
   the counts in use today; a world is refused by the engine's geometry check or
   a rank's memory plan, not by a list of allowed sizes.
 
+For GLM-5.4 the `_dflash2` variant adds the Red Hat drafter and its
+confidence schedule to the HawkBearPig plain reference. Xylolabs ships
+with that schedule by default.
+
 The catalogue lists the draft mode shipped with each deployment and
 available launch overrides. Where supported, `--dflash-model DIR_OR_ID`
 selects an external drafter in place of MTP and `--no-dflash` disables
@@ -128,6 +132,9 @@ them.
 | Template | Deployment | The shapes it replaced, as knobs |
 |---|---|---|
 | [cluster_minimax-m3.1-flash_nvfp4-mxfp8_w4.example.json](cluster_minimax-m3.1-flash_nvfp4-mxfp8_w4.example.json) | MiniMax M3.1 Flash on four nodes: published NVFP4 experts and MXFP8 dense weights, native activations and Q8KV4 attention, eight request slots, a 2M shared token pool (1M request ceiling), seven-proposal DSpark with adaptive verification at 1/3/5/7, images and video. Measured throughput, quality and validation scope are in the [model card](../docs/model_cards/MiniMax-M3.1-Flash.md). | full-seven verification: `--no-mtp-schedule`; plain decoding: `--no-mtp`; sixteen plain slots: `--no-mtp --max-concurrency 16` |
+| [cluster_glm-5.4_exl3-4.00bpw-v2_w4.example.json](cluster_glm-5.4_exl3-4.00bpw-v2_w4.example.json) | Four-node [GLM-5.4](../docs/glm54.md) EXL3, HawkBearPig 4.00 bpw v2, 80K FP8 KV, eight slots with plain decode. |
+| [cluster_glm-5.4_exl3-4.00bpw-v2_w4_dflash2.example.json](cluster_glm-5.4_exl3-4.00bpw-v2_w4_dflash2.example.json) | Four-node [GLM-5.4](../docs/glm54.md) EXL3, HawkBearPig 4.00 bpw v2, 80K FP8 KV, eight slots with Red Hat DFlash2 and a 16-row verification budget. |
+| [cluster_glm-5.4_exl3-3.0bpw_w4.example.json](cluster_glm-5.4_exl3-3.0bpw_w4.example.json) | Four-node [GLM-5.4](../docs/glm54.md) EXL3, Xylolabs 3.0 bpw, 80K FP8 KV, eight slots with Red Hat DFlash2 and a 16-row verification budget. |
 | [cluster_glm-5.3-flash_nvfp4-fp8_w4.example.json](cluster_glm-5.3-flash_nvfp4-fp8_w4.example.json) | Four-node GLM-5.3-Flash hybrid with four slots, 768K BF16 latent cache and 22 GiB of prefix cache. MTP verifies two drafts for up to two live requests and one above that. | Use `--kv-capacity 8192 --prefix-cache-gib 1.5` for 8K context or `--no-mtp` for plain decode. |
 | [cluster_glm-5.3-flash_nvfp4-fp8_w2.example.json](cluster_glm-5.3-flash_nvfp4-fp8_w2.example.json) | Two-node GLM-5.3-Flash hybrid with the same MTP schedule, four slots, 160K FP8 latent cache, 4.5 GiB of prefix cache and 12-bit decode weights. The idle prefill floor is 2,048 tokens. | Keep both weight formats with `--bf16-weights bf12+bf16 --kv-capacity 135168`. For two slots and 256K, use `--max-concurrency 2 --kv-capacity 262144 --prefix-cache-gib 2`. |
 | [cluster_qwen-3.8-flash-next_fp8_w4.example.json](cluster_qwen-3.8-flash-next_fp8_w4.example.json) | Four-node Qwen3.8-Flash-Next FP8 with MTP depth 3, 256K per request, four slots, a 1,052,672-token shared KV pool, 40 GiB of prefix cache and a 4,096-token idle prefill floor. | Use `--no-mtp` for plain decode or `--mtp-depth 2` for two drafts. |
