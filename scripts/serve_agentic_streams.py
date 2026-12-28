@@ -277,8 +277,9 @@ def run_stream(idx):
                                 (name, turn, rec["prompt_tokens"]))
         prev_prompt = rec["prompt_tokens"]
         prev_close = prev_prompt + rec["completion_tokens"] - 1
-        # The assistant message as the client sends it back.
-        assistant = {"role": "assistant", "content": content or None}
+        # A short budget can end during reasoning. Without a tool call the
+        # next request still needs a string for the assistant's content.
+        assistant = {"role": "assistant", "content": (content or None) if calls else content}
         if calls:
             assistant["tool_calls"] = [
                 {"id": c["id"] or ("call_%d_%d" % (idx, turn)), "type": "function",
