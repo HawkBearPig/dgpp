@@ -1089,6 +1089,8 @@ class Scheduler {
   // latest when the walks have read the opening once for every slot since the
   // wait began.
   bool waits_for_opening(const Request& r, const OpeningPlans* plans = nullptr) const;
+  // Once all readers have their real snapshot slots, before advancing any.
+  void start_opening_waits();
   // The free slots kept for the requests that wait for an opening.
   int slots_kept_for_openings() const;
   void finish_prefill_snapshot(Request& r, int slot, int64_t position, bool taken,

@@ -487,8 +487,8 @@ bool Scheduler::waits_for_opening(const Request& r, const OpeningPlans* plans) c
   // the walks have read it that many times over.
   const auto slots = static_cast<int64_t>(slots_.size());
   const int64_t read =
-      r.opening_wait_from < 0 ? 0 : prefill_chunk_computed_tokens_ - r.opening_wait_from;
-  if (read > head * slots) return false;
+      r.opening_wait_from < 0 ? 0 : prompt_tokens_computed_ - r.opening_wait_from;
+  if (read >= head * slots) return false;
   for (const Request& peer : requests_)
     if (peer.state == State::kPrefilling && !peer.cancel_requested && !peer.stop_requested &&
         peer.prefill_head_slot >= 0 && peer.prefill_head_position == head &&
@@ -502,6 +502,17 @@ bool Scheduler::waits_for_opening(const Request& r, const OpeningPlans* plans) c
           cut.slots_needed <= cache_.available_slots())
         return plan_prefix(r).attach_position < head;
   return false;
+}
+
+void Scheduler::start_opening_waits() {
+  if (!policy_.prefix_shared_read) return;
+  for (Request& r : requests_) {
+    if (r.state != State::kQueued || r.opening_wait_from >= 0 || r.restore_op != 0 ||
+        r.restore_blocked || !waits_for_opening(r)) continue;
+    r.opening_wait_from = prompt_tokens_computed_;
+    DGPP_LOG_INFO("sched: request '{}' waits for the snapshot of its {}-token opening",
+                  r.spec.id, r.spec.head_boundary);
+  }
 }
 
 int Scheduler::slots_kept_for_openings() const {
@@ -729,8 +740,13 @@ std::vector<int> Scheduler::admissible_group(int first, int64_t budget) {
   int open_slots = static_cast<int>(std::count(slots_.begin(), slots_.end(), -1)) - 1;
   for (size_t i = 0; i < requests_.size() && open_slots > 0; ++i) {
     const Request& r = requests_[i];
-    if (static_cast<int>(i) == first) continue;
-    if (r.state == State::kQueued && waits_for_opening(r)) {
+    if (static_cast<int>(i) == first || r.state != State::kQueued ||
+        r.restore_op != 0 || r.restore_blocked) continue;
+    // A newly available attach needs an individual admission. Leave
+    // space after this group for it if it still fits the KV pool.
+    const bool ready = r.opening_wait_from >= 0 && static_cast<int>(i) > first &&
+                       new_blocks(r, plan_prefix(r)) <= free_blocks;
+    if (ready || waits_for_opening(r)) {
       --open_slots;  // kept for it, as in next_admissible()
       continue;
     }
@@ -1159,6 +1175,7 @@ bool Scheduler::admit_fitting(int64_t& tick_cap, int64_t budget, bool first_pref
     // ends the admit loop — chunked read-ins stay one at a time.
     if (!first_prefill) return false;
     begin_prefill(first, budget);
+    start_opening_waits();
     advance_prefill(first, budget);
     tick_cap = 0;
     return true;
@@ -1641,12 +1658,20 @@ std::optional<int64_t> Scheduler::next_prefill_budget() const {
   // and KV pressure may still miss the target.
   const bool reading = std::any_of(requests_.begin(), requests_.end(),
       [](const Request& r) { return r.state == State::kPrefilling && !r.cancel_requested && !r.stop_requested; });
-  const bool waiting_arrival =
-      reading && std::count(slots_.begin(), slots_.end(), -1) > slots_kept_for_openings() &&
-      std::any_of(requests_.begin(), requests_.end(), [this](const Request& r) {
-        return r.state == State::kQueued && !r.cancel_requested && !r.stop_requested &&
-               !waits_for_opening(r);
-      });
+  // Match admission order. Only waiters ahead of the first eligible
+  // arrival can claim a slot that would otherwise go to it.
+  const auto arrival_has_slot = [&] {
+    auto open_slots = std::count(slots_.begin(), slots_.end(), -1);
+    for (const Request& r : requests_) {
+      if (open_slots <= 0) break;
+      if (r.state != State::kQueued || r.cancel_requested || r.stop_requested) continue;
+      if (policy_.prefix_shared_read && (r.restore_op != 0 || r.restore_blocked)) continue;
+      if (!waits_for_opening(r)) return true;
+      --open_slots;
+    }
+    return false;
+  };
+  const bool waiting_arrival = reading && arrival_has_slot();
   double target = policy_.first_token_target_ms / (waiting_arrival ? 2.0 : 1.0);
   if (decoders && policy_.decode_gap_target_ms > 0)
     target = target > 0 ? std::min(target, double(policy_.decode_gap_target_ms)) : policy_.decode_gap_target_ms;
@@ -1782,13 +1807,6 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
   if (disk_.enabled()) engine_->disk_pump();
   start_spills();
   start_restores();
-  if (policy_.prefix_shared_read)
-    for (Request& r : requests_)
-      if (r.state == State::kQueued && r.opening_wait_from < 0 && waits_for_opening(r)) {
-        r.opening_wait_from = prefill_chunk_computed_tokens_;
-        DGPP_LOG_INFO("sched: request '{}' waits for the snapshot of its {}-token opening",
-                      r.spec.id, r.spec.head_boundary);
-      }
 
   const bool any_active = std::any_of(
       requests_.begin(), requests_.end(),
@@ -1922,10 +1940,10 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
           --open_slots;  // kept for it: a later arrival does not start in its place
           continue;
         }
-        // Text of any size can join an early-admission walk, including
-        // prompts shorter than one alignment unit. Images retain their
-        // existing eligibility rules.
-        if ((!policy_.prefill_early_admission || !requests_[i].spec.images.empty()) &&
+        // A waiter keeps its place even if the budget grew enough for a
+        // one-shot while it waited. Let it use its share of this walk.
+        if (requests_[i].opening_wait_from < 0 &&
+            (!policy_.prefill_early_admission || !requests_[i].spec.images.empty()) &&
             !needs_chunked_prefill(static_cast<int>(i), budget)) continue;
         if (!evict_to_fit(requests_[i], free_blocks)) continue;
         // The victim may have been the plan's attach entry; recompute so
@@ -1962,6 +1980,7 @@ bool Scheduler::quantum(std::optional<int64_t> adaptive_budget) {
       admitted_any = true;
     }
     planned_prefixes.release();  // the begun requests now hold their own refs
+    start_opening_waits();
     int64_t leftover = budget - n * share;
     if (group_advance && inflight.size() >= 2) {
       // One walk for all of them: the budget in aligned units, by need.

@@ -4968,6 +4968,68 @@ DGPP_TEST(scheduler_prefixCache_sharedOpeningNeedsAnArenaSlot) {
   }
 }
 
+DGPP_TEST(scheduler_prefixCache_sharedOpeningCountsTheFirstWalk) {
+  // Leveling gives the first 16 tokens to C. At three slots the 4-token
+  // opening's wait has expired, and at four it has reached the exact limit.
+  for (int slots : {3, 4}) {
+    ChunkSharedPrefixEngine engine(slots, 2000, 16);
+    for (int slot = 0; slot < slots; ++slot) engine.arm(slot, {10}, 1);
+    Scheduler sched(&engine, {}, 0, shared_read_policy());
+    sched.submit(opening_request("a", 9, 4, 1));
+    sched.submit(opening_request("b", 9, 4, 2));
+    sched.submit(make_request("c", 23, 1));
+    sched.tick();
+    require(sched.meters().queued == 1 && sched.meters().prompt_tokens_computed == 16,
+            "the second request waited through the first walk");
+    sched.tick();
+    require(sched.meters().queued == 0, "the second request joins the next walk");
+    sched.run_to_completion();
+  }
+}
+
+DGPP_TEST(scheduler_prefixCache_sharedOpeningKeepsItsSlotWhenTheBudgetGrows) {
+  ChunkFakeEngine engine(4000, 2);
+  engine.set_prefix_arena(16, 2);
+  for (int slot = 0; slot < 2; ++slot)
+    for (int round = 0; round < 2; ++round) engine.arm(slot, {10}, 1);
+  auto policy = shared_read_policy();
+  policy.prefill_budget_automatic = true;
+  policy.first_token_target_ms = 200;
+  Scheduler sched(&engine, {}, 0, policy);
+  sched.submit(opening_request("a", 64, 12, 1));
+  sched.submit(opening_request("b", 16, 12, 2));
+  sched.submit(make_request("later", 128, 1));
+  sched.tick(4);
+  sched.tick(8);
+  require(sched.meters().queued == 2, "the waiter holds the only free slot");
+  sched.tick(16);  // B now fits a one-shot, while the later prompt still needs chunks.
+  require(sched.meters().prefix_tokens_saved == 12 && sched.meters().queued == 1,
+          "B attaches before the later reader starts: " + engine.op_stream());
+  sched.run_to_completion();
+}
+
+DGPP_TEST(scheduler_prefixCache_sharedOpeningKeepsItsSlotBesideAGroupAfterCancellation) {
+  ChunkFakeEngine engine(4000, 3);
+  engine.set_prefix_arena(8, 2);
+  for (int slot = 0; slot < 3; ++slot)
+    for (int round = 0; round < 2; ++round) engine.arm(slot, long_script(10), 10);
+  auto policy = shared_read_policy();
+  policy.prefill_budget_automatic = true;
+  policy.first_token_target_ms = 200;
+  Scheduler sched(&engine, {}, 0, policy);
+  sched.submit(opening_request("reader", 64, 4, 1));
+  sched.submit(make_request("first", 1, 10));
+  sched.submit(opening_request("waiter", 8, 4, 2));
+  sched.submit(make_request("later1", 1, 10));
+  sched.submit(make_request("later2", 1, 10));
+  sched.tick(4);
+  sched.cancel("reader");  // the published head survives the cancelled reader
+  sched.tick(16);
+  require(sched.meters().prefix_tokens_saved == 4 && sched.find("waiter")->steps_done == 1,
+          "the group leaves room to attach after the reader retires: " + engine.op_stream());
+  sched.run_to_completion();
+}
+
 DGPP_TEST(scheduler_prefixCache_conversationsArrivingTogetherReadTheirOpeningOnce) {
   // Two 20-token prompts share a 6-token opening and arrive together, read in
   // 4-token chunks. The second waits for the head snapshot, which is published
@@ -5300,6 +5362,11 @@ DGPP_TEST(scheduler_prefixCache_anArrivalWithoutASlotLeavesTheChunkAlone) {
   sched.submit(make_request("arrival", 2, 1));
   require(limit && sched.next_prefill_budget() == limit, "the arrival cannot start yet");
   sched.cancel("r1");
+  const auto arrival_limit = sched.next_prefill_budget();
+  sched.submit(opening_request("later", 5000, 4000, 2));
+  require(arrival_limit < limit && sched.next_prefill_budget() == arrival_limit,
+          "a later waiter cannot claim the earlier arrival's free slot or change its budget");
+  sched.cancel("later");
   sched.tick(2);
   const auto halved = sched.next_prefill_budget();
   sched.cancel("arrival");
