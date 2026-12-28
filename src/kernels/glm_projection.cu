@@ -325,6 +325,7 @@ void glm_expand(const GlmProjection& w, uint16_t* dst, cudaStream_t stream) {
 // Optional draft screening reads individual vocabulary rows. Materialize
 // that lookup table once. The target path always consumes the trellis.
 __global__ void expand_exl_head(Exl3Matrix w, int first, int count, uint16_t* dst) {
+  dgpp_pdl_wait();
   extern __shared__ float a[][129];
   const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   const int n0 = blockIdx.y * 128, k0 = blockIdx.x * 128;
