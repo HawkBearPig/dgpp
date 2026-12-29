@@ -312,6 +312,36 @@ DGPP_TEST(http_connectionClose_closesOnceTheReplyIsSent) {
   }
 }
 
+DGPP_TEST(http_connectionClose_matchesWholeOptionsAcrossRepeatedFields) {
+  ServerHandle sh;
+  const std::string get = "GET /hello HTTP/1.1\r\nHost: t\r\n";
+  const std::string last = get + "Connection: close\r\n\r\n";
+  for (const char* fields : {
+           "Connection:\tClOsE \t\r\n",
+           "connection: TE, close\r\n",
+           "Connection: , \tCLOSE\t, Upgrade,\r\n",
+           "Connection: close\r\nConnection: keep-alive\r\n",
+           "Connection: TE\r\nConnection: Upgrade, Close\r\n",
+       }) {
+    Client c(sh.port());
+    c.send_all(get + fields + "\r\n");
+    const auto reply = c.read_available(1000);
+    require(c.closed() && reply.find("Connection: close\r\n") != std::string::npos &&
+                reply.ends_with("{\"ok\":true}"),
+            std::string("close option ignored in ") + fields);
+  }
+
+  // A substring of another option must not end the first request's connection.
+  Client c(sh.port());
+  c.send_all(get + "Connection: disclose, closed, x-close\r\nConnection: keep-alive\r\n\r\n" + last);
+  const auto replies = c.read_available(1000);
+  const auto second = replies.find("HTTP/1.1 200 OK", 1);
+  require(c.closed() && second != std::string::npos &&
+              replies.find("Connection: keep-alive\r\n") < second &&
+              replies.find("Connection: close\r\n", second) != std::string::npos,
+          "only the second request closes the connection");
+}
+
 DGPP_TEST(http_postBody_contentLengthDeliveredVerbatim) {
   // GIVEN a running server,
   ServerHandle sh;

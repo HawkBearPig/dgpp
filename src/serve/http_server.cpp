@@ -41,6 +41,25 @@ std::string to_lower(std::string_view s) {
   return out;
 }
 
+std::string_view trim_ows(std::string_view value) {
+  while (!value.empty() && (value.front() == ' ' || value.front() == '\t'))
+    value.remove_prefix(1);
+  while (!value.empty() && (value.back() == ' ' || value.back() == '\t'))
+    value.remove_suffix(1);
+  return value;
+}
+
+bool has_close_option(std::string_view value) {
+  while (!value.empty()) {
+    const size_t comma = value.find(',');
+    const auto option = trim_ows(value.substr(0, comma));
+    if (option.size() == 5 && to_lower(option) == "close") return true;
+    if (comma == std::string_view::npos) break;
+    value.remove_prefix(comma + 1);
+  }
+  return false;
+}
+
 const char* status_text(int code) {
   switch (code) {
     case 200: return "OK";
@@ -492,7 +511,7 @@ bool HttpServer::process_requests(Conn& c) {
     }
 
     // --- headers ----------------------------------------------------------
-    bool has_te = false, has_len = false;
+    bool has_te = false, has_len = false, close_requested = false;
     size_t content_length = 0;
     size_t pos = line_end + 2;
     while (pos < head_end) {
@@ -512,11 +531,7 @@ bool HttpServer::process_requests(Conn& c) {
       while (vstart < line.size() && line[vstart] == ' ') ++vstart;
       std::string value(line.substr(vstart));
       if (key == "content-length") {
-        std::string_view length(value);
-        while (!length.empty() && (length.front() == ' ' || length.front() == '\t'))
-          length.remove_prefix(1);
-        while (!length.empty() && (length.back() == ' ' || length.back() == '\t'))
-          length.remove_suffix(1);
+        const auto length = trim_ows(value);
         size_t parsed_length = 0;
         const auto [end, error] =
             std::from_chars(length.data(), length.data() + length.size(), parsed_length);
@@ -534,8 +549,8 @@ bool HttpServer::process_requests(Conn& c) {
       } else if (key == "transfer-encoding") {
         has_te = true;
       } else if (key == "connection") {
-        const std::string cv = to_lower(value);
-        c.keep_alive = cv != "close";
+        // Repeated Connection fields form one list of options.
+        close_requested = close_requested || has_close_option(value);
       }
       req.headers.emplace_back(std::move(key), std::move(value));
     }
@@ -563,6 +578,7 @@ bool HttpServer::process_requests(Conn& c) {
     if (c.in.size() < head_len + content_length) return true;  // need more
 
     req.body.assign(c.in, head_len, content_length);
+    c.keep_alive = !close_requested;
     c.in.erase(0, head_len + content_length);  // keep-alive: next request
 
     // --- route ------------------------------------------------------------
