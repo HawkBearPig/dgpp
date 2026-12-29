@@ -77,6 +77,17 @@ into pieces of at most 64 rows, preserving the gather offsets and the
 order of the FP32 weighted sum. This removes a host synchronization on
 each routed visit. The TP4 grouped projections use two stages per tile.
 
+During unmasked TP4 prefill, the Xylolabs path walks the eight routes
+of each token. The segmenter's inverse map gives the destination of
+each rotated row. The gate and up rotations use distinct FP16 scales.
+One block computes both projections for up to 32 rows of one expert.
+The two FP32 dot products keep their original accumulation order. Each
+warp rounds the gate, up, SiLU and product to BF16 before rotating the
+product directly into the down projection's FP16 input. This avoids
+writing and reading three BF16 buffers. The FP32 down projection and
+weighted sum are unchanged. Masked batches and chain dumps keep the
+separate launches.
+
 In captured Xylolabs decode with at most eight rows, the shared MLP
 runs first when weight prefetching is enabled and there are no predicted
 expert hints. Its weights were requested during the attention reduction.

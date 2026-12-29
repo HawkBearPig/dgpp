@@ -21,6 +21,7 @@
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
 #include "kernels/exl3_gemv.hpp"
+#include "kernels/exl3_moe_fused.hpp"
 #include "kernels/glm_projection.hpp"
 #include "models/exl3_matrix.hpp"
 #include "models/moe.hpp"
@@ -144,6 +145,118 @@ void test_fractional_slots() {
     for (size_t i = 0; i < got.size(); ++i)
       if (!std::isfinite(got[i]) || std::abs(got[i] - ref[i]) > 0.001 + 0.0001 * std::abs(ref[i]))
         throw std::runtime_error("fractional EXL3 mismatch at width tag " + std::to_string(bits) + " i " + std::to_string(i) + " got " + std::to_string(got[i]) + " ref " + std::to_string(ref[i]));
+  }
+}
+
+// The reference walks the expert segments to find each input. The
+// candidate walks the tokens and scatters to the same two destinations.
+void test_rotate_routes() {
+  using namespace dgpp;
+  constexpr int h = 6144, k = 8, experts = 13, tokens = 65;
+  Rng rng(2026);
+  Device input, scales, outputs;
+  input.act = upload(make_act(rng, tokens, h, h, 1.f));
+  std::vector<uint16_t> factors(2 * experts * h);
+  for (auto& v : factors) v = (rng.next() & 0x83ff) | 0x3800;
+  scales.suh = upload(factors);
+  std::vector<MoeExpertView> table(3 * experts);
+  for (int e = 0; e < experts; ++e) {
+    for (int i = 0; i < 2; ++i) {
+      auto& v = table[3 * e + i];
+      v.exl3_cols = h;
+      v.exl3_suh = scales.suh + (2 * e + i) * h;
+    }
+  }
+  auto* views = upload(table);
+  std::vector<int32_t> route(tokens * k);
+  for (int t = 0; t < tokens; ++t)
+    for (int j = 0; j < k; ++j) route[t * k + j] = (t * 3 + j) % (experts - 1);
+  auto* ids = upload(route);
+  auto* rows = upload(std::vector<int32_t>(tokens * (k + 1)));
+  auto* slot_row = upload(std::vector<int32_t>(tokens * k));
+  auto* segs = upload(std::vector<MoeSegment>(experts + 1));
+  std::vector<uint16_t> expected(2 * tokens * k * h), actual(expected.size());
+  outputs.act = upload(expected);
+  const auto bytes = expected.size() * sizeof(uint16_t);
+  auto* up = outputs.act + tokens * k * h;
+  for (int n : {1, 31, 32, 33, 64, 65}) {
+    launch_moe_segment(ids, n, k, experts, rows, slot_row, segs, nullptr);
+    DGPP_CUDA_OK(cudaMemset(outputs.act, 0x55, bytes));
+    launch_exl3_moe_rotate_segments(input.act, h, segs, experts, n, views, 0, h, outputs.act, up, h, nullptr, rows);
+    DGPP_CUDA_OK(cudaMemcpy(expected.data(), outputs.act, bytes, cudaMemcpyDeviceToHost));
+    DGPP_CUDA_OK(cudaMemset(outputs.act, 0x55, bytes));
+    launch_exl3_rotate_routes(input.act, ids, slot_row, views, n, outputs.act, up, nullptr);
+    DGPP_CUDA_OK(cudaMemcpy(actual.data(), outputs.act, bytes, cudaMemcpyDeviceToHost));
+    require(expected == actual, "EXL3 route rotation differs from segment order");
+  }
+  cudaFree(segs);
+  cudaFree(slot_row);
+  cudaFree(rows);
+  cudaFree(ids);
+  cudaFree(views);
+}
+
+// Compare the rotated down input byte for byte with the original chain.
+// Alternate full and narrow experts, empty segments, tails and unused rows.
+void test_fused_experts() {
+  using namespace dgpp;
+  constexpr int h = 6144, n = 512, k = 8, rows = 215;
+  constexpr float limit = 0.0625f;
+  Rng rng(1701);
+  for (int bits : {15, 25, 35}) {
+    Device matrices[2], inputs, rotated_up, tmp, result;
+    std::vector<MoeExpertView> table(3 * k);
+    for (int i = 0; i < 2; ++i) {
+      auto m = exl3_random_matrix(rng, n, h, bits, 0.03f, 1.f);
+      auto& d = matrices[i];
+      d.suh = upload(m.suh);
+      d.svh = upload(m.svh);
+      d.tiles = upload(m.tiles);
+      for (int e = 0; e < k; ++e) {
+        auto& v = table[3 * e + i];
+        v = MoeExpertView::of(view_of(m, d));
+        if (e % 2) v.exl3_rows = n - 128;
+      }
+    }
+    for (int e = 0; e < k; ++e) {
+      auto& down = table[3 * e + 2];
+      down.exl3_cols = table[3 * e].exl3_rows;
+      down.exl3_suh = matrices[e % 2].svh;
+    }
+    auto* views = upload(table);
+    auto* segments = upload(std::vector<MoeSegment>{{0, 1, 1}, {1, 0, 0}, {1, 32, 0}, {33, 33, 1},
+                                                    {66, 65, 0}, {131, 64, 1}, {195, 17, 0}});
+    std::vector<uint16_t> x(rows * h);
+    for (auto& v : x) v = (rng.next() & 0x83ff) | 0x3000;  // signed fp16
+    inputs.act = upload(x);
+    std::reverse(x.begin(), x.end());
+    rotated_up.act = upload(x);
+    std::vector<uint16_t> want(rows * n), got(rows * n);
+    tmp.act = upload(want);
+    tmp.out_bf16 = upload(want);
+    inputs.out_bf16 = upload(want);
+    result.act = upload(want);
+    const auto bytes = want.size() * sizeof(uint16_t);
+    auto compare = [&](auto reference, auto candidate) {
+      DGPP_CUDA_OK(cudaMemset(result.act, 0x55, bytes));
+      reference();
+      DGPP_CUDA_OK(cudaMemcpy(want.data(), result.act, bytes, cudaMemcpyDeviceToHost));
+      DGPP_CUDA_OK(cudaMemset(result.act, 0x55, bytes));
+      candidate();
+      DGPP_CUDA_OK(cudaMemcpy(got.data(), result.act, bytes, cudaMemcpyDeviceToHost));
+      if (got != want) throw std::runtime_error("fused EXL3 rotated input mismatch, width " + std::to_string(bits));
+    };
+    compare([&] {
+      launch_exl3_moe_grouped_bf16(inputs.act, h, segments, 7, 65, views, 0, bits, tmp.act, n, n, h, nullptr);
+      launch_exl3_moe_grouped_bf16(rotated_up.act, h, segments, 7, 65, views, 1, bits, tmp.out_bf16, n, n, h, nullptr);
+      launch_moe_swiglu_clamp(tmp.act, tmp.out_bf16, inputs.out_bf16, rows * n, limit, nullptr);
+      launch_exl3_moe_rotate_segments(inputs.out_bf16, n, segments, 7, 65, views, 2, n, result.act, nullptr, n, nullptr);
+    }, [&] {
+      launch_exl3_fused_grouped(inputs.act, rotated_up.act, segments, 7, 65, views, bits, limit, result.act, nullptr);
+    });
+
+    cudaFree(segments);
+    cudaFree(views);
   }
 }
 
@@ -417,7 +530,8 @@ int main() {
     const char* name;
     void (*fn)();
   };
-  const Case cases[] = {{"draft head", test_draft_expansion}, {"fractional slots", test_fractional_slots}, {"contract", test_contract}, {"dense prefill", test_prefill},
+  const Case cases[] = {{"route rotation", test_rotate_routes}, {"fused experts", test_fused_experts},
+                        {"draft head", test_draft_expansion}, {"fractional slots", test_fractional_slots}, {"contract", test_contract}, {"dense prefill", test_prefill},
                         {"four groups", test_four_groups}, {"parity + row invariance", test_parity}};
   int failed = 0;
   for (const Case& c : cases) {

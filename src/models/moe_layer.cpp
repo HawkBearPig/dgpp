@@ -20,6 +20,7 @@
 #include "kernels/moe_nvfp4.hpp"
 #include "kernels/mma_gemv.hpp"
 #include "kernels/exl3_gemv.hpp"
+#include "kernels/exl3_moe_fused.hpp"
 #include "kernels/hadamard32.hpp"
 #include "kernels/moe_a8w4.hpp"
 #include "kernels/moe_w4a4.hpp"
@@ -1163,7 +1164,7 @@ void MoeLayer::enqueue_prefill_f32(const uint16_t* hidden, float* out, int token
     const auto [segments, count, max_rows] = routed_grid(readers, tile_cap, stream);
     grouped_expert_chain(kernel, reader_hidden, segments, count, max_rows,
                          /*shared_seg=*/nullptr, readers, tk, stream, tile_cap ? d_tiles_ : nullptr,
-                         d_tile_count_, tile_cap);
+                         d_tile_count_, tile_cap, /*device_routes=*/grouped_positions == nullptr);
     accumulate_grouped(nullptr, out + offset, /*shared_row0=*/-1, readers, stream, grouped_positions);
   }
   if (decode_prefix) {
@@ -1577,6 +1578,19 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
   // Gather in the EXL3 input rotation. Every routed row and every shared
   // row has its original token in d_rows_, even after splitting segments.
   const bool tied_rotation = exl3 && !has_shared() && w_.experts_exl3[0].suh == w_.experts_exl3[1].suh;
+  // The unmasked routed-only chain has a complete inverse map from
+  // each token's top-k slots to the grouped rows. The fused path skips
+  // the BF16 scratch buffers, so keep chain dumps on the staged path.
+  if (exl3 && !has_shared() && !tied_rotation && !shared_seg && device_routes && !d_debug_gather_ &&
+      H == 6144 && I_r == 512 && I_max == 512 && cfg_.top_k == 8 && exl3_fractional(routed_bits)) {
+    launch_exl3_rotate_routes(hidden, d_ids_, d_slot_row_, d_views_prefill_, tokens, d_xh_g_, d_xh_u_, stream);
+    launch_exl3_fused_grouped(d_xh_g_, d_xh_u_, segs, n_segs, max_rows, d_views_prefill_, routed_bits,
+                              cfg_.swiglu_limit, d_xh_d_, stream);
+    launch_exl3_moe_grouped_f32(d_xh_d_, I_max, segs, n_segs, max_rows, d_views_prefill_, 2, down_bits,
+                                d_down_, H, H, I_r, stream);
+    combine_shared_down_ = false;
+    return;
+  }
   if (exl3) {
     launch_exl3_moe_rotate_segments(hidden, static_cast<size_t>(H), segs, n_segs, max_rows, d_views_prefill_, 0, H,
                                     d_xh_g_, tied_rotation ? nullptr : d_xh_u_, static_cast<size_t>(H), stream, d_rows_);

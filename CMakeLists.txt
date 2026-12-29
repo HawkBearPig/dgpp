@@ -192,6 +192,7 @@ add_library(dgpp_kernels STATIC
   src/kernels/mma_gemv.cu
   src/kernels/exl3_gemv.cu
   src/kernels/exl3_moe_rows.cu
+  src/kernels/exl3_moe_fused.cu
   src/kernels/ergo.cu
   src/kernels/dense_mma_bf16w.cu
   src/kernels/dense_fp4_decode.cu
