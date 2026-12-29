@@ -162,6 +162,20 @@ def main():
             assert f"-- {table}\n| Model X | 1 | opts |" in out, table
         assert "| 786,432 | fp8 | 20 | adaptive (default) | DFlash2 adaptive ≤7 |" in out, out
         assert "-- serving-extra" not in out and "-- wall-extra" not in out
+        # Ling uses the same draft setting as DFlash2 but verifies up to five
+        # DSpark proposals. Its identical idle floor and cap fix the chunk size.
+        ling = d / "ling"
+        ling.mkdir()
+        ling_template = sc.ROOT / "deploy/cluster_ling-3.3-flash_nvfp4_w4_dspark.example.json"
+        (ling / "deployment.json").write_text(ling_template.read_text())
+        context = json.loads((d / "context.json").read_text())
+        context.update(request_limit=1048576, skipped=[])
+        (ling / "context.json").write_text(json.dumps(context))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            sc.rows(ling, "Ling 3.3 Flash NVFP4", 4, "opts")
+        assert "| adaptive / idle 2,048 | DSpark adaptive ≤5 |" in buf.getvalue()
+        assert "| 1,048,576 | 2.000 |" in buf.getvalue()
         # Wider measurements retain the common C1-C8 rows and report their
         # decode and service-level rates separately, with the configured cap.
         data = json.loads((d / "decode.json").read_text())

@@ -686,6 +686,12 @@ documentation and imports. Text completion repeated the import. The
 revised prompt supplies no code. All 45 code responses contained a visible
 definition. HumanEval keeps its own prompts.
 
+Ling 3.3 Flash uses the same code instruction as Hy4.1-flash. In the
+first C2 attempt the safetensors response spent its 256 tokens on an
+introduction and a module docstring. The repeat uses chat with thinking
+disabled for all five classes. The code instruction applies to serving
+and transcript checks only. HumanEval uses its original tasks.
+
 Both Qwen4-35B-A3B templates use that Python completion format for the
 code class too. On one and two nodes, the safetensors header reader
 chat response spent all 256 tokens on documentation and examples. All

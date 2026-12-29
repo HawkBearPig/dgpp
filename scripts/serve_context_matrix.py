@@ -72,7 +72,7 @@ def main():
     limit = lane.reported_limit()
     if not isinstance(limit, int) or limit <= 0:
         raise RuntimeError("server must advertise its request context limit")
-    report = {"schema_version": 1, "model": args.model, "surface": lane.surface,
+    report = {"schema_version": 1, "model": args.model, "surface": lane.surface, "request_limit": limit,
               "tokenizer_sha256": hashlib.sha256(tokenizer_path.read_bytes()).hexdigest(),
               "seed": 20260922, "tag": args.tag, "max_tokens": 256,
               "thinking": "server_default", "samples": [], "skipped": []}

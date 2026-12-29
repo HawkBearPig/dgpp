@@ -386,7 +386,9 @@ def context_cells(d):
                       ms_per_pass=statistics.median(x["ms_per_pass"] for x in s),
                       tok_s=statistics.median(x["engine_tokens_per_s"] for x in s),
                       cached_cold=cold["answer"]["usage"].get("prompt_tokens_details", {}).get("cached_tokens", 0))
-    return dict(buckets=out, limit=next((k["limit"] for k in rep.get("skipped", [])), None))
+    # Older records only saved the server's limit when a bucket was skipped.
+    limit = rep.get("request_limit") or next((k["limit"] for k in rep.get("skipped", [])), None)
+    return dict(buckets=out, limit=limit)
 
 
 def eval_cells(d):
@@ -517,7 +519,9 @@ def rows(d, label, nodes, options):
                 out.append(("serving-extra", f"{head} {n} | {span(s['decode'][n])} |"))
                 out.append(("wall-extra", f"{head} {n} | {span(s['wall'][n])} |"))
     if e:
-        if e.get("dflash_model"):
+        if e.get("dflash_model") == "inclusionAI/Ling-3.3-flash-dspark":
+            mode = "DSpark adaptive ≤5" if e.get("mtp_schedule") else "DSpark fixed 5"
+        elif e.get("dflash_model"):
             mode = "DFlash2 adaptive ≤7" if e.get("mtp_schedule") else "DFlash2 fixed 7"
         elif e.get("mtp"):
             mode = f"MTP{e.get('mtp_depth', 1)}" + (" scheduled" if e.get("mtp_schedule") else "")
@@ -525,7 +529,10 @@ def rows(d, label, nodes, options):
             mode = "plain"
         if e.get("prefill_budget_tokens", -1) < 0:
             idle = e.get("prefill_idle_budget_tokens", 0)
-            budget = f"adaptive / idle cap {idle}" if idle else "adaptive (default)"
+            if idle and e.get("prefill_idle_floor_tokens") == idle:
+                budget = f"adaptive / idle {idle:,}"
+            else:
+                budget = f"adaptive / idle cap {idle}" if idle else "adaptive (default)"
         else:
             budget = f"{e['prefill_budget_tokens']} / {e.get('prefill_idle_budget_tokens', e['prefill_budget_tokens'])}"
         out.append(("config", f"{head} {e.get('max_concurrency')} | {int(e.get('kv_capacity', 0)):,} | {e.get('kv_dtype', 'bf16')} | "

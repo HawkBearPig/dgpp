@@ -10,8 +10,8 @@ legacy output-span rate. SSE updates can carry several tokens.
 Use --classes to run separate sweeps for prose, code, JSON, math and chat.
 On a server without a thinking switch, default class sweeps use text
 completion for visible answers. Qwen4 and Avifenesh 1214 also use Python
-completion for the code class. Hy4.1-flash uses chat with a code-first
-instruction. --think retains the server's original chat prompt.
+completion for the code class. Hy4.1-flash and Ling 3.3 Flash use chat
+with a code-first instruction. --think retains the original chat prompt.
 Use --temperature to measure sampled requests.
 
     serve_load.py HOST PORT [--concurrency 1,2,4] [--max-tokens 320] [--think]
@@ -35,6 +35,12 @@ from bench_stream import GLIMMER_MODELS, check_class_output, read_completion, ph
 PYTHON_COMPLETION_MODELS = (
     "Avifenesh/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw",
     "Qwen4-35B-A3B",
+)
+
+PYTHON_CODE_FIRST_MODELS = (
+    "tencent/Hy4.1-flash",
+    "RadixArk/Hy4.1-flash-NVFP4",
+    "Xylolabs/Ling-3.3-flash-NVFP4",
 )
 
 PROMPTS = [
@@ -242,9 +248,9 @@ def stream_one(host, port, model, prompt, max_tokens, think, out, temperature=0,
 
 def _stream_one(host, port, model, prompt, max_tokens, think, out, temperature, on_update=None, *,
                 capture_request=False, prompt_class=None):
-    # Hy4.1 can spend 256 chat tokens on an introduction and imports.
+    # These models can spend 256 chat tokens on an introduction and imports.
     # Keep the entire answer in generation and hash the actual request.
-    if not think and prompt_class == "code" and model in ("tencent/Hy4.1-flash", "RadixArk/Hy4.1-flash-NVFP4"):
+    if not think and prompt_class == "code" and model in PYTHON_CODE_FIRST_MODELS:
         prompt += " Output only Python code. Start with a function or class definition immediately after any imports."
     endpoint = "/v1/chat/completions"
     body = {
