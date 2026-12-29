@@ -41,7 +41,7 @@ it. Rank 0 serves metrics on its HTTP endpoint. See the
 - Model names are `glm-5.3-flash`, `glm-5.3` (the full model), `glm-4.7`,
   `qwen-3.8-flash-next`, `qwen3.8-27b`, `qwen4-35b-a3b`, `deepseek-v4-flash`,
   `deepseek-v4.1-flash`, `deepseek-v4.1-flash-1017`, `deepseek-v4.1-flash-1214`,
-  `mimo-v2.6-flash`, `dory1.0-4b`, `flint`, `hy4.1-flash`, `minimax-m3.1-flash`,
+  `mimo-v2.6-flash`, `dory1.0-4b`, `flint`, `hy4.1-flash`, `ling-3.3-flash`, `minimax-m3.1-flash`,
   `inkling-2-mini`, `muse-glimmer-1.5-30b`, `nemochonk-flash-422b-a24b-preview`,
   `nemochonk-nano-95b-a7b-preview` and `ergo`.
 - The quant names the checkpoint representation: `fp8`, `nvfp4`,
@@ -174,6 +174,8 @@ them.
 | [cluster_hy4.1-flash_nvfp4_w1.example.json](cluster_hy4.1-flash_nvfp4_w1.example.json) | [RadixArk Hy4.1-flash](../docs/model_cards/Hy4.1-flash.md) (`RadixArk/Hy4.1-flash-NVFP4`) with native NVFP4 experts, file-backed Engram tables on local SSD and 311,296 shared BF16 KV tokens. | DFly2.1 with adaptive verification of zero to three proposals per request |
 | [cluster_hy4.1-flash_nvfp4_w2.example.json](cluster_hy4.1-flash_nvfp4_w2.example.json) | [RadixArk Hy4.1-flash](../docs/model_cards/Hy4.1-flash.md) (`RadixArk/Hy4.1-flash-NVFP4`) with native NVFP4 experts, resident Engram tables split by head and 262,144 shared BF16 KV tokens. | DFly2.1 with adaptive verification of zero to three proposals per request |
 | [cluster_hy4.1-flash_nvfp4_w4.example.json](cluster_hy4.1-flash_nvfp4_w4.example.json) | [RadixArk Hy4.1-flash](../docs/model_cards/Hy4.1-flash.md) (`RadixArk/Hy4.1-flash-NVFP4`) with native NVFP4 experts, resident Engram tables split by head and 942,080 shared BF16 KV tokens. | DFly2.1 with adaptive verification of zero to three proposals per request |
+| [cluster_ling-3.3-flash_nvfp4_w4.example.json](cluster_ling-3.3-flash_nvfp4_w4.example.json) | [Ling 3.3 Flash](../docs/model_cards/Ling-3.3-flash.md) (`Xylolabs/Ling-3.3-flash-NVFP4`) on four nodes with native NVFP4 routed experts, lossless BF12 copies of the KDA projections and 1,048,576 shared BF16 KV tokens across eight slots. | Plain decoding |
+| [cluster_ling-3.3-flash_nvfp4_w4_dspark.example.json](cluster_ling-3.3-flash_nvfp4_w4_dspark.example.json) | [Ling 3.3 Flash with DSpark](../docs/model_cards/Ling-3.3-flash.md#speculative-decoding) on four nodes, with the BF16 MLA drafter, scheduled verification, eight slots and 1,048,576 shared KV tokens. | Choose the plain template to release draft memory. |
 | [cluster_flint_fp8-nvfp4_w1.example.json](cluster_flint_fp8-nvfp4_w1.example.json) | Flint (`HawkBearPig/flint-FP8-NVFP4`) as shipped on one Spark: the routed experts in the export's per-projection FP8 / NVFP4 formats, every BF16 matrix the GEMM interface serves resident in its 12-bit form (`"bf12"`), a 524288-token BF16 K/V pool (eight request slots at the model's 262144 context), no draft head (`"mtp": false` — the family has none) | the fp8 K/V row form: `--kv-dtype fp8` |
 | [cluster_flint_fp8-nvfp4_w2.example.json](cluster_flint_fp8-nvfp4_w2.example.json) | the same on two nodes: the heads, experts and MLP slices halved per rank | ditto |
 | [cluster_flint_fp8-nvfp4_w4.example.json](cluster_flint_fp8-nvfp4_w4.example.json) | the same on four nodes | ditto |

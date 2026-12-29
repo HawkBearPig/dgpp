@@ -29,6 +29,7 @@ struct ImageInput {
   // the segment, so later pixels can change its first token's embedding.
   // Hy4.1 encodes each frame independently. A single frame offset tags
   // that frame as video and makes it a separate prefix-cache identity.
+  // Ling encodes one pair per 32-pixel-grid segment.
   int frames = 1;
   std::vector<int64_t> frame_offsets = {};
   // Inkling 2 keeps an image at its own size on a canvas padded right and
@@ -96,8 +97,9 @@ inline constexpr ImageTokens kHy41VideoTokens{120122, 120124, 120123};
 inline void validate_image_pixels(const ImageInput& im, bool allow_video = false) {
   if (!image_grid_supported(im.grid))
     throw std::invalid_argument("unsupported image pixel grid");
+  const bool pair = im.grid == kQwenImageGrid && im.frames == 2;
   if ((!allow_video && im.is_video()) ||
-      (im.frames != 1 && (im.grid != 28 || im.frames < 2 || im.frames > 8 || im.frames % 2)))
+      (im.frames != 1 && !pair && (im.grid != 28 || im.frames < 2 || im.frames > 8 || im.frames % 2)))
     throw std::invalid_argument("unsupported video frame geometry");
   const int64_t g = im.grid;
   if (g == kHy41Patch) {

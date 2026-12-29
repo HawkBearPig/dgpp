@@ -23,6 +23,10 @@ def png(color, width=112, height=112):
 
 
 def image_effort(model):
+    # Ling maps every positive effort to the same enabled switch. A
+    # reasoning block can exhaust the color probe's 256-token budget.
+    if model.get('id') == 'Xylolabs/Ling-3.3-flash-NVFP4':
+        return 'none'
     # Hy4.1 advertises high and no_think. Use the direct answer for
     # visible color checks when the server offers no low effort.
     efforts = model.get('reasoning', {}).get('effort_mapping', {})
@@ -110,6 +114,9 @@ def main():
     if hy41:
         assert end - small > 8192
         assert split - large + small < 8192 < split - small
+    if args.model == 'Xylolabs/Ling-3.3-flash-NVFP4':
+        assert end - small > 2048
+        assert split - large + small < 2048 < split - small
     with ThreadPoolExecutor(max_workers=2) as pool:
         jobs = [pool.submit(run, [red], ['red']), pool.submit(run, [blue], ['blue'])]
         for job in jobs:

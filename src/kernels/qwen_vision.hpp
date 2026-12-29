@@ -13,16 +13,19 @@ namespace dgpp {
 // RGB [H,W,3] -> patches [n, patch_in] with the checkpoint's normalization,
 // in merge-block order. `grid` is pixels per visual token (32), `patch` the
 // tower's patch side (16); patch_in = 3 * temporal(2) * patch * patch. Both
-// temporal frames of a still image are the same pixels.
+// temporal frames of a still image are the same pixels. Video pairs
+// store two consecutive RGB images.
 void qwen_vision_patchify(const uint8_t* rgb, uint16_t* out, int width, int height, int patch,
-                          int grid, cudaStream_t stream);
+                          int grid, cudaStream_t stream, bool clip_normalization = false,
+                          bool video_pair = false);
 
 // Bilinear resample of the learned 48x48 position table. `index` is [n,4]
 // table rows and `weight` [n,4] the tensor-product barycentric weights, both
 // computed on the host from the image grid (models/qwen/vision.hpp) so every
 // rank and every run agree bit for bit.
 void qwen_pos_embed_gather(const uint16_t* table, const int32_t* index, const float* weight,
-                           uint16_t* out, int n, int hidden, cudaStream_t stream);
+                           uint16_t* out, int n, int hidden, cudaStream_t stream,
+                           bool bf16_products = false);
 
 // LayerNorm with affine weight/bias (the tower uses LayerNorm, not RMSNorm).
 void qwen_vision_layernorm(const uint16_t* x, const uint16_t* gamma, const uint16_t* beta,

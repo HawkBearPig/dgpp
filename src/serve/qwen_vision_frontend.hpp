@@ -23,4 +23,13 @@ class QwenVisionFrontend : public VisionFrontend {
                      ImageTokens ids)
       : VisionFrontend(tok, tpl, qwen_vision_spec(ids, *tok)) {}
 };
+
+class LingVisionFrontend final : public VisionFrontend {
+ public:
+  LingVisionFrontend(const text::Tokenizer* tok, const text::ChatTemplate* tpl, ImageTokens ids)
+      : VisionFrontend(tok, tpl, VisionSpec{ids, "<|vision_start|>", "<|image_pad|>", "<|vision_end|>",
+                                            ImagePreprocess{.grid = kQwenImageGrid, .min_tokens = 4,
+                                                            .pad_to_grid = false, .bicubic = Bicubic::Pillow},
+                                            156909, "<|video_pad|>"}) {}
+};
 }  // namespace dgpp::serve

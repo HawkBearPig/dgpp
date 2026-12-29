@@ -30,6 +30,7 @@
 #include "models/hy41/forward.hpp"
 #include "models/glm_dsa/model.hpp"
 #include "models/inkling2/forward.hpp"
+#include "models/ling/forward.hpp"
 #include "models/mimo/forward.hpp"
 #include "models/minimax/forward.hpp"
 #include "models/qwen/model35.hpp"
@@ -492,6 +493,14 @@ DGPP_TEST(shared_prefill_glm_mixed_decoder_rows_are_native) {
             "mixed GLM check releases KV");
   }
 }
+DGPP_TEST(shared_prefill_ling33) {
+  const std::string dir = "ling33_forward_fixture";
+  const auto cfg = ling::Config::read(dir, 1);
+  check<ling::Model>([&](bool, bool) {
+    return std::make_unique<ling::Model>(dir, cfg, 0, nullptr, 256, 3072, 3, 8, false);
+  }, cfg.vocab, 1, true, false, false);
+}
+
 DGPP_TEST(shared_prefill_hy41) {
   const std::string dir = "hy41_forward_fixture";
   const auto cfg = Hy41TextConfig::from_json_file(dir + "/config.json");

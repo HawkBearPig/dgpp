@@ -608,6 +608,7 @@ class PortabilityTest(unittest.TestCase):
             "Xylolabs/GLM-5.4-EXL3-3.0bpw": "glm-5.4_exl3-3.0bpw",
             "tencent/Hy4.1-flash": "hy4.1-flash_bf16",
             "RadixArk/Hy4.1-flash-NVFP4": "hy4.1-flash_nvfp4",
+            "Xylolabs/Ling-3.3-flash-NVFP4": "ling-3.3-flash_nvfp4",
             "HawkBearPig/flint-FP8-NVFP4": "flint_fp8-nvfp4",
             "MiniMaxAI/MiniMax-M3.1-Flash": "minimax-m3.1-flash_nvfp4-mxfp8",
             "mistralai/NemoChonk-Flash-422B-A24B-Preview": "nemochonk-flash-422b-a24b-preview_mxfp4-bf16",
@@ -663,6 +664,14 @@ class PortabilityTest(unittest.TestCase):
                     self.assertEqual(engine["mtp_schedule_min_depth"], 0)
                     self.assertLessEqual(engine["max_concurrency"] * (1 + engine["mtp_depth"]), 32)
                 drafter = bool(engine.get("dflash_model"))
+                ling = cfg["model"] == "Xylolabs/Ling-3.3-flash-NVFP4"
+                if ling:
+                    self.assertEqual(cfg["world_size"], 4)
+                    self.assertEqual(drafter, path.name.endswith("_dspark.example.json"))
+                    if drafter:
+                        self.assertEqual(engine["dflash_model"], "inclusionAI/Ling-3.3-flash-dspark")
+                        self.assertTrue(engine["mtp_schedule"])
+                        self.assertEqual(engine["mtp_schedule_min_depth"], 0)
                 if models.get(cfg["model"], "").startswith("glm-5.4_"):
                     self.assertEqual(engine["max_concurrency"], 8)
                     self.assertGreater(engine["kv_capacity"], 8 * engine["default_max_tokens"])
@@ -675,8 +684,8 @@ class PortabilityTest(unittest.TestCase):
                 if drafter:
                     self.assertFalse(engine["mtp"], "a drafter template replaces MTP, not both")
                     self.assertTrue(engine["decode_graph"], "the drafter's block proposal is recorded in the graph step")
-                elif cfg["model"] in draftless_models:
-                    self.assertFalse(engine.get("mtp", False), "a draftless family's template runs plain")
+                elif ling or cfg["model"] in draftless_models:
+                    self.assertFalse(engine.get("mtp", False), "the plain template disables MTP")
                     self.assertTrue(engine["decode_graph"])
                 else:
                     self.assertTrue(engine["mtp"], "this family's template enables MTP (plain is --no-mtp)")
@@ -703,6 +712,8 @@ class PortabilityTest(unittest.TestCase):
                 resolved = site_env.resolve_config(path, values)
                 self.assertEqual(len(resolved["nodes"]), cfg["world_size"])
                 self.assertEqual(resolved["engine"], engine)
+        self.assertIn("cluster_ling-3.3-flash_nvfp4_w4", seen)
+        self.assertIn("cluster_ling-3.3-flash_nvfp4_w4_dspark", seen)
 
     def cluster(self):
         module = runpy.run_path(str(ROOT / "scripts/dgpp-cluster"))

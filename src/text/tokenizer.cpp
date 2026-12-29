@@ -36,6 +36,12 @@ constexpr const char* kSplitPatternQwen =
 constexpr const char* kSplitPatternQwen2 =
     "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}"
     "| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+";
+// Ling spells the same cuts with possessive quantifiers. The following
+// classes are disjoint and the greedy whitespace run already consumes
+// everything through the last CR or LF.
+constexpr const char* kSplitPatternLing =
+    "'(?i:[sdmt]|ll|ve|re)|[^\\r\\n\\p{L}\\p{N}]?+\\p{L}+|\\p{N}"
+    "| ?[^\\s\\p{L}\\p{N}]++[\\r\\n]*|\\s*[\\r\\n]|\\s+(?!\\S)|\\s+";
 // The Nemotron pattern (Dory1.0-4B's tokenizer, 2026-10-18): no contraction
 // branch, CamelCase letter branches — with U = [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]
 // and L2 = [\p{Ll}\p{Lm}\p{Lo}\p{M}], `P? U* L2+ | P? U+ L2*` (P excludes
@@ -840,7 +846,7 @@ Tokenizer Tokenizer::load(const std::string& path, size_t word_cache_entries) {
     const std::string_view regex = split_regex(0);
     if (regex == kSplitPattern) t.pattern_ = Pattern::Glm;
     else if (regex == kSplitPatternQwen) t.pattern_ = Pattern::Qwen;
-    else if (regex == kSplitPatternQwen2) t.pattern_ = Pattern::Qwen2;
+    else if (regex == kSplitPatternQwen2 || regex == kSplitPatternLing) t.pattern_ = Pattern::Qwen2;
     else if (regex == kSplitPatternNemotron) t.pattern_ = Pattern::Nemotron;
     else if (regex == kSplitPatternMinimax)
       t.pattern_ = Pattern::Minimax;

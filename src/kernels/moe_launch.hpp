@@ -233,6 +233,13 @@ void launch_moe_accum_ordered_f32(float* out, const float* down,
                                   int shared_row0, int tokens, int top_k,
                                   int hidden, cudaStream_t stream, const int64_t* positions = nullptr);
 
+// Eight routed slots, down stride = hidden. Add their BF16-rounded
+// ordered sum to the separate BF16 shared branch in place. Padding
+// keeps the shared value. Both matrix bases require 16-byte alignment.
+void launch_moe_add_routed8(uint16_t* shared, const void* down, bool bf16_down,
+                            const int32_t* slot_row, const int32_t* ids, const float* weights,
+                            int tokens, int hidden, cudaStream_t stream, const int64_t* positions);
+
 // The same chain over bf16 down rows, rounded to bf16 or left in fp32 for a
 // caller that continues the sum. shared_row0 < 0: no shared row (the W4A4
 // grouped chain); otherwise the shared expert's bf16 rows sit at

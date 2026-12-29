@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Compare qwen_vision_check's deterministic RGB fixture with a PyTorch oracle.
 
-Requires torch and numpy, and reads only the checkpoint's model.visual.* BF16
-weights: no text stack is instantiated. The equations are transformers'
+Requires torch and numpy. Reads the checkpoint's model.visual.* BF16 weights
+and, for Ling, its linear_proj.* projector. The equations are transformers'
 Qwen3VL vision tower -- which is what Qwen4ExpForConditionalGeneration ships,
 with an empty deepstack_visual_indexes -- restated here directly, so a shared
 bug with the C++ side is unlikely and an indexing mistake shows up as a large
@@ -40,16 +40,20 @@ GRID = PATCH * MERGE  # 32 pixels per visual token
 
 def load(checkpoint, device):
     cfg = json.loads((checkpoint / "config.json").read_text())
+    ling = cfg.get("model_type") == "bailing_moe_v3_vl"
+    prefixes = ("model.visual.", "linear_proj.") if ling else ("model.visual.",)
+    if ling:
+        cfg["processor"] = json.loads((checkpoint / "preprocessor_config.json").read_text())
     index = json.loads((checkpoint / "model.safetensors.index.json").read_text())["weight_map"]
     weights = {}
-    for shard in sorted({v for k, v in index.items() if k.startswith("model.visual.")}):
+    for shard in sorted({v for k, v in index.items() if k.startswith(prefixes)}):
         path = checkpoint / shard
         with path.open("rb") as f:
             size = struct.unpack("<Q", f.read(8))[0]
             header = json.loads(f.read(size))
         data = np.memmap(path, dtype=np.uint8, mode="c")
         for name, info in header.items():
-            if not name.startswith("model.visual."):
+            if not name.startswith(prefixes):
                 continue
             assert info["dtype"] == "BF16", (name, info["dtype"])
             lo, hi = info["data_offsets"]
@@ -82,24 +86,41 @@ def token_coords(width, height):
     return bh * MERGE + mm // MERGE, bw * MERGE + mm % MERGE
 
 
-def patchify(rgb, width, height, device):
-    """[H,W,3] uint8 -> [4*tokens, 3*2*16*16] with mean = std = 0.5."""
+def patchify(rgb, width, height, device, processor=None):
+    """One or two RGB frames -> [4*tokens, 3*2*16*16] normalized patches."""
     py, px = token_coords(width, height)
     f = np.arange(3 * TEMPORAL * PATCH * PATCH)
     c = f // (TEMPORAL * PATCH * PATCH)
     r = f % (TEMPORAL * PATCH * PATCH)
-    ph, pw = (r // PATCH) % PATCH, r % PATCH  # the frame index picks no pixel
+    ph, pw = (r // PATCH) % PATCH, r % PATCH
     y = py[:, None] * PATCH + ph[None, :]
     x = px[:, None] * PATCH + pw[None, :]
-    host = rgb.cpu().numpy()
-    out = host[y, x, c[None, :]]  # (tokens*4, patch_in)
-    return torch.from_numpy(out.astype(np.float32)).to(device) / 255.0 * 2.0 - 1.0
+    host = rgb.cpu().numpy().reshape(-1, height, width, 3)
+    frame = (r // (PATCH * PATCH)) % len(host)
+    out = host[frame[None, :], y, x, c[None, :]]
+    pixels = torch.from_numpy(out.astype(np.float32)).to(device) / 255.0
+    if processor:
+        mean = torch.tensor(processor["image_mean"], device=device)[c]
+        std = torch.tensor(processor["image_std"], device=device)[c]
+        return (pixels - mean) / std
+    return pixels * 2.0 - 1.0
 
 
-def position_embeddings(weights, width, height, device, dtype):
+def position_embeddings(weights, width, height, device, dtype, bailing=False):
     """The learned 48x48 table bilinearly resampled, in token order."""
     table = weights["pos_embed.weight"].to(dtype)
     py, px = token_coords(width, height)
+    if bailing:
+        h = torch.linspace(0, SIDE - 1, height // PATCH, device=device)[py]
+        w = torch.linspace(0, SIDE - 1, width // PATCH, device=device)[px]
+        hf, wf = h.long(), w.long()
+        hc, wc = (hf + 1).clamp_max(SIDE - 1), (wf + 1).clamp_max(SIDE - 1)
+        dh, dw = h - hf, w - wf
+        w11 = dh * dw
+        w01, w10 = dw - w11, dh - w11
+        coeff = torch.stack([1 - dh - w01, w01, w10, w11]).to(dtype)
+        rows = torch.stack([hf * SIDE + wf, hf * SIDE + wc, hc * SIDE + wf, hc * SIDE + wc])
+        return (table[rows] * coeff.unsqueeze(-1)).sum(dim=0)
     hy = np.linspace(0, SIDE - 1, height // PATCH)[py]
     wx = np.linspace(0, SIDE - 1, width // PATCH)[px]
     hf, wf = np.floor(hy).astype(np.int64), np.floor(wx).astype(np.int64)
@@ -137,7 +158,7 @@ def layernorm(x, weight, bias, eps):
     return F.layer_norm(x, (x.shape[-1],), weight.to(x.dtype), bias.to(x.dtype), eps)
 
 
-def encode(cfg, weights, width, height, device, dtype, trace_dir=None):
+def encode(cfg, weights, width, height, device, dtype, trace_dir=None, rgb=None):
     v = cfg["vision_config"]
     assert v["patch_size"] == PATCH and v["temporal_patch_size"] == TEMPORAL
     assert v["spatial_merge_size"] == MERGE and not v["deepstack_visual_indexes"]
@@ -150,9 +171,10 @@ def encode(cfg, weights, width, height, device, dtype, trace_dir=None):
             return
         (trace_dir / (name + ".f32")).write_bytes(value.detach().float().cpu().numpy().tobytes())
 
-    rgb = fixture(width, height, device)
+    if rgb is None:
+        rgb = fixture(width, height, device)
     dump("fixture_rgb", rgb)
-    x = patchify(rgb, width, height, device).to(dtype)
+    x = patchify(rgb, width, height, device, cfg.get("processor")).to(dtype)
     # nn.Linear/Conv3d include bias before the BF16 output rounding. A
     # separate BF16 matmul followed by addition introduces another rounding.
     def lin(name, inp):
@@ -162,7 +184,7 @@ def encode(cfg, weights, width, height, device, dtype, trace_dir=None):
 
     x = lin("patch_embed.proj", x)
     dump("patch_projection", x)
-    positions = position_embeddings(weights, width, height, device, dtype)
+    positions = position_embeddings(weights, width, height, device, dtype, "processor" in cfg)
     dump("position_embeddings", positions)
     x = x + positions
     dump("patch_embed", x)
@@ -209,6 +231,8 @@ def encode(cfg, weights, width, height, device, dtype, trace_dir=None):
     x = layernorm(x, weights["merger.norm.weight"], weights["merger.norm.bias"], eps)
     dump("merger_norm", x)
     x = x.view(tokens, hidden * MERGE * MERGE)
+    if v.get("disable_merger_proj"):
+        return lin("linear_proj.2", F.gelu(lin("linear_proj.0", x)))
     x = lin("merger.linear_fc1", x)
     x = F.gelu(x)
     return lin("merger.linear_fc2", x)
@@ -224,6 +248,7 @@ def main(argv=None):
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--diagnostic", action="store_true", help="fp32 on CPU")
     ap.add_argument("--trace-dir", type=Path)
+    ap.add_argument("--rgb", type=Path, help="processed RGB image or Ling temporal pair")
     ap.add_argument("--max-rel", type=float, default=0.005)
     ap.add_argument("--min-cosine", type=float, default=0.99998)
     args = ap.parse_args(argv)
@@ -238,13 +263,21 @@ def main(argv=None):
     if args.trace_dir is not None:
         args.trace_dir.mkdir(parents=True, exist_ok=True)
     cfg, weights = load(args.checkpoint, device)
-    want = (args.width // GRID) * (args.height // GRID) * cfg["vision_config"]["out_hidden_size"]
+    output = (cfg["text_config"]["hidden_size"] if "processor" in cfg
+              else cfg["vision_config"]["out_hidden_size"])
+    want = (args.width // GRID) * (args.height // GRID) * output
     native = torch.from_numpy(np.fromfile(args.native, dtype=np.uint16)).view(torch.bfloat16)
     if native.numel() != want:
         ap.error(f"{args.native} holds {native.numel()} values, expected {want}")
-    mine = encode(cfg, weights, args.width, args.height, device, dtype, args.trace_dir)
-    native = native.view(want // cfg["vision_config"]["out_hidden_size"],
-                         cfg["vision_config"]["out_hidden_size"]).to(device=device, dtype=dtype)
+    rgb = None
+    if args.rgb is not None:
+        rgb = torch.from_numpy(np.fromfile(args.rgb, dtype=np.uint8))
+        frame_bytes = args.width * args.height * 3
+        if rgb.numel() != frame_bytes and not ("processor" in cfg and rgb.numel() == frame_bytes * 2):
+            ap.error("RGB fixture size does not match the processed dimensions")
+        rgb = rgb.reshape(-1, args.height, args.width, 3)
+    mine = encode(cfg, weights, args.width, args.height, device, dtype, args.trace_dir, rgb)
+    native = native.view(-1, output).to(device=device, dtype=dtype)
     delta = (mine.float() - native.float()).abs()
     rel = (delta.pow(2).mean().sqrt() / native.float().pow(2).mean().sqrt()).item()
     cos = F.cosine_similarity(mine.float().flatten(), native.float().flatten(), dim=0).item()

@@ -714,6 +714,23 @@ target_include_directories(dgpp_models_qwen_loader PUBLIC ${CMAKE_CURRENT_SOURCE
 target_link_libraries(dgpp_models_qwen_loader PUBLIC dgpp_models_qwen dgpp_loaders dgpp_kernels CUDA::cudart dgpp_device_ranges dgpp_models_dflash2)
 dgpp_set_common(dgpp_models_qwen_loader)
 
+add_library(dgpp_models_ling_vision STATIC src/models/ling/vision.cpp)
+target_link_libraries(dgpp_models_ling_vision PUBLIC dgpp_models_qwen_loader)
+dgpp_set_common(dgpp_models_ling_vision)
+
+add_library(dgpp_models_ling_loader STATIC src/models/ling/loader.cpp)
+target_link_libraries(dgpp_models_ling_loader PUBLIC dgpp_loaders)
+dgpp_set_common(dgpp_models_ling_loader)
+
+add_library(dgpp_models_ling STATIC
+  src/models/ling/attention.cu
+  src/models/ling/dspark.cpp
+  src/models/ling/dspark_kernels.cu
+  src/models/ling/forward.cpp)
+target_link_libraries(dgpp_models_ling PUBLIC dgpp_models_ling_loader dgpp_models_ling_vision dgpp_models_dflash2
+                     dgpp_models_kda dgpp_models_moe dgpp_kernels CUDA::cudart)
+dgpp_set_common(dgpp_models_ling)
+
 add_library(dgpp_models_qwen_layers STATIC
   src/models/qwen/moe_reference.cpp
   src/models/qwen/layers.cpp
@@ -1121,7 +1138,7 @@ if(DGPP_ENABLE_IBV)
   add_executable(dgpp_serve_app apps/dgpp_serve.cpp)
   target_link_libraries(dgpp_serve_app PRIVATE dgpp_models_glm_loader dgpp_models_qwen_layers dgpp_models_glm4_layers dgpp_models_glm_dsa_layers
                                              dgpp_models_dsv41_layers dgpp_models_dsv4_layers dgpp_models_mimo_layers
-                                             dgpp_models_dory_layers dgpp_models_nemochonk
+                                             dgpp_models_dory_layers dgpp_models_nemochonk dgpp_models_ling
                                              dgpp_models_flint_layers dgpp_models_hy41_layers dgpp_models_ergo_layers dgpp_models_minimax_layers
                                              dgpp_models_inkling2_layers
                                              dgpp_models_glimmer
@@ -1505,6 +1522,18 @@ target_link_libraries(hy41_prompt_test PRIVATE dgpp_serve dgpp_text Threads::Thr
 dgpp_set_common(hy41_prompt_test)
 add_test(NAME hy41_prompt_test COMMAND hy41_prompt_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/hy41_prompt_goldens.jsonl)
 set_tests_properties(hy41_prompt_test PROPERTIES SKIP_RETURN_CODE 2)
+
+add_executable(ling33_loader_test tests/host/ling33_loader_test.cpp)
+target_include_directories(ling33_loader_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
+target_link_libraries(ling33_loader_test PRIVATE dgpp_models_ling_loader)
+dgpp_set_common(ling33_loader_test)
+add_test(NAME ling33_loader_test COMMAND ling33_loader_test)
+
+add_executable(ling33_prompt_test tests/host/ling33_prompt_test.cpp)
+target_link_libraries(ling33_prompt_test PRIVATE dgpp_serve dgpp_text Threads::Threads)
+dgpp_set_common(ling33_prompt_test)
+add_test(NAME ling33_prompt_test COMMAND ling33_prompt_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/ling33_prompt_goldens.jsonl)
+set_tests_properties(ling33_prompt_test PROPERTIES SKIP_RETURN_CODE 2)
 
 add_executable(nemochonk_test tests/host/nemochonk_test.cpp)
 target_link_libraries(nemochonk_test PRIVATE dgpp_models_nemochonk dgpp_serve dgpp_text Threads::Threads)
@@ -2465,6 +2494,26 @@ set_tests_properties(hy41_nvfp4_reference PROPERTIES FIXTURES_SETUP hy41_nvfp4_n
 add_test(NAME hy41_nvfp4_stages COMMAND ${DSV41_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/hy41_reference.py ${HY41_NVFP4_FIXTURE} --check-stages)
 set_tests_properties(hy41_nvfp4_stages PROPERTIES FIXTURES_REQUIRED hy41_nvfp4_native)
 
+
+add_executable(ling33_kernels_test tests/cuda/ling33_kernels_test.cpp)
+target_link_libraries(ling33_kernels_test PRIVATE dgpp_models_ling dgpp_models_shared CUDA::cudart Threads::Threads)
+dgpp_set_common(ling33_kernels_test)
+add_test(NAME ling33_kernels_test COMMAND ling33_kernels_test)
+set_tests_properties(ling33_kernels_test PROPERTIES LABELS gpu RUN_SERIAL TRUE)
+
+add_executable(ling33_forward_test tests/cuda/ling33_forward_test.cpp)
+target_link_libraries(ling33_forward_test PRIVATE dgpp_models_ling dgpp_models_shared CUDA::cudart Threads::Threads)
+dgpp_set_common(ling33_forward_test)
+set(LING33_FIXTURE ${CMAKE_CURRENT_BINARY_DIR}/ling33_forward_fixture)
+add_test(NAME ling33_forward_fixture COMMAND ling33_forward_test --write-fixture ${LING33_FIXTURE})
+add_test(NAME ling33_forward_smoke COMMAND ling33_forward_test --smoke ${LING33_FIXTURE})
+add_test(NAME ling33_forward_graph COMMAND ling33_forward_test --graph ${LING33_FIXTURE})
+add_test(NAME ling33_forward_reference
+  COMMAND ${DSV41_PYTHON} ${CMAKE_CURRENT_SOURCE_DIR}/tools/ling33_reference.py
+          --checkpoint-dir ${LING33_FIXTURE} --binary $<TARGET_FILE:ling33_forward_test>)
+set_tests_properties(ling33_forward_fixture PROPERTIES FIXTURES_SETUP ling33_checkpoint)
+set_tests_properties(ling33_forward_smoke ling33_forward_graph ling33_forward_reference
+  PROPERTIES FIXTURES_REQUIRED ling33_checkpoint LABELS gpu RUN_SERIAL TRUE)
 
 add_executable(flint_forward_test tests/cuda/flint_forward_test.cpp)
 target_include_directories(flint_forward_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda)
@@ -3837,7 +3886,9 @@ foreach(_test IN LISTS DGPP_ALL_TESTS)
 endforeach()
 set_tests_properties(hy41_binding_test PROPERTIES LABELS "host")
 set_tests_properties(hy41_forward_fixture hy41_forward_generate hy41_nvfp4_fixture hy41_nvfp4_generate PROPERTIES LABELS "fixture")
-set_tests_properties(hy41_prompt_test PROPERTIES LABELS "host;checkpoint")
+set_tests_properties(hy41_prompt_test ling33_prompt_test PROPERTIES LABELS "host;checkpoint")
+set_tests_properties(ling33_forward_fixture PROPERTIES LABELS "fixture")
+set_tests_properties(ling33_loader_test PROPERTIES LABELS "host")
 set_tests_properties(nemochonk_nano_forward_test PROPERTIES LABELS "gpu;checkpoint")
 set_tests_properties(nemochonk_layout_test kernel_sweep_test tokenizer_patterns_test word_cache_test bpe_test unit unit_tests http_server_test nvme_cache_test cache_storage_test serve_test serve_test_wake fabric_serve_test fabric_serve_test_wake scheduler_test shutdown_watchdog_test engine_watchdog_test
   qwen_yarn_fixture_test qwen_w4a4_plan_default qwen_w4a4_plan_mode_0 qwen_w4a4_plan_mode_1
@@ -3889,7 +3940,7 @@ target_link_libraries(glm_vision_check PRIVATE dgpp_models_glm_loader CUDA::cuda
 dgpp_set_common(glm_vision_check)
 
 add_executable(qwen_vision_check apps/qwen_vision_check.cpp)
-target_link_libraries(qwen_vision_check PRIVATE dgpp_models_qwen_loader CUDA::cudart)
+target_link_libraries(qwen_vision_check PRIVATE dgpp_models_ling_vision CUDA::cudart)
 dgpp_set_common(qwen_vision_check)
 
 add_executable(minimax_vision_check apps/minimax_vision_check.cpp)
@@ -3992,7 +4043,7 @@ set_tests_properties(mimo_native_mtp_test PROPERTIES LABELS "gpu" RUN_SERIAL TRU
 
 # Shared request lifetime and mixed execution across model architectures.
 add_executable(shared_prefill_test tests/cuda/shared_prefill_test.cpp tests/cuda/glm_tp_fixture.cpp)
-target_link_libraries(shared_prefill_test PRIVATE dgpp_models_hy41_layers dgpp_models_glimmer dgpp_models_glm_loader dgpp_models_glm4_layers
+target_link_libraries(shared_prefill_test PRIVATE dgpp_models_ling dgpp_models_hy41_layers dgpp_models_glimmer dgpp_models_glm_loader dgpp_models_glm4_layers
   dgpp_models_glm_dsa_layers dgpp_models_mimo_layers dgpp_models_qwen_layers
   dgpp_models_dsv4_layers dgpp_models_dsv41_layers dgpp_text CUDA::cudart Threads::Threads)
 dgpp_set_common(shared_prefill_test)
@@ -4050,7 +4101,7 @@ add_test(NAME minimax_scoring_probe COMMAND ${Python3_EXECUTABLE}
   ${CMAKE_CURRENT_SOURCE_DIR}/tests/cuda/minimax_scoring_probe.py
   --app $<TARGET_FILE:minimax_forward_check> --checkpoint-dir ${CMAKE_BINARY_DIR}/minimax_fixture)
 set_tests_properties(minimax_scoring_probe PROPERTIES FIXTURES_REQUIRED minimax_fixture LABELS "cuda")
-set_tests_properties(shared_prefill_test PROPERTIES FIXTURES_REQUIRED "minimax_fixture;glimmer_fixture;hy41_fixture")
+set_tests_properties(shared_prefill_test PROPERTIES FIXTURES_REQUIRED "minimax_fixture;glimmer_fixture;hy41_fixture;ling33_checkpoint")
 add_test(NAME minimax_forward_smoke COMMAND minimax_test --checkpoint-dir ${CMAKE_BINARY_DIR}/minimax_fixture --dump ${CMAKE_BINARY_DIR}/minimax_oracle)
 set_tests_properties(minimax_forward_smoke PROPERTIES FIXTURES_REQUIRED minimax_fixture FIXTURES_SETUP minimax_output LABELS "cuda")
 add_test(NAME minimax_native_forward_smoke COMMAND minimax_test --checkpoint-dir ${CMAKE_BINARY_DIR}/minimax_fixture

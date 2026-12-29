@@ -30,6 +30,10 @@ VisionFrontend::VisionFrontend(const dgpp::text::Tokenizer* tok,
     single("<｜hy_video▁start:opensource｜>", kHy41VideoTokens.start, "the video start marker");
     single("<｜hy_video▁end:opensource｜>", kHy41VideoTokens.end, "the video end marker");
   }
+  if (spec_.preprocess.grid == kQwenImageGrid && spec_.video_id >= 0) {
+    single("<|video_start|>", 157160, "the video start marker");
+    single("<|video_end|>", 157161, "the video end marker");
+  }
   if (spec_.video_id >= 0) single(spec_.video_text, spec_.video_id, "the video pad token");
 }
 bool VisionFrontend::supports_video() const {
@@ -100,6 +104,7 @@ ModelFrontend::ChatInput VisionFrontend::prepare_glimmer(const minijson::Value& 
 ModelFrontend::ChatInput VisionFrontend::prepare_chat(const minijson::Value& globals) const {
   if (spec_.preprocess.glimmer) return prepare_glimmer(globals);
   const bool hy41 = spec_.preprocess.grid == kHy41Patch;
+  const bool ling = spec_.preprocess.grid == kQwenImageGrid && spec_.video_id >= 0;
   using V = minijson::Value;
   ChatInput out;
   std::vector<V> messages;
@@ -129,12 +134,13 @@ ModelFrontend::ChatInput VisionFrontend::prepare_chat(const minijson::Value& glo
         if (video && !supports_video())
           throw ImageInputError("this model or build does not support video inputs", where);
         VideoInput media;
-        if (video)
-          media = prepare_video(part.at(field), where, kMaxRequestImageBytes - image_bytes,
-                                hy41 ? VideoProcessor::Hy41 : VideoProcessor::MiniMax);
-        else
+        if (video) {
+          const auto processor = hy41 ? VideoProcessor::Hy41 : ling ? VideoProcessor::Ling : VideoProcessor::MiniMax;
+          media = prepare_video(part.at(field), where, kMaxRequestImageBytes - image_bytes, processor);
+        } else
           media.segments.push_back(prepare_image(part.at(field), where, spec_.preprocess));
         std::string placeholder;
+        if (video && ling) placeholder = "<|video_start|>";
         size_t timestamp = 0;
         for (auto& image : media.segments) {
           if (image.rgb.size() > kMaxRequestImageBytes - image_bytes)
@@ -148,8 +154,8 @@ ModelFrontend::ChatInput VisionFrontend::prepare_chat(const minijson::Value& glo
             if (video) {
               std::ostringstream time;
               time.imbue(std::locale::classic());
-              time << "]<]" << std::fixed << std::setprecision(1)
-                   << media.timestamps.at(timestamp++) << " seconds[>[";
+              time << (ling ? "<" : "]<]") << std::fixed << std::setprecision(1)
+                   << media.timestamps.at(timestamp++) << (ling ? " seconds>" : " seconds[>[");
               placeholder += time.str();
             }
             placeholder += spec_.start_text;
@@ -159,6 +165,7 @@ ModelFrontend::ChatInput VisionFrontend::prepare_chat(const minijson::Value& glo
           }
           out.images.push_back(std::move(image));
         }
+        if (video && ling) placeholder += "<|video_end|>";
         if (hy41) {
           // One typed part per clip preserves Jinja's numbering and role
           // checks. All of its frames expand inside the same delimiters.

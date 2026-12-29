@@ -820,6 +820,113 @@ void recurrent_launch(const char* who, const void* qkv, const void* g_raw,
   }
 }
 
+// Ling prefill. The 128 value rows of one head use the same normalized
+// queries, keys, decay and beta. Form those once, keeping the exact
+// 16-lane sums and FP32 rounding of kda_recurrent_kernel. A bounded tile
+// lets the rows reuse these values in L2 and fits in the idle GEMM scratch.
+constexpr int kPrefillHeads = 16, kPrefillDim = 128, kPrefillTile = 256;
+constexpr int kPrefillWidth = kPrefillHeads * kPrefillDim;
+constexpr int kPrepared = 3 * kPrefillDim;
+constexpr int kSlice = kPrefillDim / kRecurrentLanes;
+static_assert(kSlice == 8);
+
+__device__ __forceinline__ float prefill_sum(float x) {
+#pragma unroll
+  for (int mask = 1; mask < kRecurrentLanes; mask <<= 1)
+    x += __shfl_xor_sync(0xffffffff, x, mask);
+  return x;
+}
+
+__global__ void kda_prepare_prefill_kernel(
+    const uint16_t* __restrict__ qkv, const uint16_t* __restrict__ g_raw,
+    const uint16_t* __restrict__ beta_raw, int64_t beta_stride,
+    const float* __restrict__ a_log, const float* __restrict__ dt_bias,
+    float* __restrict__ prepared, int tokens, float lower_bound, float scale) {
+  dgpp_pdl_wait();
+  const int i = (blockIdx.x * blockDim.x + threadIdx.x) / kRecurrentLanes;
+  const int t = i / kPrefillHeads, h = i % kPrefillHeads;
+  const int lane = threadIdx.x % kRecurrentLanes;
+  const int col = h * kPrefillDim + lane * kSlice;
+  const auto* x = qkv + t * 3 * kPrefillWidth + col;
+  float q[kSlice], k[kSlice], decay[kSlice], qs = 0.f, ks = 0.f;
+  const float a = expf(a_log[h]);
+#pragma unroll
+  for (int j = 0; j < kSlice; ++j) {
+    q[j] = bf16_bits_to_float(x[j]);
+    k[j] = bf16_bits_to_float(x[kPrefillWidth + j]);
+    qs = fmaf(q[j], q[j], qs);
+    ks = fmaf(k[j], k[j], ks);
+    const float g = bf16_bits_to_float(g_raw[t * kPrefillWidth + col + j]) + dt_bias[col + j];
+    decay[j] = expf(lower_bound / (1.f + expf(-(a * g))));
+  }
+  const float qn = 1.f / sqrtf(prefill_sum(qs) + 1.e-6f);
+  const float kn = 1.f / sqrtf(prefill_sum(ks) + 1.e-6f);
+  // Two consecutive banks of float4 per vector. Adjacent lanes read
+  // adjacent vectors while still summing their original eight columns.
+  float* dst = prepared + i * kPrepared + lane * 4;
+#pragma unroll
+  for (int j = 0; j < kSlice; ++j) {
+    const int at = (j / 4) * (kPrefillDim / 2) + j % 4;
+    dst[at] = q[j] * qn * scale;
+    dst[kPrefillDim + at] = k[j] * kn;
+    dst[2 * kPrefillDim + at] = decay[j];
+  }
+  if (lane == 0)
+    prepared[tokens * kPrefillHeads * kPrepared + i] =
+        1.f / (1.f + expf(-bf16_bits_to_float(beta_raw[t * beta_stride + h])));
+}
+
+__device__ __forceinline__ void load_prepared(const float* src, float (&x)[kSlice]) {
+#pragma unroll
+  for (int j = 0; j < kSlice; j += 4) {
+    const float4 v = *reinterpret_cast<const float4*>(src + (j / 4) * (kPrefillDim / 2));
+    x[j] = v.x;
+    x[j + 1] = v.y;
+    x[j + 2] = v.z;
+    x[j + 3] = v.w;
+  }
+}
+
+__global__ void kda_prefill_kernel(const float* __restrict__ prepared,
+                                   const uint16_t* __restrict__ qkv,
+                                   float* __restrict__ state, uint16_t* __restrict__ out,
+                                   int tokens) {
+  dgpp_pdl_wait();
+  const int h = blockIdx.y;
+  const int lane = threadIdx.x % kRecurrentLanes;
+  const int v = h * kPrefillDim + blockIdx.x * kRecurrentRows + threadIdx.x / kRecurrentLanes;
+  float* st = state + v * kPrefillDim + lane * kSlice;
+  float s[kSlice];
+  load_f32_slice<kSlice, true>(st, s);
+#pragma unroll 4
+  for (int t = 0; t < tokens; ++t) {
+    const int i = t * kPrefillHeads + h;
+    const float* src = prepared + i * kPrepared + lane * 4;
+    float q[kSlice], k[kSlice], decay[kSlice];
+    load_prepared(src, q);
+    load_prepared(src + kPrefillDim, k);
+    load_prepared(src + 2 * kPrefillDim, decay);
+    const float beta = prepared[tokens * kPrefillHeads * kPrepared + i];
+    const float vin = bf16_bits_to_float(qkv[(3 * t + 2) * kPrefillWidth + v]);
+    float u = 0.f;
+#pragma unroll
+    for (int j = 0; j < kSlice; ++j) {
+      s[j] *= decay[j];
+      u = fmaf(s[j], k[j], u);
+    }
+    u = (vin - prefill_sum(u)) * beta;
+    float o = 0.f;
+#pragma unroll
+    for (int j = 0; j < kSlice; ++j) {
+      s[j] = fmaf(u, k[j], s[j]);
+      o = fmaf(s[j], q[j], o);
+    }
+    o = prefill_sum(o);
+    if (lane == 0) out[t * kPrefillWidth + v] = float_to_bf16_bits(o);
+  }
+  store_f32_slice<kSlice, true>(st, s);
+}
+
 }  // namespace
 
 void kda_recurrent_fwd(const void* qkv, const void* g_raw, const void* beta_raw,
@@ -827,7 +934,32 @@ void kda_recurrent_fwd(const void* qkv, const void* g_raw, const void* beta_raw,
                        const float* dt_bias, float* state, void* out,
                        int tokens, int heads, int k_dim, int v_dim,
                        float lower_bound, float scale, cudaStream_t stream,
-                       const KdaStateSnapshots& snap) {
+                       const KdaStateSnapshots& snap, void* workspace,
+                       size_t workspace_bytes) {
+  constexpr size_t scratch_bytes =
+      kPrefillTile * kPrefillHeads * (kPrepared + 1) * sizeof(float);
+  if (workspace && workspace_bytes >= scratch_bytes && !snap.states && tokens >= 16 &&
+      heads == kPrefillHeads && k_dim == kPrefillDim && v_dim == kPrefillDim &&
+      beta_row_stride >= heads && (reinterpret_cast<uintptr_t>(workspace) & 15u) == 0 &&
+      (reinterpret_cast<uintptr_t>(state) & 15u) == 0) {
+    auto* prepared = static_cast<float*>(workspace);
+    const dim3 grid(kPrefillDim / kRecurrentRows, kPrefillHeads);
+    for (int first = 0; first < tokens;) {
+      const int n = std::min(kPrefillTile, tokens - first);
+      const auto base = size_t(first) * kPrefillWidth;
+      const auto* x = static_cast<const uint16_t*>(qkv) + 3 * base;
+      kda_prepare_prefill_kernel<<<n * kPrefillHeads / kRecurrentRows, kRecurrentBlock, 0, stream>>>(
+          x, static_cast<const uint16_t*>(g_raw) + base,
+          static_cast<const uint16_t*>(beta_raw) + first * beta_row_stride, beta_row_stride,
+          a_log, dt_bias, prepared, n, lower_bound, scale);
+      DGPP_CUDA_OK(cudaGetLastError());
+      kda_prefill_kernel<<<grid, kRecurrentBlock, 0, stream>>>(
+          prepared, x, state, static_cast<uint16_t*>(out) + base, n);
+      DGPP_CUDA_OK(cudaGetLastError());
+      first += n;
+    }
+    return;
+  }
   recurrent_launch<false>("kda recurrent", qkv, g_raw,
                           static_cast<int64_t>(heads) * k_dim, beta_raw,
                           beta_row_stride, a_log, dt_bias, state, 0, out,

@@ -3,6 +3,12 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
+## Unreleased
+
+- Serve [Ling 3.3 Flash NVFP4](docs/model_cards/Ling-3.3-flash.md) on four
+  Sparks with native packed experts, optional DSpark decoding, reasoning,
+  tool calls, images and video.
+
 ## v0.4.18 — 2026-12-28
 
 - Serve [GLM-5.4 EXL3](docs/glm54.md) on four Sparks with separate attention histories for both loop visits and FP32 loop gates and blending.

@@ -227,6 +227,7 @@ MoePairKernel select_moe_fp4_pairs(int tokens, int routed, int hidden, int inter
     if (routed == 6) return &launch_pairs<7, false, Flash>;
   }
   if (group == kFp4Group && hidden == 4096 && routed == 8) {
+    if (inter == 320) return &launch_pairs<9, false, PairShape<4096, 320, kFp4Group>>;
     if (inter == 512) return &launch_pairs<9, true, PairShape<4096, 512, kFp4Group>>;
     if (inter == 1024) {
       using Wide = PairShape<4096, 1024, kFp4Group>;

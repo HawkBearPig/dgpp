@@ -48,6 +48,10 @@ struct QwenVisionConfig {
   static constexpr size_t kWeightAlignment = 256;
 
   int depth = 27, hidden = 1152, heads = 16, intermediate = 4304, output = 2560;
+  // Bailing keeps the tower's merger norm but moves both linears to
+  // linear_proj, with an intermediate width equal to the text width.
+  bool bailing = false;
+  int projector_width() const { return bailing ? output : merged(); }
   int num_position_embeddings = 2304;
   float eps = kLayerNormEps;
   double rope_theta = kRopeTheta;
@@ -148,12 +152,12 @@ struct QwenVisionConfig {
   }
 
   size_t weight_bytes() const {
-    const size_t h = hidden, i = intermediate, o = output, m = merged();
+    const size_t h = hidden, i = intermediate, o = output, m = merged(), p = projector_width();
     return 2 * (h * static_cast<size_t>(patch_in()) + h +
                 static_cast<size_t>(num_position_embeddings) * h +
                 static_cast<size_t>(depth) * (4 * h * h + 2 * h * i + 9 * h + i) +
-                // merger norm (2 x h), fc1 [m, m] + [m], fc2 [o, m] + [o]
-                2 * h + m * m + m + o * m + o);
+                // merger norm (2 x h), fc1 [p, m] + [p], fc2 [o, p] + [o]
+                2 * h + p * m + p + o * p + o);
   }
 
   struct WeightUpload {
@@ -177,12 +181,13 @@ struct QwenVisionConfig {
     return static_cast<size_t>(heads) * kQueryTile * patches * sizeof(float);
   }
 
+  size_t rgb_bytes() const { return pixels_for(kGrid) * 3 * (bailing ? kTemporal : 1); }
   size_t workspace_bytes() const {
     const size_t n = static_cast<size_t>(kMaxImageTokens) * patches_per_token(), h = hidden;
     const size_t rows = n * h, tok = kMaxImageTokens, hd = head_dim(), o = output;
     // One term per buffer the encoder reserves at startup (models/qwen/
     // vision.cpp), so the pre-flight plan cannot understate the sum.
-    return pixels_for(kGrid) * 3 +                          // rgb
+    return rgb_bytes() +                                    // one image or video pair
            n * static_cast<size_t>(patch_in()) * 2 +        // patchified input
            3 * rows * 2 +                                  // residual, norm, projected
            4 * rows * 2 +                                  // q, k, v, attention out
@@ -191,7 +196,7 @@ struct QwenVisionConfig {
            n * n * 2 +                                     // probabilities
            n * hd * 2 * 4 +                                // rope cos | sin
            n * 4 * (sizeof(int32_t) + sizeof(float)) +     // position gather plan
-           tok * static_cast<size_t>(merged()) * 2 +       // merged rows
+           tok * static_cast<size_t>(projector_width()) * 2 +  // projected rows
            static_cast<size_t>(kWindowTokens + tok) * o * 2 +  // staged window
            n * static_cast<size_t>(intermediate) * 2 +     // MLP hidden
            tok * o * 2 +                                   // one image's rows

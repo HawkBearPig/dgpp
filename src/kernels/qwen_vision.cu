@@ -26,7 +26,7 @@ __device__ inline uint16_t normalize(uint8_t byte) {
 // (token%4)/2, token%2. Both temporal frames of a still image are the same
 // pixels, so the frame index selects the same byte.
 __global__ void patchify(const uint8_t* rgb, uint16_t* out, int width, int patch, int grid, int in,
-                         int64_t total) {
+                         int64_t total, bool clip_normalization, int frame_stride) {
   dgpp_pdl_wait();
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= total) return;
@@ -42,15 +42,22 @@ __global__ void patchify(const uint8_t* rgb, uint16_t* out, int width, int patch
   const int wb = width / grid;
   const int y = (block / wb) * grid + iy * patch + ph;
   const int x = (block % wb) * grid + ix * patch + pw;
-  out[i] = normalize(rgb[(static_cast<int64_t>(y) * width + x) * 3 + c]);
+  const auto frame = r / (patch * patch);
+  const auto byte = rgb[(static_cast<int64_t>(y) * width + x) * 3 + c + frame * frame_stride];
+  if (clip_normalization) {
+    constexpr float mean[] = {0.48145466f, 0.4578275f, 0.40821073f};
+    constexpr float stddev[] = {0.26862954f, 0.26130258f, 0.27577711f};
+    out[i] = fb((byte / 255.0f - mean[c]) / stddev[c]);
+  } else {
+    out[i] = normalize(byte);
+  }
 }
 
 // The bilinear resample of the learned position table: four table rows per
 // output row, weighted by the tensor product of the two axis fractions.
-// Accumulating in fp32 and rounding once is one rounding better than the
-// reference's bf16 products.
+// Bailing rounds both the weights and each product before the reduction.
 __global__ void pos_embed_gather(const uint16_t* table, const int32_t* index, const float* weight,
-                                 uint16_t* out, int hidden, int64_t total) {
+                                 uint16_t* out, int hidden, int64_t total, bool bf16_products) {
   dgpp_pdl_wait();
   const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= total) return;
@@ -58,9 +65,12 @@ __global__ void pos_embed_gather(const uint16_t* table, const int32_t* index, co
   const int e = static_cast<int>(i % hidden);
   float sum = 0.0f;
 #pragma unroll
-  for (int k = 0; k < 4; ++k)
-    sum = __fadd_rn(sum, __fmul_rn(weight[t * 4 + k],
-                                 bf(table[static_cast<int64_t>(index[t * 4 + k]) * hidden + e])));
+  for (int k = 0; k < 4; ++k) {
+    const float w = weight[t * 4 + k];
+    const float v = bf(table[static_cast<int64_t>(index[t * 4 + k]) * hidden + e]);
+    const float product = __fmul_rn(bf16_products ? bf(fb(w)) : w, v);
+    sum = __fadd_rn(sum, bf16_products ? bf(fb(product)) : product);
+  }
   out[i] = fb(sum);
 }
 
@@ -282,18 +292,19 @@ unsigned grid_for(int64_t total) {
 }  // namespace
 
 void qwen_vision_patchify(const uint8_t* rgb, uint16_t* out, int width, int height, int patch,
-                          int grid, cudaStream_t stream) {
+                          int grid, cudaStream_t stream, bool clip_normalization, bool video_pair) {
   const int64_t n = static_cast<int64_t>(width / grid) * (height / grid) * 4;
   const int in = 3 * kTemporal * patch * patch;
   const int64_t total = n * in;
-  patchify<<<grid_for(total), B, 0, stream>>>(rgb, out, width, patch, grid, in, total);
+  patchify<<<grid_for(total), B, 0, stream>>>(rgb, out, width, patch, grid, in, total,
+                                             clip_normalization, video_pair ? width * height * 3 : 0);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
 void qwen_pos_embed_gather(const uint16_t* table, const int32_t* index, const float* weight,
-                           uint16_t* out, int n, int hidden, cudaStream_t stream) {
+                           uint16_t* out, int n, int hidden, cudaStream_t stream, bool bf16_products) {
   const int64_t total = static_cast<int64_t>(n) * hidden;
-  pos_embed_gather<<<grid_for(total), B, 0, stream>>>(table, index, weight, out, hidden, total);
+  pos_embed_gather<<<grid_for(total), B, 0, stream>>>(table, index, weight, out, hidden, total, bf16_products);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 

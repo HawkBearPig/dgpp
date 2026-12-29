@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MiniMax and Hy4.1 video task, cache and plain/speculative checks on an idle world.
+"""MiniMax, Hy4.1 and Ling video task, cache and decoding checks on an idle world.
 
 Requires FFmpeg with libx264rgb/libvpx-vp9 to generate lossless clips. Server
 decoding itself uses native libraries. Output is a diagnostic artifact, not a
@@ -31,9 +31,9 @@ def encode_clip(pixels, width, height, container, source_fps):
     return f'data:video/{container};base64,' + base64.b64encode(result.stdout).decode()
 
 
-def clip(colors, width=112, height=112, container='mp4'):
-    pixels = b''.join(bytes(color) * width * height for color in colors)
-    url = encode_clip(pixels, width, height, container, 1)
+def clip(colors, width=112, height=112, container='mp4', source_fps=1):
+    pixels = b''.join(bytes(color) * width * height * source_fps for color in colors)
+    url = encode_clip(pixels, width, height, container, source_fps)
     return {'type': 'video_url', 'video_url': {'url': url, 'fps': 1}}
 
 
@@ -74,14 +74,16 @@ def main():
         model = json.load(response)['data'][0]
     assert 'video' in model.get('input_modalities', []), model
     hy41 = model['id'] in ('tencent/Hy4.1-flash', 'RadixArk/Hy4.1-flash-NVFP4')
+    ling = model['id'] == 'Xylolabs/Ling-3.3-flash-NVFP4'
     if args.clip_limits and not hy41:
         parser.error('--clip-limits requires a Hy4.1 deployment')
     effort = image_effort(model)
     red, blue, green = (255, 0, 0), (0, 0, 255), (0, 255, 0)
     solid_red, solid_blue = clip([red] * 4), clip([blue] * 4)
     red_blue, blue_red = clip([red] * 4 + [blue] * 4), clip([blue] * 6 + [red] * 4)
-    large_blue = clip([red] * 4 + [blue] * 4, 896, 672)
-    large_green = clip([red] * 4 + [green] * 4, 896, 672)
+    large = (1024, 1024) if ling else (896, 672)
+    large_blue = clip([red] * 4 + [blue] * 4, *large)
+    large_green = clip([red] * 4 + [green] * 4, *large)
     still_green = {'type': 'image_url', 'image_url': {
         'url': 'data:image/png;base64,' + base64.b64encode(png(green)).decode()}}
     color = 'What is the dominant color throughout the video? Answer only its color name.'
@@ -95,7 +97,11 @@ def main():
         ('large-chunk-crossing', [text('Context. ' * (2100 if hy41 else 260)), large_blue, text(order)], ['red', 'blue']),
         ('mixed-image-video', [still_green, red_blue, text('Name the color of the still image, then the last video frame. Answer only the two color names.')], ['green', 'blue']),
         ('webm', [clip([blue] * 4, container='webm'), text(color)], ['blue']),
-        ('odd-final-frame', [clip([red] * 2 + [blue] * 2 + [green]), text(last)], ['green']),
+        # Ling caps samples at the largest even count in the source. The
+        # same five seconds at 2 fps allow five 1 fps samples and a padded
+        # green pair. A five-frame source yields four samples instead.
+        ('odd-final-frame', [clip([red] * 2 + [blue] * 2 + [green], source_fps=2 if ling else 1),
+                             text(last)], ['green']),
     ]
     if hy41:
         one = clip([green])
@@ -158,6 +164,9 @@ def main():
             # Eight 896x672 frames each use 21 rows of 28 cells plus a newline.
             tokens = result['response']['usage']['prompt_tokens']
             assert tokens - 8 * 21 * 29 < 8192 < tokens - 64, tokens
+        if ling and name == 'large-chunk-crossing':
+            tokens = result['response']['usage']['prompt_tokens']
+            assert tokens - 4 * 32 * 32 < 2048 < tokens - 64, tokens
         return name, result
 
     with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
@@ -194,8 +203,13 @@ def main():
 
     cache_results = {}
     if not args.skip_cache:
+        # The scheduler retains one body snapshot a full chunk before
+        # the last complete chunk. At 8–10K tokens on Ling, put that
+        # 6,144-token cut inside the second unchanged red pair.
+        parts = ([text('Context. ' * 2150), large_blue, text(last)] if ling else
+                 [large_blue, text('Context. ' * 3000), text(last)])
         messages = [{'role': 'system', 'content': 'Video cache regression ' + uuid.uuid4().hex},
-                    {'role': 'user', 'content': [large_blue, text('Context. ' * 3000), text(last)]}]
+                    {'role': 'user', 'content': parts}]
         for name, cache in [('cold', True), ('warm', True), ('disabled', False)]:
             result = request(messages, cache=cache)
             answer(result, ['blue'])
@@ -205,13 +219,16 @@ def main():
         assert cached(warm) > .95 * warm['response']['usage']['prompt_tokens']
         assert cached(disabled) == 0 and answer(warm, ['blue']) == answer(disabled, ['blue'])
         changed = json.loads(json.dumps(messages))
-        changed[1]['content'][0] = large_green
+        changed[1]['content'][1 if ling else 0] = large_green
         future = request(changed, cache=True)
         answer(future, ['green'])
         if hy41:
             # Independent frame attention allows the four unchanged frames
             # and the short system prompt to survive, up to the first change.
             assert 4 * 21 * 29 <= cached(future) <= 4 * 21 * 29 + 128, future['response']['usage']
+        elif ling:
+            assert 8192 <= cold['response']['usage']['prompt_tokens'] < 10240
+            assert cached(future) == 6144, future['response']['usage']
         else:
             assert cached(future) < .1 * future['response']['usage']['prompt_tokens'], future['response']['usage']
         cache_results['future-frame-change'] = future

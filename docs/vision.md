@@ -1,6 +1,6 @@
 # Image and video inputs
 
-DeepSeek-V4.1-Flash-1214, GLM-5.3-Flash, Hy4.1-flash, Qwen3.8-Flash-Next, Qwen3.8-27B, MiniMax-M3.1-Flash,
+DeepSeek-V4.1-Flash-1214, GLM-5.3-Flash, Hy4.1-flash, Ling 3.3 Flash, Qwen3.8-Flash-Next, Qwen3.8-27B, MiniMax-M3.1-Flash,
 Inkling 2 Mini, Muse Glimmer 1.5, NemoChonk Flash Preview and NemoChonk Nano Preview
 accept images through
 `POST /v1/chat/completions`. The engine runs the vision encoder in BF16
@@ -74,6 +74,25 @@ delimiters are per-family data (`serve/image_inputs.hpp`,
 | Delimiters | `image_start_token_id` 154830, `image_token_id` 154854, `image_end_token_id` 154831 | `vision_start_token_id`, `image_token_id`, `vision_end_token_id` (248053, 248056, 248054), rendered from the tokenizer's own vocabulary | same ids (248053, 248056, 248054) |
 | Tower | 24 blocks, RMSNorm, SwiGLU, windowed attention, deepstack injections | 27 blocks, LayerNorm ε 1e-6, GELU MLP, full attention, 2-D axial RoPE with θ 10000, a learned 48×48 position table resampled bilinearly, `deepstack_visual_indexes: []` | same 27-block tower, merger to 5120 (the dense model's width) |
 | Where the rows enter | the embedding and the deepstack layers | the embedding only (no deepstack) | the embedding only (no deepstack) |
+
+[Ling 3.3 Flash](model_cards/Ling-3.3-flash.md) shares the Qwen3-VL
+encoder. Its still-image processor uses bicubic resizing on a 32-pixel
+grid with CLIP normalization. DGPP allows 4 to 1,024 visual tokens per
+image. The Bailing projector maps each merged 4,608-channel patch to
+4,096 text channels. The prompt places these rows between tokens
+157158 and 157159, replacing one 157157 pad per row.
+
+For video, Ling follows the snapshot's v1 processor. It samples at 2 fps
+by default, up to 512 frames per clip. Set `video_url.fps` to change the
+rate. The sample count cannot exceed the largest even number of source
+frames, except for a one-frame clip. For example, at 1 fps a five-second
+clip encoded at 1 fps yields frames 0, 1, 2 and 4. The same clip encoded
+at 2 fps yields five samples. Each pair shares one 32-pixel grid, uses
+video pad 156909 and has a timestamp at the midpoint of the pair. A final
+unpaired sample repeats with the same timestamp. A clip uses at most
+1,024 visual tokens per pair and shares the 256 MiB decoded request
+budget with the images. Enable native video at build time to accept
+inline MP4 and WebM.
 
 [Muse Glimmer 1.5](model_cards/Muse-Glimmer-1.5-30B-NVFP4.md) uses
 14-pixel patches and merges two neighboring patches along each axis.
@@ -210,7 +229,7 @@ profiles. WebP supports lossy and lossless still images. DeepSeek drops
 alpha when converting to RGB. Other processors composite WebP on white or
 on their own background. Animated WebP is unsupported. PDF file inputs
 still extract text only; page rasterization is not part of this feature.
-Audio inputs are unsupported. Hy4.1, MiniMax and Muse Glimmer accept video as
+Audio inputs are unsupported. Hy4.1, Ling, MiniMax and Muse Glimmer accept video as
 described above.
 
 ## Prefix cache

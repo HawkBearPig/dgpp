@@ -1,11 +1,17 @@
 # DGPP Engine Design
 
 This document describes the implemented serving architecture. The
-shared runtime supports the GLM, Qwen, DeepSeek, MiMo, MiniMax, Flint, Hy4.1-flash, Inkling 2, Muse Glimmer, NemoChonk Flash, NemoChonk Nano and Dory architectures listed
+shared runtime supports the Ling, GLM, Qwen, DeepSeek, MiMo, MiniMax, Flint, Hy4.1-flash, Inkling 2, Muse Glimmer, NemoChonk Flash, NemoChonk Nano and Dory architectures listed
 in the [supported-model guide](README.md), with resident loading, tensor
 parallelism, decode graphs, sampling, prefix caching and speculative decoding.
 World size and memory requirements depend on the model
 and configuration.
+
+[Ling 3.3 Flash](docs/ling33_flash_plan.md) alternates seven recurrent
+KDA layers with one compressed sparse attention layer. The indexer pools
+each group of four keys and selects groups for attention over the original
+tokens. The ranks split attention heads and each expert’s intermediate
+channels. They replicate the image tower and its Bailing projector.
 
 [Hy4.1-flash](docs/hy41_flash_plan.md) maintains four residual streams.
 Its indexed and sliding layers share latent KV pages. The pages also hold

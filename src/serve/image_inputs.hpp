@@ -29,6 +29,7 @@ struct ImageInputError : std::invalid_argument {
 // largest size that fits. `checkerboard_alpha` composites transparency on
 // the reference's gray checkerboard (8-pixel squares of 204 and 153) in
 // place of white (WebP) or dropping it (PNG).
+enum class Bicubic { Default, Pillow, OpenCV };
 struct ImagePreprocess {
   int grid = kGlmImageGrid;
   int min_tokens = 16;
@@ -39,6 +40,7 @@ struct ImagePreprocess {
   bool checkerboard_alpha = false;
   bool pixtral = false;
   bool glimmer = false;  // aspect-ratio grid and Lanczos resampling
+  Bicubic bicubic = Bicubic::Default;
 };
 
 // Inkling 2's processor (transformers' Inkling2ImageProcessor).

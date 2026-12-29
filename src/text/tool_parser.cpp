@@ -51,6 +51,11 @@ ChatMarkers ChatMarkers::from_tokenizer(const Tokenizer& tok) {
   m.arg_key_close = lookup("</arg_key>");
   m.arg_value_open = lookup("<arg_value>");
   m.arg_value_close = lookup("</arg_value>");
+  if (const auto start = lookup("<role>"); start.available() && lookup("<|role_end|>").available()) {
+    m.role_markers.push_back(start);
+    m.turn_end = lookup("<|role_end|>");
+    m.call_newlines = m.tool_format() == ToolFormat::kGlmMarkers;
+  }
   if (const ChatMarker start = lookup("<｜hy_start:opensource｜>"); start.available()) {
     const auto control = [&](const char* name) {
       auto marker = lookup(name);
@@ -991,6 +996,7 @@ void ToolCallParser::complete_block(std::vector<Event>* out) {
   }
   out->push_back(std::move(ev));
   ++calls_;
+  after_call_ = markers_.call_newlines;
   state_ = State::kContent;
   run_ = Run{};
   raw_.clear();
@@ -1324,6 +1330,10 @@ void ToolCallParser::feed(int64_t id, std::vector<Event>* out) {
       return;
 
     case State::kContent:
+      if (after_call_) {
+        after_call_ = false;
+        if (is_marker(id, markers_.newline)) return;
+      }
       // MiniMax's adaptive no-thinking reply starts with </mm:think>
       // without an opener. It is a mode delimiter, not answer text.
       if (options_.model_may_open_thinking && !content_started_ &&
@@ -1504,6 +1514,10 @@ void ToolCallParser::feed(int64_t id, std::vector<Event>* out) {
         return;
       }
       name_ = seeded_name_ + decode_(name_ids_);
+      if (markers_.call_newlines) {
+        if (name_.ends_with('\n')) name_.pop_back();
+        if (name_.empty() || name_.find('\n') != std::string::npos) return abort_block(out);
+      }
       if (key_open) {
         sub_ = Sub::kKey;
         key_ids_.clear();
@@ -1530,6 +1544,7 @@ void ToolCallParser::feed(int64_t id, std::vector<Event>* out) {
       return;
 
     case Sub::kAfterKey:
+      if (markers_.call_newlines && is_marker(id, markers_.newline)) return;
       if (value_open) {
         sub_ = Sub::kValue;
         value_ids_.clear();
@@ -1558,6 +1573,7 @@ void ToolCallParser::feed(int64_t id, std::vector<Event>* out) {
       return;
 
     case Sub::kAfterValue:
+      if (markers_.call_newlines && is_marker(id, markers_.newline)) return;
       if (key_open) {
         sub_ = Sub::kKey;
         key_ids_.clear();

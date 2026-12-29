@@ -195,23 +195,29 @@ struct QwenVisionEncoder::Impl {
     if (fs::exists(dir / "model.safetensors.index.json")) {
       const auto json = read_text(dir / "model.safetensors.index.json");
       const auto index = minijson::parse(json);
-      for (const auto& m : index.root.at("weight_map").members())
+      for (const auto& m : index.root.at("weight_map").members()) {
         if (m.key.starts_with("model.visual."))
           locations.emplace(m.key.substr(13), std::string(m.value.as_string()));
+        else if (c.bailing && m.key.starts_with("linear_proj."))
+          locations.emplace(m.key, std::string(m.value.as_string()));
+      }
     } else if (fs::exists(dir / "model.safetensors")) {
       auto f = SafetensorsFile::open((dir / "model.safetensors").string());
       for (const auto* t : f->grep("model.visual.")) locations.emplace(t->name.substr(13), "model.safetensors");
+      if (c.bailing)
+        for (const auto* t : f->grep("linear_proj.")) locations.emplace(t->name, "model.safetensors");
     } else {
       throw std::runtime_error("Qwen vision: no safetensors checkpoint at " + dir.string());
     }
     std::map<std::string, std::unique_ptr<SafetensorsFile>> files;
     const auto fetch = [&](const std::string& name) -> const TensorInfo& {
+      const auto key = c.bailing && name.starts_with("linear_proj.") ? name : "model.visual." + name;
       auto it = locations.find(name);
       if (it == locations.end())
-        throw std::runtime_error("Qwen vision: missing model.visual." + name);
+        throw std::runtime_error("Qwen vision: missing " + key);
       auto& file = files[it->second];
       if (!file) file = SafetensorsFile::open((dir / it->second).string());
-      return file->at("model.visual." + name);
+      return file->at(key);
     };
     const auto allocate = [&](size_t bytes) {
       auto& buffer = weight_storage.emplace_back();
@@ -273,7 +279,7 @@ struct QwenVisionEncoder::Impl {
     const auto load = [&](const std::string& name, std::vector<int64_t> shape) {
       const auto& tensor = fetch(name);
       if (tensor.dtype != DType::BF16 || tensor.shape != shape)
-        throw std::runtime_error("Qwen vision: incompatible BF16 tensor model.visual." + name);
+        throw std::runtime_error("Qwen vision: incompatible BF16 tensor " + tensor.name);
       store(name, tensor.data, tensor.nbytes());
     };
     // A linear in the checkpoint's form: BF16 direct, or widened from the
@@ -281,7 +287,7 @@ struct QwenVisionEncoder::Impl {
     // biases ship beside them). Anything else refuses by name.
     const auto linear = [&](const std::string& name, int out, int in) {
       const auto& w = fetch(name + ".weight");
-      if (w.dtype == DType::BF16) {
+      if (w.dtype == DType::BF16 || c.bailing) {
         load(name + ".weight", {out, in});
       } else {
         const auto& scale = fetch(name + ".weight_scale");
@@ -307,8 +313,8 @@ struct QwenVisionEncoder::Impl {
     }
     load("merger.norm.weight", {h});
     load("merger.norm.bias", {h});
-    linear("merger.linear_fc1", m, m);
-    linear("merger.linear_fc2", o, m);
+    linear(c.bailing ? "linear_proj.0" : "merger.linear_fc1", c.projector_width(), m);
+    linear(c.bailing ? "linear_proj.2" : "merger.linear_fc2", o, c.projector_width());
     // Scale sidecars of a quantized tower widen at load (above); the
     // remaining ones a W4A16 form may ship (the activation scale, unused by
     // the weight widening) are tolerated too. Anything else present but
@@ -330,7 +336,7 @@ struct QwenVisionEncoder::Impl {
     // cudaFree during a request can wait on a peer's spinning collective.
     const size_t n = static_cast<size_t>(kMaxImageTokens) * c.patches_per_token();
     const size_t rows = n * h;
-    rgb.resize(pixels_for(c.kGrid) * 3);
+    rgb.resize(c.rgb_bytes());
     patches.resize(n * static_cast<size_t>(c.patch_in()) * 2);
     for (auto* buf : {&x, &norm, &tmp, &q, &k, &v, &attn}) buf->resize(rows * 2);
     qkv.resize(rows * 3 * 2);
@@ -339,7 +345,7 @@ struct QwenVisionEncoder::Impl {
     scores.resize(c.attention_score_bytes());
     probs.resize(n * n * 2);
     hidden.resize(std::max(rows, n * static_cast<size_t>(c.intermediate) * 2));
-    merged.resize(static_cast<size_t>(kMaxImageTokens) * m * 2);
+    merged.resize(static_cast<size_t>(kMaxImageTokens) * c.projector_width() * 2);
     pos_idx.resize(n * 4 * sizeof(int32_t));
     pos_weight.resize(n * 4 * sizeof(float));
     rope.resize(2 * n * c.head_dim() * sizeof(float));
@@ -391,7 +397,15 @@ struct QwenVisionEncoder::Impl {
     for (int token = 0; token < n; ++token) {
       const int block = token / (hm * wm), iy = (token % (hm * wm)) / wm, ix = token % wm;
       const int py = (block / (wp / wm)) * hm + iy, px = (block % (wp / wm)) * hm + ix;
-      const double hy = h_span * py, wx = w_span * px;
+      // Bailing's torch.linspace generates float coordinates from the
+      // nearer endpoint before the weights are cast to BF16.
+      const auto coord = [&](int i, int count, double step) -> double {
+        if (!c.bailing) return i * step;
+        return i < count / 2 ? static_cast<float>(step) * i
+                             : std::fma(static_cast<float>(step), static_cast<float>(i + 1 - count),
+                                        static_cast<float>(side - 1));
+      };
+      const double hy = coord(py, hp, h_span), wx = coord(px, wp, w_span);
       const int hf = static_cast<int>(hy), wf = static_cast<int>(wx);
       const int hc = std::min(hf + 1, side - 1), wc = std::min(wf + 1, side - 1);
       const double dh = hy - hf, dw = wx - wf;
@@ -402,10 +416,16 @@ struct QwenVisionEncoder::Impl {
       idx[1] = static_cast<int32_t>(base_h + wc);
       idx[2] = static_cast<int32_t>(base_c + wf);
       idx[3] = static_cast<int32_t>(base_c + wc);
-      wgt[0] = static_cast<float>((1 - dh) * (1 - dw));
-      wgt[1] = static_cast<float>((1 - dh) * dw);
-      wgt[2] = static_cast<float>(dh * (1 - dw));
       wgt[3] = static_cast<float>(dh * dw);
+      if (c.bailing) {
+        wgt[2] = static_cast<float>(dh) - wgt[3];
+        wgt[1] = static_cast<float>(dw) - wgt[3];
+        wgt[0] = 1.f - static_cast<float>(dh) - wgt[1];
+      } else {
+        wgt[0] = static_cast<float>((1 - dh) * (1 - dw));
+        wgt[1] = static_cast<float>((1 - dh) * dw);
+        wgt[2] = static_cast<float>(dh * (1 - dw));
+      }
       // Angle f of the h grid turns the pair (f, f + dim/2); angle n_freq + f
       // of the w grid turns (n_freq + f, n_freq + f + dim/2).
       for (int f = 0; f < n_freq; ++f) {
@@ -447,18 +467,18 @@ struct QwenVisionEncoder::Impl {
     qkv.require_capacity(rows * 3 * 2);
     probs.require_capacity(static_cast<size_t>(n) * n * 2);
     hidden.require_capacity(std::max(rows, static_cast<size_t>(n) * c.intermediate * 2));
-    merged.require_capacity(static_cast<size_t>(tokens) * m * 2);
+    merged.require_capacity(static_cast<size_t>(tokens) * c.projector_width() * 2);
     result.require_capacity(static_cast<size_t>(kMaxImageTokens) * c.output * 2);
     DGPP_CUDA_OK(
         cudaMemcpyAsync(rgb.p, image.rgb.data(), image.rgb.size(), cudaMemcpyHostToDevice, stream));
     stage_geometry(image.width, image.height);
     qwen_vision_patchify(static_cast<const uint8_t*>(rgb.p), patches.b(), image.width, image.height,
-                         QwenVisionConfig::kPatch, QwenVisionConfig::kGrid, stream);
+                         QwenVisionConfig::kPatch, QwenVisionConfig::kGrid, stream, c.bailing, image.is_video());
     trace("patches", patches.b(), static_cast<size_t>(n) * c.patch_in());
     // The conv over a patch is a linear map of the patchified row.
     linear(patches.b(), x.b(), n, h, c.patch_in(), "patch_embed.proj");
     trace("patch_projection", x.b(), rows);
-    qwen_pos_embed_gather(w("pos_embed.weight"), pos_idx.i(), pos_weight.f(), tmp.b(), n, h, stream);
+    qwen_pos_embed_gather(w("pos_embed.weight"), pos_idx.i(), pos_weight.f(), tmp.b(), n, h, stream, c.bailing);
     trace("position_embeddings", tmp.b(), rows);
     qwen_vision_residual_add(x.b(), tmp.b(), static_cast<int64_t>(rows), stream);
     trace("patch_embed", x.b(), rows);
@@ -521,9 +541,10 @@ struct QwenVisionEncoder::Impl {
     qwen_vision_layernorm(x.b(), w("merger.norm.weight"), w("merger.norm.bias"), norm.b(), n, h,
                           c.eps, stream);
     trace("merger_norm", norm.b(), rows);
-    linear(norm.b(), merged.b(), tokens, m, m, "merger.linear_fc1");
-    qwen_vision_gelu_exact(merged.b(), static_cast<int64_t>(tokens) * m, stream);
-    linear(merged.b(), dst, tokens, c.output, m, "merger.linear_fc2");
+    const int width = c.projector_width();
+    linear(norm.b(), merged.b(), tokens, width, m, c.bailing ? "linear_proj.0" : "merger.linear_fc1");
+    qwen_vision_gelu_exact(merged.b(), static_cast<int64_t>(tokens) * width, stream);
+    linear(merged.b(), dst, tokens, c.output, width, c.bailing ? "linear_proj.2" : "merger.linear_fc2");
     trace("image_rows", dst, static_cast<size_t>(tokens) * c.output);
     DGPP_CUDA_OK(cudaStreamSynchronize(stream));
   }
@@ -537,7 +558,7 @@ QwenVisionEncoder::~QwenVisionEncoder() = default;
 uint64_t QwenVisionEncoder::digest() const { return impl_->hash; }
 
 const uint16_t* QwenVisionEncoder::encode(const ImageInput& image, Trace trace) {
-  validate_image_pixels(image);
+  validate_image_pixels(image, impl_->c.bailing);
   // Invalidate before writing: a failed encode cannot leave a reusable result.
   impl_->resident_image = {};
   impl_->observer = std::move(trace);

@@ -80,6 +80,10 @@ void glm_residual_add_bf16(void* x, const void* y, int64_t n,
 // layer, GLM-4.7's and the draft blocks').
 void glm_residual_add_rmsnorm_bf16(void* x, const void* add, const void* weight, void* y, int rows, int dim,
                                    float eps, cudaStream_t stream);
+// The 4096-wide register path can preload immutable weights beside
+// a recorded TP reduction. Residual and add are read after the wait.
+void glm_residual_add_rmsnorm_4096_bf16(uint16_t* x, const uint16_t* add, const uint16_t* weight,
+                                        uint16_t* y, int rows, float eps, cudaStream_t stream);
 // The same add fused into the quantizing norm (glm_rmsnorm_bf16_quant_int8).
 void glm_residual_add_rmsnorm_bf16_quant_int8(void* x, const void* add, const void* weight, void* y, int8_t* codes,
                                               size_t code_stride, float* scales, size_t scale_stride, int rows,

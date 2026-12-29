@@ -2156,6 +2156,17 @@ __global__ void prefill_select_keys_kernel(
   __shared__ int boundary, below, definite_count, candidate_count;
   const int r = blockIdx.x;
   const int part = blockIdx.y;
+  // Before the first exclusion, every complete pool and the tail
+  // are visible in order. Only one partition needs to write the row.
+  const int64_t length = pos[r] + 1;
+  if (length >= 0 && length / kpool <= select_k && length / kpool <= n_pools) {
+    if (part == 0) {
+      for (int i = threadIdx.x; i < max_selected; i += blockDim.x)
+        topk_out[int64_t(r) * max_selected + i] = i < length ? i : -1;
+      if (threadIdx.x == 0) out_counts[r] = int(length);
+    }
+    return;
+  }
   const int64_t total_visible = min((pos[r] + 1) / kpool, n_pools);
   const int64_t lo = total_visible * part / parts;
   const int64_t visible = total_visible * (part + 1) / parts - lo;
@@ -2251,6 +2262,9 @@ __global__ void prefill_merge_keys_kernel(
   uint32_t* lo = hi + 2 * select_k;
   int32_t* scratch = reinterpret_cast<int32_t*>(lo + 2 * select_k);
   const int r = blockIdx.x;
+  // A partitioned launch always has more than select_k input pools.
+  // Dense rows were completed by the first stage and have no partials.
+  if (pos[r] >= -1 && (pos[r] + 1) / kpool <= select_k) return;
   const int part = blockIdx.y * 2 * step;
   uint64_t* left = partials + (int64_t(r) * parts + part) * select_k;
   const uint64_t* right = left + int64_t(step) * select_k;

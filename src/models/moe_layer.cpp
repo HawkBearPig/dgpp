@@ -100,12 +100,16 @@ void MoeLayer::set_prefill_options(bool bf16_partials, bool fold_scales, bool ti
 bool MoeLayer::prefill_bf16_partials() { return g_prefill_bf16_partials; }
 bool MoeLayer::prefill_fold_scales() { return g_prefill_fold_scales; }
 
-// The EXL3 rotations and products take the same compact list. Keep the
-// original segments intact (including the shared segment and row map).
+// Ling uses short gate/up tiles and a separate shared expert. Reserve
+// the list behind the untouched segments, just as for EXL3 rotations.
+static bool ling_tiles(const MoeConfig& c) {
+  return c.hidden == 4096 && c.inter == 320 && c.n_experts == 512 && c.top_k == 8 &&
+         c.route_groups == 8 && !c.n_shared_experts && !c.exl3_experts;
+}
+static constexpr int kLingTileRows = 32;
 static size_t segment_storage(const MoeConfig& cfg, size_t routed_rows) {
-  const size_t tiles = cfg.exl3_experts
-                           ? moe_tile_list_capacity(cfg.n_experts, static_cast<int>(routed_rows), kExl3MoeGroupRows)
-                           : 0;
+  const int rows = cfg.exl3_experts ? kExl3MoeGroupRows : ling_tiles(cfg) ? kLingTileRows : 0;
+  const size_t tiles = rows ? moe_tile_list_capacity(cfg.n_experts, static_cast<int>(routed_rows), rows) : 0;
   return (cfg.n_experts + 1 + tiles) * sizeof(MoeSegment);
 }
 
@@ -1129,6 +1133,57 @@ bool MoeLayer::mma_takes_grid() const {
   return true;
 }
 
+void MoeLayer::routed_prefill_chain(const uint16_t* hidden, int tokens, MoeTraceStaging* trace,
+                                     cudaStream_t stream, MoeExpertKernel kernel, int offset,
+                                     const int64_t* positions) {
+  const int E = cfg_.n_experts, K = cfg_.top_k;
+  const size_t tk = static_cast<size_t>(tokens) * K;
+  check_expert_geometry();
+  route(hidden, tokens, stream, nullptr, offset);
+  copy_route_trace(trace, tokens, stream, offset);
+  if (offset) hidden_codes_ready_ = false;
+  launch_moe_segment(d_ids_, tokens, K, E, d_rows_, d_slot_row_, d_segs_, stream, positions);
+  upload_expert_views(d_views_prefill_, /*with_shared=*/false, stream);
+  const int tile_cap = tile_list_for(kernel, E, static_cast<int>(tk), stream);
+  // Split only the routed rows. A long segment must not size the grid
+  // for every other expert. The existing 32-row allocation also fits
+  // the smaller list of 64-row tiles. Neither path reads counts on host.
+  if (tokens >= 128 && g_expert_tile_list && ling_tiles(cfg_) && kernel == MoeExpertKernel::kMma &&
+      w_.weight_only_fp4 && w_.nvfp4() && !w_.packq() && !w_.exl3() && !act_qdq_ &&
+      fp4_group_of(w_) == kFp4Group && routed_inter_of(w_, E) == 320 && !d_debug_gather_ &&
+      reinterpret_cast<uintptr_t>(hidden) % 16 == 0) {
+    const int width = tokens <= 512 ? kLingTileRows : 64;
+    const int cap = moe_tile_list_capacity(E, static_cast<int>(tk), width);
+    if (cap <= 65535) {
+      auto* pieces = d_segs_ + E + 1;
+      tile_moe_segments(d_segs_, E, width, pieces, cap, stream);
+      if (width == 64) {
+        down_bf16_ = combine_shared_down_ = false;
+        launch_ling_nvfp4_prefill(hidden, d_rows_, pieces, cap, d_views_prefill_, d_act_,
+                                  d_down_, cfg_.swiglu_limit, stream);
+      } else {
+        grouped_expert_chain(kernel, hidden, pieces, cap, width, nullptr, tokens, tk, stream);
+      }
+      return;
+    }
+  }
+  const auto [segments, count, max_rows] = routed_grid(tokens, tile_cap, stream);
+  grouped_expert_chain(kernel, hidden, segments, count, max_rows, /*shared_seg=*/nullptr, tokens,
+                       tk, stream, tile_cap ? d_tiles_ : nullptr, d_tile_count_, tile_cap,
+                       /*device_routes=*/positions == nullptr);
+}
+
+void MoeLayer::enqueue_prefill_add_bf16(const uint16_t* hidden, uint16_t* shared, int tokens,
+                                         cudaStream_t stream, const int64_t* positions) {
+  if (tokens <= 0) return;
+  if (tokens > max_tokens_ || !hidden || !shared || cfg_.top_k != 8)
+    throw std::invalid_argument("MoeLayer: invalid routed prefill add");
+  step_timing::Scope tick(step_timing::kMoe);
+  routed_prefill_chain(hidden, tokens, nullptr, stream, MoeExpertKernel::kMma, 0, positions);
+  launch_moe_add_routed8(shared, d_down_, down_bf16_, d_slot_row_, d_ids_, accum_weights(),
+                         tokens, cfg_.hidden, stream, positions);
+}
+
 void MoeLayer::enqueue_prefill_f32(const uint16_t* hidden, float* out, int tokens,
                                       MoeTraceStaging* trace, cudaStream_t stream,
                                       MoeExpertKernel kernel, int decode_prefix, const int64_t* positions) {
@@ -1146,25 +1201,13 @@ void MoeLayer::enqueue_prefill_f32(const uint16_t* hidden, float* out, int token
     throw std::invalid_argument("MoeLayer: tokens exceed max_tokens");
   if (!hidden || !out)
     throw std::invalid_argument("MoeLayer: null pointer");
-  const int E = cfg_.n_experts, K = cfg_.top_k, readers = tokens - decode_prefix;
-  check_expert_geometry();
-  const size_t tk = static_cast<size_t>(readers) * K;
+  const int readers = tokens - decode_prefix;
   const size_t offset = static_cast<size_t>(decode_prefix) * cfg_.hidden;
-  const auto* reader_hidden = hidden + offset;
   {
     step_timing::Scope tick(step_timing::kMoe);
-    route(reader_hidden, readers, stream, nullptr, decode_prefix);
-    copy_route_trace(trace, readers, stream, decode_prefix);
-    if (decode_prefix) hidden_codes_ready_ = false;
     const auto* grouped_positions = decode_prefix ? nullptr : positions;
-    launch_moe_segment(d_ids_, readers, K, E, d_rows_, d_slot_row_, d_segs_, stream, grouped_positions);
-    upload_expert_views(d_views_prefill_, /*with_shared=*/false, stream);
-    // The routed chain alone (no shared segment), returned unrounded.
-    const int tile_cap = tile_list_for(kernel, E, static_cast<int>(tk), stream);
-    const auto [segments, count, max_rows] = routed_grid(readers, tile_cap, stream);
-    grouped_expert_chain(kernel, reader_hidden, segments, count, max_rows,
-                         /*shared_seg=*/nullptr, readers, tk, stream, tile_cap ? d_tiles_ : nullptr,
-                         d_tile_count_, tile_cap, /*device_routes=*/grouped_positions == nullptr);
+    routed_prefill_chain(hidden + offset, readers, trace, stream, kernel, decode_prefix,
+                          grouped_positions);
     accumulate_grouped(nullptr, out + offset, /*shared_row0=*/-1, readers, stream, grouped_positions);
   }
   if (decode_prefix) {

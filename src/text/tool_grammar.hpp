@@ -64,6 +64,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "text/json_grammar.hpp"
@@ -353,11 +354,11 @@ class GrammarState {
   // Whether a key may open: the open tool's key set is open, or closed
   // with a key this call has not used yet (a closed key is offered once).
   bool keys_possible() const;
-  bool keys_possible_for(const std::string& name) const;
+  bool keys_possible_for(std::string_view name) const;
   // Whether the call may close: not while a strict tool's required key is
   // missing.
   bool call_closable() const;
-  bool call_closable_for(const std::string& name) const;
+  bool call_closable_for(std::string_view name) const;
   bool key_used(const std::string& key) const;
   // The free-text mask: everything but the markers (when forbidden) and
   // EOS while the obligation is open; `extra_allowed` reopens one marker.
@@ -398,6 +399,7 @@ class GrammarState {
   std::string key_;        // the open argument's key (kAfterKey / kValue)
   std::string term_;       // kQValue / kDValue (JSON, or a free DSML value past its "</" tag): the terminator emitted so far
   bool top_lt_ = false;    // DSML top: the last committed text ended in "<" (the tag may follow)
+  bool call_lf_ = false;   // consumed the LF between Ling call elements
   bool think_openable_ = false;  // the first id may be <think> (model_may_open_thinking, until the first advance)
   bool flag_string_ = true;  // DSML: the open parameter's string="true" (a raw value) or "false" (JSON)
   std::vector<std::string> used_keys_;  // the open call's keys so far

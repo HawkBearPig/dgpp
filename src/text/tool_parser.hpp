@@ -109,6 +109,8 @@ struct ChatMarkers {
   ChatMarker arg_key_close;     // "</arg_key>"     (GLM)
   ChatMarker arg_value_open;    // "<arg_value>"    (GLM)
   ChatMarker arg_value_close;   // "</arg_value>"   (GLM)
+  // Ling separates the function name, key and value elements with LF.
+  bool call_newlines = false;
   // Hy4.1 wraps one or more typed calls in a single group.
   ChatMarker tool_group_open, tool_group_close;
   bool grouped_calls() const { return tool_group_open.available() && tool_group_close.available(); }
@@ -415,6 +417,7 @@ class ToolCallParser {
   size_t current_token_ = 0;
   bool raw_has_prefix_ = false;  // raw_ lacks the forced prefix's ids
   bool content_started_ = false; // some content text or call was emitted
+  bool after_call_ = false;       // next LF separates two Ling calls
   std::string seeded_name_;
   std::vector<int64_t> name_ids_, key_ids_, value_ids_;
   std::string name_, key_;

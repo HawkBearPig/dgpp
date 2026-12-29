@@ -41,7 +41,7 @@ struct DFlash2TargetShape {
 struct DFlash2Config {
   // DSparkQwen3: a DSpark draft on plain Qwen3 layers (Amazon's Ergo draft):
   // no convolutions, the Markov and confidence heads of the MiniMax backbone.
-  enum class Backbone { Qwen3, MiniMaxM3, Inkling2, DSparkQwen3 };
+  enum class Backbone { Qwen3, MiniMaxM3, Inkling2, DSparkQwen3, LingMLA };
   Backbone backbone = Backbone::Qwen3;
   int rotary_dim = 128;
   float swiglu_alpha = 1.702f, swiglu_limit = 7.0f;
@@ -78,6 +78,9 @@ struct DFlash2Config {
   bool softcap_after_correction = false;
   int64_t layer_window(int l) const {
     return local_layer.empty() || local_layer[static_cast<size_t>(l)] != 0 ? sliding_window : INT64_MAX;
+  }
+  bool markov_head() const {
+    return backbone == Backbone::MiniMaxM3 || backbone == Backbone::DSparkQwen3 || backbone == Backbone::LingMLA;
   }
   bool block_window() const { return backbone == Backbone::Inkling2; }
   // The block's rows read one another causally: a row sees the rows before

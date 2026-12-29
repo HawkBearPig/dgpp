@@ -134,6 +134,10 @@ class MoeLayer {
                            MoeTraceStaging* trace, cudaStream_t stream,
                            MoeExpertKernel kernel = MoeExpertKernel::kMma,
                            int decode_prefix = 0, const int64_t* positions = nullptr);
+  // Ling's separate BF16 shared branch. Accumulate eight routed experts,
+  // round to BF16, then add to shared without materializing a FP32 row.
+  void enqueue_prefill_add_bf16(const uint16_t* hidden, uint16_t* shared, int tokens,
+                                cudaStream_t stream, const int64_t* positions);
   // Whether the tensor-core expert kernel takes this layer's fp8 scale grid:
   // the checkpoint's 128 x 128, or a re-blocked TP slice grid of 32/64 with
   // hidden and the slice both multiples of 32 (the ldmatrix tile kernel,
@@ -281,6 +285,12 @@ class MoeLayer {
   // views (router gate/bias, expert and shared matrices). Device scratch
   // and segmentation buffers are shape-keyed and unaffected.
   void rebind(const MoeWeights& w) { w_ = w; }
+  // Checkpoints can vary the expert activation clamp by layer, using
+  // the same scratch and graph tables for both clamped and unclamped layers.
+  void set_swiglu_limit(float limit) {
+    if (!(limit > 0.f)) throw std::invalid_argument("MoeLayer: invalid swiglu_limit");
+    cfg_.swiglu_limit = limit;
+  }
 
   struct SharedPrefillRow {
     const uint16_t* input = nullptr;
@@ -304,6 +314,9 @@ class MoeLayer {
   // enqueue()/enqueue_f32(): exactly one of out_bf16 / out_f32 is set.
   void enqueue_host(const uint16_t* hidden, uint16_t* out_bf16, float* out_f32,
                     int tokens, cudaStream_t stream, MoeExpertKernel kernel);
+  void routed_prefill_chain(const uint16_t* hidden, int tokens, MoeTraceStaging* trace,
+                            cudaStream_t stream, MoeExpertKernel kernel, int offset,
+                            const int64_t* positions);
   void accumulate_grouped(uint16_t* out_bf16, float* out_f32, int shared_row0, int tokens,
                           cudaStream_t stream, const int64_t* positions = nullptr);
   // enqueue_decode / enqueue_decode_f32: exactly one of out_bf16 (the

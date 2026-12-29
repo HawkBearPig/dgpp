@@ -15,9 +15,8 @@
 //     S[v,k] <- S[v,k] + sigmoid(beta_raw[h]) * u[v] * k[k]
 //     o[v]   <- sum_k S[v,k] * q[k]                    (post-update read)
 //
-// One shared implementation serves chunked prefill and single-token decode:
-// the only difference is the token count. State round-trips through memory
-// in fp32, so carrying state across chunk boundaries is exact.
+// Prefill and decode use the same reduction order. State round-trips through
+// memory in fp32, so carrying state across chunk boundaries is exact.
 #include <cstddef>
 #include <cstdint>
 
@@ -133,12 +132,17 @@ void kda_gated_rmsnorm_sigmoid_bf16(const void* x, const void* gate,
 //   state:    fp32 [heads, v_dim, k_dim] in/out, k contiguous
 //   out:      bf16 [tokens, heads, v_dim]
 // Requires k_dim % 4 == 0 and k_dim in {32, 64, 128}.
+// Optional 16-byte aligned device workspace allows the 16-head, K=V=128
+// prefill path to share FP32 terms across value rows. It must be disjoint
+// from all inputs and outputs. Snapshots and short or unsupported calls
+// retain the single-kernel implementation.
 void kda_recurrent_fwd(const void* qkv, const void* g_raw, const void* beta_raw,
                        int64_t beta_row_stride, const float* a_log,
                        const float* dt_bias, float* state, void* out,
                        int tokens, int heads, int k_dim, int v_dim,
                        float lower_bound, float scale, cudaStream_t stream,
-                       const KdaStateSnapshots& snap = {});
+                       const KdaStateSnapshots& snap = {}, void* workspace = nullptr,
+                       size_t workspace_bytes = 0);
 
 // Request-indexed decode form. `states` is this layer's recurrent state for
 // slot 0 and request_state_stride is the distance between slots in fp32

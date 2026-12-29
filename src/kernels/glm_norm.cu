@@ -277,15 +277,15 @@ __global__ __launch_bounds__(kBlock) void glm_residual_add_rmsnorm_kernel(uint16
   rmsnorm_row_finish(w, y + static_cast<size_t>(row) * dim, dim, eps, smem, ssq, w0);
 }
 
-// A 6144-wide row divides evenly among the same 512 threads as the
-// general kernel. Keep all 12 rounded residuals per thread in registers
-// across the same double reduction. No second read or dynamic staging.
+// Keep each thread's rounded residuals in registers across the same
+// double reduction. Only immutable norm weights may precede the wait.
+template <int kDim>
 __global__ __launch_bounds__(kBlock) void glm_loop_residual_add_rmsnorm_kernel(
     uint16_t* __restrict__ x, const uint16_t* __restrict__ add,
     const uint16_t* __restrict__ w, uint16_t* __restrict__ y, float eps) {
   dgpp_pdl_preamble();
-  constexpr int kDim = 6144, kItems = kDim / kBlock;
-  static_assert(kBlock == 512);
+  constexpr int kItems = kDim / kBlock;
+  static_assert(kBlock == 512 && kDim % kBlock == 0);
   const int tid = threadIdx.x;
   const int base = blockIdx.x * kDim + tid;
   uint16_t a[kItems], b[kItems], weight[kItems];
@@ -561,12 +561,20 @@ void glm_rmsnorm_bf16(const void* x, const void* weight, void* y, int rows,
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
+void glm_residual_add_rmsnorm_4096_bf16(uint16_t* x, const uint16_t* add, const uint16_t* weight,
+                                        uint16_t* y, int rows, float eps, cudaStream_t stream) {
+  if (rows <= 0) return;
+  if (!x || !add || !weight || !y) throw std::invalid_argument("glm_residual_add_rmsnorm_4096: null buffer");
+  glm_loop_residual_add_rmsnorm_kernel<4096><<<rows, kBlock, 0, stream>>>(x, add, weight, y, eps);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
 void glm_residual_add_rmsnorm_bf16(void* x, const void* add, const void* weight, void* y, int rows, int dim,
                                    float eps, cudaStream_t stream) {
   if (rows <= 0) return;
   if (!x || !add || !weight || !y) throw std::invalid_argument("glm_residual_add_rmsnorm: null buffer");
   if (dim == 6144 && rows <= 8) {
-    glm_loop_residual_add_rmsnorm_kernel<<<rows, kBlock, 0, stream>>>(
+    glm_loop_residual_add_rmsnorm_kernel<6144><<<rows, kBlock, 0, stream>>>(
         static_cast<uint16_t*>(x), static_cast<const uint16_t*>(add), static_cast<const uint16_t*>(weight),
         static_cast<uint16_t*>(y), eps);
     DGPP_CUDA_OK(cudaGetLastError());

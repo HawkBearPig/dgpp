@@ -163,7 +163,7 @@ void layer_forward(const HostWeights& w, const KdaConfig& cfg,
   const int lp = g.local_proj;
   const int n_in = g.in_proj_cols;
   // Must mirror KdaLayer's fused layout: [f_a | g_a | q | k | v | b].
-  const int off_q = 2 * cfg.head_dim;
+  const int off_q = cfg.direct_gates ? 0 : 2 * cfg.head_dim;
   const int off_k = off_q + lp;
   const int off_v = off_k + lp;
   const int off_b = off_v + lp;
@@ -178,10 +178,11 @@ void layer_forward(const HostWeights& w, const KdaConfig& cfg,
   std::vector<uint16_t> normed(static_cast<size_t>(tokens) * lp);
 
   gemm_bf16<Acc>(hidden_in, hid, w.in_proj, proj.data(), tokens, n_in, hid);
-  gemm_bf16<Acc>(proj.data(), n_in, w.f_b, g1.data(), tokens, lp,
-                 cfg.head_dim);
-  gemm_bf16<Acc>(proj.data() + cfg.head_dim, n_in, w.g_b, g2.data(), tokens,
-                 lp, cfg.head_dim);
+  const int stride = cfg.direct_gates ? hid : n_in;
+  const int width = cfg.direct_gates ? hid : cfg.head_dim;
+  gemm_bf16<Acc>(cfg.direct_gates ? hidden_in : proj.data(), stride, w.f_b, g1.data(), tokens, lp, width);
+  gemm_bf16<Acc>(cfg.direct_gates ? hidden_in : proj.data() + cfg.head_dim, stride, w.g_b, g2.data(),
+                 tokens, lp, width);
   conv_silu<Acc>(proj.data() + off_q, n_in, w.conv, conv_state,
                  conv_state_width, qkv_conv.data(), tokens, g.conv_channels,
                  cfg.conv_width);
@@ -192,7 +193,7 @@ void layer_forward(const HostWeights& w, const KdaConfig& cfg,
     std::copy(core.begin(), core.end(), core_out);
   gated_rmsnorm<Acc>(core.data(), g2.data(), w.o_norm, normed.data(),
                      static_cast<int64_t>(tokens) * g.local_heads,
-                     cfg.head_dim, 1e-5f);
+                     cfg.head_dim, cfg.direct_gates ? 1e-6f : 1e-5f);
   gemm_bf16<Acc>(normed.data(), lp, w.o_proj, layer_out, tokens, hid, lp);
 }
 

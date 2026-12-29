@@ -18,6 +18,32 @@ struct Managed {
   ~Managed() { cudaFree(p); }
 };
 
+DGPP_TEST(ling33_vision_clip_normalization_and_patch_order) {
+  constexpr int width = 64, height = 32;
+  Managed<uint8_t> rgb(width * height * 6);
+  Managed<uint16_t> patches(width * height * 6);
+  for (int i = 0; i < width * height * 6; ++i) rgb.p[i] = (i * 17 + i / width) % 256;
+  for (const bool video : {false, true}) {
+    dgpp::qwen_vision_patchify(rgb.p, patches.p, width, height, 16, 32, nullptr, true, video);
+    DGPP_CUDA_OK(cudaDeviceSynchronize());
+    constexpr float means[] = {0.48145466f, 0.4578275f, 0.40821073f};
+    constexpr float stddev[] = {0.26862954f, 0.26130258f, 0.27577711f};
+    int idx = 0;
+    for (int block = 0; block < 2; ++block)
+      for (int patch = 0; patch < 4; ++patch)
+        for (int c = 0; c < 3; ++c)
+          for (int frame = 0; frame < 2; ++frame)
+            for (int y = 0; y < 16; ++y)
+              for (int x = 0; x < 16; ++x) {
+                const int pixel = (y + patch / 2 * 16) * width + block * 32 + patch % 2 * 16 + x;
+                const int offset = video ? frame * width * height : 0;
+                const float v = (rgb.p[(offset + pixel) * 3 + c] / 255.f - means[c]) / stddev[c];
+                if (patches.p[idx++] != dgpp::float_to_bf16_bits(v))
+                  throw std::runtime_error("Ling patch differs from normalized RGB");
+              }
+  }
+}
+
 DGPP_TEST(qwen_vision_layernorm_gelu_cuda_reference) {
   // PyTorch 2.14 CUDA goldens: F.layer_norm(x, (1152,), w, b, 1e-6),
   // followed separately by F.gelu(..., approximate="tanh") and F.gelu(...),

@@ -42,7 +42,24 @@ double lanczos3(double x) {
   const double a = x * 3.141592653589793;
   return (std::sin(a) / a) * (std::sin(a / 3) / (a / 3));
 }
-enum class Resampling { Floating, Pillow, TorchUint8 };
+enum class Resampling { Floating, Pillow, TorchUint8, OpenCV };
+// Bailing v1 video uses INTER_CUBIC. Its four taps have a=-0.75,
+// replicated borders and 11-bit coefficients, with one final rounding.
+Filter video_cubic(double center, int src) {
+  const float x = static_cast<float>(center - 0.5);
+  const int base = static_cast<int>(std::floor(x));
+  const float t = x - base;
+  const auto outer = [](float d) { return ((-0.75f * d + 3.75f) * d - 6.f) * d + 3.f; };
+  const auto inner = [](float d) { return (1.25f * d - 2.25f) * d * d + 1.f; };
+  const float a = outer(1 + t), b = inner(t), c = inner(1 - t);
+  const float coeff[] = {a, b, c, 1.f - a - b - c};
+  const int first = std::max(0, base - 1);
+  Filter result{first, std::vector<double>(std::min(src, base + 3) - first)};
+  for (int i = 0; i < 4; ++i)
+    result.weights[std::clamp(base + i - 1, 0, src - 1) - first] +=
+        std::nearbyint(coeff[i] * 2048.f) / 2048.f;
+  return result;
+}
 std::vector<Filter> filters(int src, int dst, bool lanczos, Resampling mode) {
   const double radius = lanczos ? 3 : 2;
   std::vector<Filter> out;
@@ -50,6 +67,10 @@ std::vector<Filter> filters(int src, int dst, bool lanczos, Resampling mode) {
   const double scale = static_cast<double>(src) / dst, support = std::max(1.0, scale);
   for (int i = 0; i < dst; ++i) {
     const double center = (i + 0.5) * scale;
+    if (mode == Resampling::OpenCV) {
+      out.push_back(video_cubic(center, src));
+      continue;
+    }
     const int first = std::max(0, static_cast<int>(std::floor(center - radius * support + 0.5)));
     const int last = std::min(src, static_cast<int>(std::floor(center + radius * support + 0.5)));
     Filter f{first, {}};
@@ -66,7 +87,7 @@ std::vector<Filter> filters(int src, int dst, bool lanczos, Resampling mode) {
     }
     out.push_back(std::move(f));
   }
-  if (mode != Resampling::Floating) {
+  if (mode == Resampling::Pillow || mode == Resampling::TorchUint8) {
     // Pillow uses 22 fractional bits. Torch's uint8 antialiased resize
     // chooses one scale per axis so the weights fit in signed int16.
     int scale = 1 << 22;
@@ -87,9 +108,10 @@ void resample(const uint8_t* rgb, int sw, int sh, uint8_t* dst, int cw, int ch, 
     return;
   }
   const auto fx = filters(sw, cw, lanczos, mode), fy = filters(sh, ch, lanczos, mode);
-  const bool integer = mode != Resampling::Floating;
-  const auto pixel = [integer](double value) {
-    return std::clamp(integer ? std::floor(value + 0.5) : std::nearbyint(value), 0.0, 255.0);
+  const bool round_horizontal = mode == Resampling::Pillow || mode == Resampling::TorchUint8;
+  const auto pixel = [mode](double value) {
+    const double rounded = mode == Resampling::Floating ? std::nearbyint(value) : std::floor(value + 0.5);
+    return std::clamp(rounded, 0.0, 255.0);
   };
   std::vector<float> tmp(static_cast<size_t>(sh) * cw * 3);
   for (int y = 0; y < sh; ++y)
@@ -98,7 +120,8 @@ void resample(const uint8_t* rgb, int sw, int sh, uint8_t* dst, int cw, int ch, 
         double sum = 0;
         for (size_t j = 0; j < fx[x].weights.size(); ++j)
           sum += fx[x].weights[j] * rgb[(static_cast<size_t>(y) * sw + fx[x].first + j) * 3 + c];
-        tmp[(static_cast<size_t>(y) * cw + x) * 3 + c] = static_cast<float>(integer ? pixel(sum) : sum);
+        tmp[(static_cast<size_t>(y) * cw + x) * 3 + c] =
+            static_cast<float>(round_horizontal ? pixel(sum) : sum);
       }
   for (int y = 0; y < ch; ++y)
     for (int x = 0; x < cw; ++x)
@@ -328,7 +351,7 @@ ImageInput resize_image(const uint8_t* rgb, int width, int height, const ImagePr
       tw = round_to_even(static_cast<double>(width) / g) * g;
   // Hy4.1 checks the budget before imposing a one-cell floor. A narrow
   // image can round to zero and therefore take the minimum-area branch.
-  if (!hy41) {
+  if (!hy41 && pp.bicubic != Bicubic::Pillow) {
     th = std::max(g, th);
     tw = std::max(g, tw);
   }
@@ -346,8 +369,10 @@ ImageInput resize_image(const uint8_t* rgb, int width, int height, const ImagePr
   out.height = th;
   out.tokens = hy41 ? hy41_image_tokens(tw, th) : (tw / g) * (th / g);
   out.rgb.resize(static_cast<size_t>(tw) * th * 3);
-  resample(rgb, width, height, out.rgb.data(), tw, th, tw, false,
-           hy41 ? Resampling::TorchUint8 : Resampling::Floating);
+  auto mode = hy41 ? Resampling::TorchUint8 : Resampling::Floating;
+  if (pp.bicubic == Bicubic::Pillow) mode = Resampling::Pillow;
+  if (pp.bicubic == Bicubic::OpenCV) mode = Resampling::OpenCV;
+  resample(rgb, width, height, out.rgb.data(), tw, th, tw, false, mode);
   return out;
 }
 ImageInput resize_hy41_video_frame(const uint8_t* rgb, int width, int height, int frames) {

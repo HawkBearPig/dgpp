@@ -752,7 +752,7 @@ bool GrammarState::call_closable() const {
   return true;
 }
 
-bool GrammarState::call_closable_for(const std::string& name) const {
+bool GrammarState::call_closable_for(std::string_view name) const {
   // At the name, before any key: closable unless a strict tool requires one.
   for (const GrammarTool& t : spec_.tools)
     if (t.name == name)
@@ -762,6 +762,7 @@ bool GrammarState::call_closable_for(const std::string& name) const {
 
 void GrammarState::enter(State s) {
   state_ = s;
+  call_lf_ = false;
   match_ = TextMatch{};
   term_.clear();
   if (s == State::kQName) {
@@ -879,6 +880,8 @@ void GrammarState::enter(State s) {
     } else {
       for (const GrammarTool& t : spec_.tools) match_.targets.push_back(t.name);
     }
+    if (vocab_->markers().call_newlines)
+      for (auto& name : match_.targets) name += '\n';
     tool_ = -1;
   } else if (s == State::kKey) {
     // A closed key set, less the keys this call has already used.
@@ -1050,6 +1053,11 @@ void GrammarState::mask(TokenMask* out) const {
       return;
     }
     case State::kTop: {
+      if (m.call_newlines && calls_ > 0) {
+        if (call_lf_) list_mask(out, {m.tool_call_open.id});
+        else list_mask(out, {m.newline.id, vocab_->call_turn_eos()});
+        return;
+      }
       if (spec_.mode == GrammarSpec::Mode::kJsonOrTools) {
         if (dsml() && top_lt_) {
           list_mask(out, {m.dsml.id});
@@ -1118,8 +1126,10 @@ void GrammarState::mask(TokenMask* out) const {
     case State::kName: {
       std::vector<int64_t> ids = match_ids(match_, -1);
       if (match_.complete()) {
-        if (m.mistral_calls || keys_possible_for(match_.emitted)) ids.push_back(m.arg_key_open.id);
-        if (!m.mistral_calls && call_closable_for(match_.emitted)) ids.push_back(m.tool_call_close.id);
+        std::string_view name = match_.emitted;
+        if (m.call_newlines) name.remove_suffix(1);
+        if (m.mistral_calls || keys_possible_for(name)) ids.push_back(m.arg_key_open.id);
+        if (!m.mistral_calls && call_closable_for(name)) ids.push_back(m.tool_call_close.id);
       }
       list_mask(out, ids);
       return;
@@ -1134,7 +1144,7 @@ void GrammarState::mask(TokenMask* out) const {
       return;
     }
     case State::kAfterKey:
-      list_mask(out, {m.arg_value_open.id});
+      list_mask(out, {m.call_newlines && !call_lf_ ? m.newline.id : m.arg_value_open.id});
       return;
     case State::kValue: {
       const GrammarArg* a = current_arg();
@@ -1148,6 +1158,10 @@ void GrammarState::mask(TokenMask* out) const {
       return;
     }
     case State::kAfterValue: {
+      if (m.call_newlines && !call_lf_) {
+        list_mask(out, {m.newline.id});
+        return;
+      }
       // A closed set with every key used has every required key used, so
       // the two conditions are never both false: no dead end.
       std::vector<int64_t> ids;
@@ -1321,7 +1335,7 @@ bool GrammarState::json_allows(const JsonMachine& machine, int64_t closer,
   return machine.allows(*vocab_, id);
 }
 
-bool GrammarState::keys_possible_for(const std::string& name) const {
+bool GrammarState::keys_possible_for(std::string_view name) const {
   for (const GrammarTool& t : spec_.tools)
     if (t.name == name) return !t.constrain_keys || !t.keys.empty();
   return true;
@@ -1447,6 +1461,11 @@ void GrammarState::advance(int64_t id) {
     else
       enter(State::kEnd);
   };
+  if (m.call_newlines && id == m.newline.id &&
+      (state_ == State::kAfterKey || state_ == State::kAfterValue || (state_ == State::kTop && calls_ > 0))) {
+    call_lf_ = true;
+    return;
+  }
   switch (state_) {
     case State::kThink:
       if (id == m.think_close.id)
@@ -1701,6 +1720,7 @@ void GrammarState::advance(int64_t id) {
     case State::kName:
       if (id == m.arg_key_open.id || id == m.tool_call_close.id) {
         // The name is complete: bind the tool; the call's key ledger opens.
+        if (m.call_newlines) match_.emitted.pop_back();
         tool_ = -1;
         used_keys_.clear();
         for (size_t i = 0; i < spec_.tools.size(); ++i)

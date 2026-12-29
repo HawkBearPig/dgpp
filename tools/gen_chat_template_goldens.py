@@ -1138,6 +1138,31 @@ def hy41_cases():
     ]
 
 
+def ling33_cases():
+    system = {"role": "system", "content": "Be concise."}
+    user = {"role": "user", "content": "I'm testing 1234567...\r\n\n  你好 e\u0301. What's new?"}
+    answer = {"role": "assistant", "content": "Sure.", "reasoning_content": "earlier"}
+    again = {"role": "user", "content": [{"type": "text", "text": "And "}, {"type": "text", "text": "now?"}]}
+    tools = [{"type": "function", "function": {"name": "query", "parameters": {
+        "type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
+        "required": ["city", "days"], "additionalProperties": False}, "strict": True}},
+        {"type": "function", "function": {"name": "ping", "parameters": {"type": "object", "properties": {}}}}]
+    calls = {"role": "assistant", "content": None, "reasoning_content": "check",
+             "tool_calls": [{"id": "a", "function": {"name": "query", "arguments": {"city": "天津", "days": 2}}},
+                            {"id": "b", "function": {"name": "ping", "arguments": {}}}]}
+    first = {"role": "tool", "tool_call_id": "a", "content": "result A"}
+    last = {"role": "tool", "tool_call_id": "b", "content": "result B"}
+    return [
+        ("default", {"messages": [user]}),
+        ("plain", {"messages": [system, user], "enable_thinking": False}),
+        ("preserve", {"messages": [user, answer, again]}),
+        ("strip", {"messages": [user, answer, again], "preserve_thinking": False}),
+        ("inline", {"messages": [user, {"role": "assistant", "content": "<think>\nfirst\n</think>\nOK"}, again]}),
+        ("parallel", {"messages": [user, calls, last, first], "tools": tools}),
+        ("ambiguous", {"messages": [user, calls, last, {**first, "tool_call_id": "b"}]}),
+    ]
+
+
 def main():
     import argparse
     ap = argparse.ArgumentParser()
@@ -1155,9 +1180,12 @@ def main():
     is_flint = "flint" in model.lower()
     is_inkling = "inkling" in model.lower()
     is_hy41 = model == "tencent/Hy4.1-flash"
-    cases = (hy41_cases() if is_hy41 else INKLING_CASES if is_inkling else FLINT_CASES if is_flint else MIMO_CASES if is_mimo else
+    is_ling33 = model == "Xylolabs/Ling-3.3-flash-NVFP4"
+    cases = (ling33_cases() if is_ling33 else hy41_cases() if is_hy41 else
+             INKLING_CASES if is_inkling else FLINT_CASES if is_flint else MIMO_CASES if is_mimo else
              QWEN4_CASES if is_qwen4 else QWEN_CASES if is_qwen else GLM4_CASES if is_glm4 else CASES)
     out_path = args.out_opt or args.out or (
+        "tests/data/ling33_prompt_goldens.jsonl" if is_ling33 else
         "tests/data/hy41_prompt_goldens.jsonl" if is_hy41 else
         "tests/data/qwen4_chat_template_goldens.jsonl" if is_qwen4 else
         "tests/data/inkling2_chat_template_goldens.jsonl" if is_inkling else
@@ -1175,7 +1203,7 @@ def main():
     tok_raw = pathlib.Path(tok_path).read_bytes()
     template_hash = f"{fnv1a64(tpl_raw):016x}"
     tok_hash = f"{fnv1a64(tok_raw):016x}"
-    if (not is_hy41 and not is_qwen and not is_qwen4 and not is_glm4 and not is_mimo and not is_flint and not is_inkling
+    if (not is_ling33 and not is_hy41 and not is_qwen and not is_qwen4 and not is_glm4 and not is_mimo and not is_flint and not is_inkling
             and tok_hash != "700b4469fc43f23b"):
         sys.exit(f"unexpected tokenizer revision {tok_hash} — the tokenizer "
                  "goldens are keyed to 700b4469fc43f23b")
@@ -1196,7 +1224,7 @@ def main():
         }
         f.write(json.dumps(header, ensure_ascii=False) + "\n")
         for name, kwargs in cases:
-            rendered = template.render(add_generation_prompt=True, **kwargs) if is_hy41 else template.render(**kwargs)
+            rendered = template.render(add_generation_prompt=True, **kwargs) if is_hy41 or is_ling33 else template.render(**kwargs)
             if not rendered:
                 sys.exit(f"case {name} rendered empty — generator bug")
             ids = tok.encode(rendered).ids

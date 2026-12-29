@@ -35,6 +35,9 @@ struct KdaConfig {
   int num_kda_layers = 34;    // of the 45 text layers
   int spec_width = 3;         // MTP draft reserve, in token positions
   int tp_size = 1;
+  // Direct f/g projections consume the full hidden row. The merged input
+  // then contains only the sharded q, k, v and beta rows.
+  bool direct_gates = false;
 
   static void validate_config(const KdaConfig& c) {
     auto fail = [](const char* what) {
@@ -86,7 +89,7 @@ struct KdaGeometry {
     g.conv_channels = 3 * g.local_proj;
     g.conv_hist = c.conv_width - 1;
     g.conv_state_width = g.conv_hist + c.spec_width;
-    g.in_proj_cols = 2 * c.head_dim + 3 * g.local_proj + g.local_heads;
+    g.in_proj_cols = (c.direct_gates ? 0 : 2 * c.head_dim) + 3 * g.local_proj + g.local_heads;
     g.recurrent_elems =
         static_cast<size_t>(g.local_heads) * c.head_dim * c.head_dim;
     g.recurrent_bytes = g.recurrent_elems * 4;

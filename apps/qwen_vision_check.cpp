@@ -1,4 +1,4 @@
-// The Qwen3.8-Flash-Next vision tower's parity harness (docs/vision.md): one
+// The shared Qwen3-VL vision tower's parity harness (docs/vision.md): one
 // image in, the projected rows out, with every intermediate dumpable for a
 // layer-by-layer comparison against the transformers reference.
 //
@@ -7,13 +7,15 @@
 // WIDTH and HEIGHT are the *processed* canvas, each a multiple of 32 (the
 // tower's visual token is patch 16 times merge 2); the generator's synthetic
 // ramp is what the reference script reproduces pixel for pixel, or read a
-// real processed image from INPUT.rgb.
+// processed image from INPUT.rgb. Ling also accepts a video pair in
+// consecutive RGB frames.
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <regex>
 
 #include "common/cuda_check.hpp"
+#include "models/ling/vision.hpp"
 #include "models/qwen/config.hpp"
 #include "models/qwen/vision.hpp"
 
@@ -24,8 +26,18 @@ int main(int argc, char** argv) {
     return 2;
   }
   try {
-    auto cfg = dgpp::QwenTextConfig::from_json_file(std::string(argv[1]) + "/config.json");
-    if (!cfg.vision) throw std::runtime_error("checkpoint has no vision config");
+    const auto config = std::string(argv[1]) + "/config.json";
+    std::ifstream source(config);
+    const std::string raw(std::istreambuf_iterator<char>(source), {});
+    const auto parsed = dgpp::minijson::parse_document(raw);
+    const auto vision = [&] {
+      const auto* type = parsed.root.find("model_type");
+      if (type && type->as_string() == "bailing_moe_v3_vl")
+        return dgpp::ling::Vision::config(argv[1], parsed.root.at("text_config").at("hidden_size").as_int());
+      auto cfg = dgpp::QwenTextConfig::from_json_file(config);
+      if (!cfg.vision) throw std::runtime_error("checkpoint has no vision config");
+      return *cfg.vision;
+    }();
     dgpp::ImageInput image;
     image.grid = dgpp::QwenVisionConfig::kGrid;
     image.width = std::stoi(argv[2]);
@@ -47,6 +59,10 @@ int main(int argc, char** argv) {
       }
     if (argc >= 7 && std::string_view(argv[6]) != "-") {
       std::ifstream f(argv[6], std::ios::binary | std::ios::ate);
+      if (vision.bailing && f && f.tellg() == static_cast<std::streamoff>(image.rgb.size() * 2)) {
+        image.frames = 2;
+        image.rgb.resize(image.rgb.size() * 2);
+      }
       if (!f || f.tellg() != static_cast<std::streamoff>(image.rgb.size()))
         throw std::invalid_argument("RGB fixture size does not match dimensions");
       f.seekg(0);
@@ -56,7 +72,7 @@ int main(int argc, char** argv) {
     cudaStream_t stream;
     DGPP_CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     {
-      dgpp::QwenVisionEncoder encoder(*cfg.vision, argv[1], stream);
+      dgpp::QwenVisionEncoder encoder(vision, argv[1], stream);
       dgpp::QwenVisionEncoder::Trace trace;
       const std::regex filter(argc == 8 ? argv[7] : ".*");
       if (argc >= 6 && std::string_view(argv[5]) != "-") {
@@ -74,7 +90,7 @@ int main(int argc, char** argv) {
         };
       }
       const auto* output = encoder.encode(image, trace);
-      std::vector<uint16_t> data(static_cast<size_t>(image.tokens) * cfg.hidden_size);
+      std::vector<uint16_t> data(static_cast<size_t>(image.tokens) * vision.output);
       DGPP_CUDA_OK(
           cudaMemcpyAsync(data.data(), output, data.size() * 2, cudaMemcpyDeviceToHost, stream));
       DGPP_CUDA_OK(cudaStreamSynchronize(stream));

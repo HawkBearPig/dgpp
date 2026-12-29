@@ -217,7 +217,8 @@ VideoInput prepare_video(const minijson::Value& value, const std::string& param,
     throw ImageInputError("video_url must contain a string url", param + ".url");
   const bool glimmer = processor == VideoProcessor::Glimmer;
   const bool hy41 = processor == VideoProcessor::Hy41;
-  double fps = glimmer || hy41 ? 2 : 1;
+  const bool ling = processor == VideoProcessor::Ling;
+  double fps = processor == VideoProcessor::MiniMax ? 1 : 2;
   if (const auto* rate = value.find("fps")) {
     if (!rate->is_number() || !std::isfinite(rate->as_double()) || rate->as_double() <= 0 ||
         rate->as_double() > 30)
@@ -252,6 +253,9 @@ VideoInput prepare_video(const minijson::Value& value, const std::string& param,
       // endpoint-inclusive, nearest-even samples. No temporal padding.
       const double selected = std::clamp(total / source_fps * fps, 2.0, double(kHy41MaxVideoFrames));
       count = std::min(total, int(selected));
+    } else if (ling) {
+      const int cap = std::max(1, std::min(512, total) / 2 * 2);
+      count = int(std::clamp(total / source_fps * fps, 1.0, double(cap)));
     } else if (glimmer) {
       // Bound the rate by the source *before* rounding down to pairs.
       // A one-frame clip is padded to one temporal patch below.
@@ -265,15 +269,22 @@ VideoInput prepare_video(const minijson::Value& value, const std::string& param,
     const double step = count == 1 ? 0 : double(total - 1) / (count - 1);
     for (int i = 1; i < count; ++i) {
       // Match NumPy linspace's order of operations at half-way ties.
-      const double index = hy41 ? i * step : double(i) * (total - 1) / (count - 1);
-      indices[i] = glimmer ? int(index) : int(std::nearbyint(index));
+      const double index = hy41 || ling ? i * step : double(i) * (total - 1) / (count - 1);
+      indices[i] = glimmer || ling ? int(index) : int(std::nearbyint(index));
     }
+    if (ling && count > 1) indices.back() = total - 1;
     // The processor's total pixel budget applies to raw selected frames.
     // Reserve an extra frame before sizing an odd final temporal pair.
     const int padded = hy41 ? count : (count + 1) / 2 * 2;
     const int max_tokens = glimmer ? 256 : std::min(768, 57600 / padded);
     ImagePreprocess preprocess{28, glimmer ? 1 : 4, max_tokens, false, max_tokens};
     preprocess.glimmer = glimmer;
+    if (ling) {
+      preprocess.grid = kQwenImageGrid;
+      preprocess.min_tokens = 128;
+      preprocess.max_tokens = std::clamp(65536 / count, 134, kMaxImageTokens);
+      preprocess.bicubic = Bicubic::OpenCV;
+    }
     Decoder input(bytes);
     std::vector<ImageInput> frames;
     frames.reserve(padded);
@@ -293,7 +304,7 @@ VideoInput prepare_video(const minijson::Value& value, const std::string& param,
     if (hy41) return {std::move(frames), {}};
     if (count % 2) frames.push_back(frames.back());
     VideoInput out;
-    const int group = glimmer ? 2 : 8;
+    const int group = glimmer || ling ? 2 : 8;
     for (int at = 0; at < padded; at += group) {
       ImageInput segment = std::move(frames[at]);
       segment.frames = std::min(group, padded - at);
@@ -301,7 +312,12 @@ VideoInput prepare_video(const minijson::Value& value, const std::string& param,
       for (int i = 1; i < segment.frames; ++i)
         segment.rgb.insert(segment.rgb.end(), frames[at + i].rgb.begin(), frames[at + i].rgb.end());
       validate_image_pixels(segment, true);
-      for (int i = 0; i < segment.frames; i += 2) out.timestamps.push_back(times[indices[at + i]]);
+      if (ling) {
+        const double mid = (at + std::min(at + 1, count - 1)) * 0.5;
+        out.timestamps.push_back(mid / (double(count) / total * source_fps));
+      } else {
+        for (int i = 0; i < segment.frames; i += 2) out.timestamps.push_back(times[indices[at + i]]);
+      }
       out.segments.push_back(std::move(segment));
     }
     return out;

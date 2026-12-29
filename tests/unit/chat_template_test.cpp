@@ -70,6 +70,19 @@ DGPP_TEST(chat_template_boolean_test_distinguishes_numbers_and_strings) {
         "True:False;True:False;False:True;False:True;False:True;False:True;False:True;False:True;");
 }
 
+DGPP_TEST(chat_template_maps_and_matches_parallel_call_ids) {
+  equal(render("{% set ids = [{'id': 1}, {'id': '1'}, {}, {'id': 1}, {'id': none}]"
+               "|map(attribute='id', default='')|list %}"
+               "{{ ids|tojson }} {{ ids.index('1') }} {{ ids.count(1) }} {{ ids.count('2') }} "
+               "{{ ids[0] is integer }} {{ true is integer }} {{ '1' is not integer }}"),
+        R"([1, "1", "", 1, null] 1 2 0 True False True)");
+  equal(render("{{ [a, b].index(b) }}", numbers(kMax - 1, kMax)), "1");
+  rejects("\n{{ [].index(1) }}", {}, "value is absent");
+  rejects("\n{{ [].count() }}", {}, "take one argument");
+  rejects("\n{{ []|map(attribute='a.b') }}", {}, "single map key");
+  rejects("\n{{ []|map('lower') }}", {}, "keyword arguments");
+}
+
 DGPP_TEST(chat_template_replace_nonempty_pattern) {
   equal(render("{{ 'aaaa'|replace('aa', 'b') }}"), "bb");
   equal(render("{{ 'abc'|replace('b', '') }}"), "ac");

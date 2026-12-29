@@ -120,6 +120,10 @@ struct MoeConfig {
   // other family (no bytes). Set with experts_exl3 bound.
   bool exl3_experts = false;
   MoeRouterMode router_mode = MoeRouterMode::SigmoidBias;
+  // Keep the best topk_groups of route_groups contiguous expert groups.
+  // Each group's key is the sum of its two highest bias-corrected scores.
+  int route_groups = 1;
+  int topk_groups = 1;
 
   // Weight bytes of one routed expert (payload + block scales): the number
   // the traffic model charges per selected expert.
@@ -150,6 +154,12 @@ struct MoeConfig {
     if (c.top_k > c.n_experts) fail("top_k must not exceed n_experts");
     if (c.n_experts > 4096)
       fail("n_experts must be <= 4096 (router smem: 2*n_experts floats)");
+    if (c.route_groups < 1 || c.route_groups > 32 || c.topk_groups < 1 ||
+        c.topk_groups > c.route_groups || c.n_experts % c.route_groups ||
+        (c.route_groups > 1 && (c.router_mode != MoeRouterMode::SigmoidBias ||
+                               c.n_experts / c.route_groups < 2 ||
+                               c.top_k > c.topk_groups * (c.n_experts / c.route_groups))))
+      fail("invalid route_groups or topk_groups");
     if (c.n_shared_experts != 0 && c.n_shared_experts != 1)
       fail("n_shared_experts must be 0 or 1");
     if (!(c.swiglu_limit > 0)) fail("swiglu_limit must be positive");

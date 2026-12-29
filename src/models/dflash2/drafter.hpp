@@ -75,6 +75,10 @@ struct DFlash2Host {
   const RopeScaling* rope = nullptr;  // the target's ramp (null: the draft's own theta)
   int64_t* session_pos = nullptr;     // device [max_requests]: the committed ends
   int64_t* decode_tokens = nullptr;   // device d_tokens_: the fixed batch's feeds sit behind the decode rows
+  // Ling uses compressed latent pages and an MoE backbone. The common
+  // drafter still owns the feeds, Markov selector, confidence and sampling.
+  std::function<void(int slots, const int* reqs, bool capture, const int64_t* pos,
+                     uint16_t* residual, uint16_t* hidden)> mla_layers;
   // the target's pool: the draft planes ride its block table.
   const int32_t* device_tables = nullptr;  // PagedBlockTable::device_tables()
   int total_blocks = 0;

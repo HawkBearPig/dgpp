@@ -391,6 +391,45 @@ __global__ void moe_router_select_kernel(const float* __restrict__ scores,
                                sel_smem, sel_smem + n_experts, threadIdx.x);
 }
 
+// Group-limited noaux_tc. One warp owns a contiguous group. Use the
+// corrected scores only for selection. The final weights still come from
+// the original sigmoid row. Ties use the lower group or expert index.
+__global__ void select_router_groups(const float* scores, const float* biased,
+                                     int32_t* ids, float* weights, int experts, int top_k,
+                                     int keep, float scale, int normalize) {
+  dgpp_pdl_wait();
+  extern __shared__ float row[];
+  __shared__ float group_scores[32];
+  const int lane = threadIdx.x % 32, group = threadIdx.x / 32;
+  const int groups = blockDim.x / 32, width = experts / groups;
+  const int base = group * width, offset = blockIdx.x * experts;
+  float best = -INFINITY, second = -INFINITY;
+  for (int i = lane; i < width; i += 32) {
+    const float v = biased[offset + base + i];
+    row[base + i] = scores[offset + base + i];
+    row[experts + base + i] = v;
+    second = fmaxf(second, fminf(best, v));
+    best = fmaxf(best, v);
+  }
+  for (int d = 16; d; d >>= 1) {
+    const float a = __shfl_xor_sync(0xffffffffu, best, d);
+    const float b = __shfl_xor_sync(0xffffffffu, second, d);
+    second = fmaxf(fmaxf(second, b), fminf(best, a));
+    best = fmaxf(best, a);
+  }
+  const float key = best + second;
+  if (!lane) group_scores[group] = key;
+  __syncthreads();
+  const float other = lane < groups ? group_scores[lane] : -INFINITY;
+  const int rank = __popc(__ballot_sync(0xffffffffu, other > key || (other == key && lane < group)));
+  if (rank >= keep)
+    for (int i = lane; i < width; i += 32) row[experts + base + i] = -INFINITY;
+  __syncthreads();
+  if (group == 0)
+    router_select_warp<kRouterSigmoid>(scores, biased, ids, weights, blockIdx.x, experts, top_k,
+                                       scale, normalize, row, row + experts, lane, true);
+}
+
 __global__ void moe_swiglu_clamp_kernel(const uint16_t* __restrict__ gate,
                                         const uint16_t* __restrict__ up,
                                         uint16_t* __restrict__ out,
@@ -1221,6 +1260,36 @@ void launch_moe_router(const uint16_t* hidden, const uint16_t* gate,
                     /*bias_required=*/!softmax);
   if (cfg.n_experts > 65535 || tokens > 65535)
     throw std::invalid_argument("moe_router: grid dimension overflow");
+  if (cfg.route_groups > cfg.topk_groups) {
+    const int e = cfg.n_experts, h = cfg.hidden;
+    const bool vector = h % 8 == 0 && aligned16(hidden) && aligned16(gate);
+    if (allow_tiled && vector && h == 4096 && e == 512 && tokens >= 8) {
+      // Ling's grouped sigmoid router. Keep the scalar warp's dot and
+      // reduction order. Sweep the gate in bands of eight activations.
+      const auto launch = [&]<int Rows, int Experts>() {
+        constexpr int band = 8, warps = 4, blocks = (band / Rows) * (512 / Experts) / warps;
+        const dim3 grid(blocks, (tokens + band - 1) / band);
+        grouped_router_dots_kernel<kRouterSigmoid, Rows, Experts, warps, band, 4096, 512>
+            <<<grid, 32 * warps, 0, stream>>>(hidden, gate, bias, scores, biased, tokens, h, e);
+        DGPP_CUDA_OK(cudaGetLastError());
+      };
+      if (tokens <= 16) launch.template operator()<2, 1>();
+      else if (tokens <= 64) launch.template operator()<4, 4>();
+      else launch.template operator()<8, 4>();
+    } else if (allow_tiled && vector && tokens >= kRouterTileTokens) {
+      launch_router_dots_tiled<kRouterSigmoid, kRouterTileExpertsWide>(
+          hidden, gate, bias, scores, biased, tokens, h, e, stream);
+    } else {
+      const dim3 grid((e + kRouterDotWarps - 1) / kRouterDotWarps, tokens);
+      moe_router_dots_kernel<kRouterSigmoid><<<grid, kRouterDotThreads, 0, stream>>>(
+          hidden, gate, bias, scores, biased, tokens, h, e, vector, nullptr, nullptr, 0, 0.f, 0, nullptr);
+      DGPP_CUDA_OK(cudaGetLastError());
+    }
+    select_router_groups<<<tokens, cfg.route_groups * 32, 2 * e * sizeof(float), stream>>>(
+        scores, biased, ids, weights, e, cfg.top_k, cfg.topk_groups, cfg.routed_scaling_factor, cfg.norm_topk_prob);
+    DGPP_CUDA_OK(cudaGetLastError());
+    return;
+  }
   // Sweep all experts over one band of rows while those activations
   // are hot. A single expert per warp keeps small batches parallel.
   // Larger tiles reuse both operands. The two-launch path leaves the
@@ -2078,7 +2147,7 @@ namespace {
 // Rank the slots once per tile and share their addresses and weights
 // across the columns. Equal expert IDs retain their input order. A
 // separate shared branch (Qwen) is added later by the caller.
-template <int K, class OutT, class DownT>
+template <int K, class OutT, class DownT, bool AddShared = false>
 __global__ void accum_ordered_vec_kernel(OutT* __restrict__ out, const DownT* __restrict__ down,
                                           size_t stride, const int32_t* __restrict__ slot_row,
                                           const int32_t* __restrict__ ids, const float* __restrict__ weights,
@@ -2091,7 +2160,9 @@ __global__ void accum_ordered_vec_kernel(OutT* __restrict__ out, const DownT* __
   const int h = (blockIdx.x * blockDim.x + threadIdx.x) * width;
   auto* dst = reinterpret_cast<Output*>(out + static_cast<size_t>(token) * hidden);
   if (positions && positions[token] < 0) {
-    if (h < hidden) dst[h / width] = Output{};
+    if constexpr (!AddShared) {
+      if (h < hidden) dst[h / width] = Output{};
+    }
     return;
   }
   __shared__ int row[K];
@@ -2109,6 +2180,8 @@ __global__ void accum_ordered_vec_kernel(OutT* __restrict__ out, const DownT* __
   }
   __syncthreads();
   if (h >= hidden) return;
+  Output base;
+  if constexpr (AddShared) base = dst[h / width];
   Input values[K + 1];
 #pragma unroll
   for (int j = 0; j < K; ++j)
@@ -2122,10 +2195,15 @@ __global__ void accum_ordered_vec_kernel(OutT* __restrict__ out, const DownT* __
 #pragma unroll
     for (int j = 0; j < K; ++j) acc = __fmaf_rn(w[j], down_value(values[j].value[i]), acc);
     if (shared_row0 >= 0) acc = __fmaf_rn(1.f, down_value(values[K].value[i]), acc);
-    if constexpr (std::is_same_v<OutT, float>)
+    if constexpr (AddShared) {
+      // Ling rounds its routed branch independently before the BF16 add.
+      const float routed = bf16_bits_to_float(float_to_bf16_bits(acc));
+      result.value[i] = float_to_bf16_bits(bf16_bits_to_float(base.value[i]) + routed);
+    } else if constexpr (std::is_same_v<OutT, float>) {
       result.value[i] = acc;
-    else
+    } else {
       result.value[i] = float_to_bf16_bits(acc);
+    }
   }
   dst[h / width] = result;
 }
@@ -2184,6 +2262,24 @@ void launch_moe_accum_ordered_f32(float* out, const float* down,
   launch_accum_ordered_t<float>(out, down, down_stride, slot_row, slot_ids,
                                 slot_w, shared_row0, tokens, top_k, hidden,
                                 stream, positions);
+}
+
+void launch_moe_add_routed8(uint16_t* shared, const void* down, bool bf16_down,
+                            const int32_t* slot_row, const int32_t* ids, const float* weights,
+                            int tokens, int hidden, cudaStream_t stream, const int64_t* positions) {
+  if (tokens <= 0) return;
+  if (tokens > 65535 || hidden <= 0 || hidden % 8 || !shared || !down || !ids || !weights ||
+      !slot_row || !aligned16(shared) || !aligned16(down))
+    throw std::invalid_argument("moe add routed8: invalid arguments");
+  const auto launch = [&]<class T>() {
+    constexpr int threads = 128, tile = threads * (16 / sizeof(T));
+    accum_ordered_vec_kernel<8, uint16_t, T, true>
+        <<<dim3((hidden + tile - 1) / tile, tokens), threads, 0, stream>>>(
+            shared, static_cast<const T*>(down), hidden, slot_row, ids, weights, -1, hidden, positions);
+    DGPP_CUDA_OK(cudaGetLastError());
+  };
+  if (bf16_down) launch.template operator()<uint16_t>();
+  else launch.template operator()<float>();
 }
 
 void launch_moe_accum_ordered_bf16down(uint16_t* out, const uint16_t* down, size_t down_stride,
@@ -4443,15 +4539,29 @@ __device__ __forceinline__ uint32_t decode_pair_bf16_mx(uint32_t byte, float s) 
 // finished dot), 32 = MXFP4 (e8m0 per 32, no global; DeepSeek-V4.1-Flash's
 // routed experts, 2026-09-14). A stage's 64 k spans 4 or 2 scale bytes per
 // row; the ring keeps 4 bytes per row either way.
-template <typename OutT, int kGroup, int TileRows, int WarpK = 0>
+template <typename OutT, int kGroup, int TileRows, int WarpK = 0, bool Ling = false>
 __global__ __launch_bounds__(fp4_ldm::kThreads, 2) void moe_grouped_mma_fp4_ldm_kernel(
     const uint16_t* __restrict__ act, size_t act_stride, int act_vec,
     const int32_t* __restrict__ act_rows, const MoeSegment* __restrict__ segs,
     const MoeExpertView* __restrict__ views, int which, OutT* __restrict__ out, size_t out_stride,
-    int n, int k, int m_tiles) {
+    int n, int k, int m_tiles, float limit = 0.f) {
   dgpp_pdl_wait();
   using namespace fp4_ldm;
   static_assert(TileRows == 16 || TileRows == 64);
+  // Ling uses compact 64-row segments. For the two projections sharing
+  // an input tile, each warp owns matching sets of eight gate and up
+  // columns. Keep the two original k16 chains and the two global scales.
+  static_assert(!Ling || (TileRows == 64 && kGroup == kFp4Group && !WarpK));
+  constexpr bool paired = Ling && std::is_same_v<OutT, uint16_t>;
+  if constexpr (Ling) {
+    k = paired ? 4096 : 320;
+    act_stride = k;
+    n = paired ? 320 : 4096;
+    out_stride = n;
+    act_vec = 1;
+    which = paired ? 0 : 2;
+    m_tiles = 1;
+  }
   constexpr size_t tile_a_bytes = size_t(TileRows) * A_PAD * 2;
   constexpr size_t tile_slot_bytes = tile_a_bytes + kCodeBytes + kScaleBytes;
   static_assert(kGroup == 16 || kGroup == 32, "the fp4 scale group");
@@ -4473,7 +4583,8 @@ __global__ __launch_bounds__(fp4_ldm::kThreads, 2) void moe_grouped_mma_fp4_ldm_
   const int z1 = min(seg.rows, z0 + TileRows);
   const MoeExpertView v = views[seg.expert * 3 + which];
   const float g = kGroup == kFp4Group ? *v.fp4_global : 1.f;
-  const int n0 = n_tile * BN;
+  const int n0 = n_tile * (paired ? BN / 2 : BN);
+  const MoeExpertView up = paired ? views[seg.expert * 3 + 1] : v;
   const size_t payload_stride = static_cast<size_t>(k) / 2;
   const size_t scale_stride = static_cast<size_t>(k) / kGroup;
   const int tid = static_cast<int>(threadIdx.x);
@@ -4486,12 +4597,16 @@ __global__ __launch_bounds__(fp4_ldm::kThreads, 2) void moe_grouped_mma_fp4_ldm_
   // Weight tile copies: thread t -> n-row t/2, 16-byte half t%2 of the
   // row's 32 code bytes; threads < BN copy their row's four scale bytes.
   const int b_row = tid / 2, b_half = tid % 2;
-  const int gn = n0 + b_row;
+  // For the fused tile, rows 0..63 hold gate and 64..127 hold up.
+  const int gn = n0 + (paired ? b_row % 64 : b_row);
   const bool b_ok = gn < n;
-  const uint8_t* b_codes = v.payload + static_cast<size_t>(b_ok ? gn : 0) * payload_stride;
+  const uint8_t* b_codes = (paired && b_row >= 64 ? up.payload : v.payload) +
+                           static_cast<size_t>(b_ok ? gn : 0) * payload_stride;
   const int s_row = tid;  // < BN
-  const bool s_ok = tid < BN && n0 + tid < n;
-  const uint8_t* s_scales = v.fp4_scales + static_cast<size_t>(s_ok ? n0 + tid : 0) * scale_stride;
+  const int sn = n0 + (paired ? tid % 64 : tid);
+  const bool s_ok = tid < BN && sn < n;
+  const uint8_t* s_scales = (paired && tid >= 64 ? up.fp4_scales : v.fp4_scales) +
+                            static_cast<size_t>(s_ok ? sn : 0) * scale_stride;
   const int stages = (k + BK - 1) / BK;
   // cp.async needs its width's alignment at every row: 16-byte code copies
   // need k % 32 == 0 (else two 8-byte ones — k % 16 == 0 keeps those
@@ -4644,7 +4759,7 @@ __global__ __launch_bounds__(fp4_ldm::kThreads, 2) void moe_grouped_mma_fp4_ldm_
       uint32_t sc4[2];
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
-        const int bn = wn * 16 + j * 8 + r;
+        const int bn = paired ? j * 64 + wn * 8 + r : wn * 16 + j * 8 + r;
         sc4[j] = *reinterpret_cast<const uint32_t*>(scales + static_cast<size_t>(bn) * kGroupsPerRow);
       }
 #pragma unroll
@@ -4656,7 +4771,7 @@ __global__ __launch_bounds__(fp4_ldm::kThreads, 2) void moe_grouped_mma_fp4_ldm_
         uint32_t bfrag[2][2];
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
-          const int bn = wn * 16 + j * 8 + r;
+          const int bn = paired ? j * 64 + wn * 8 + r : wn * 16 + j * 8 + r;
           const uint2 w = *reinterpret_cast<const uint2*>(
               codes + static_cast<size_t>(bn) * kRawStride + (kk / 16) * 8);
           const uint8_t sc = static_cast<uint8_t>((sc4[j] >> (8 * (kk / kGroup))) & 0xFFu);
@@ -4694,23 +4809,48 @@ __global__ __launch_bounds__(fp4_ldm::kThreads, 2) void moe_grouped_mma_fp4_ldm_
     wait<0>();
     __syncthreads();  // the ring is free for the next m-tile's prologue
 
-    // Epilogue: the warp's [TileRows x 16] slice; ÷g once per finished dot.
+    if constexpr (Ling) {
 #pragma unroll
-    for (int i = 0; i < TileRows / 16; ++i) {
-      const int row_lo = i * 16 + r;
+      for (int i = 0; i < TileRows / 16; ++i) {
 #pragma unroll
-      for (int j = 0; j < 2; ++j) {
-        const int gcol = n0 + wn * 16 + j * 8 + cc;
-        auto st = [&](int row_off, int col_off, float val) {
-          const int mm = row_lo + row_off;
-          if (mm < m_rows && gcol + col_off < n)
-            fp8_gemv::store_dot(out + static_cast<size_t>(seg.row0 + m0 + mm) * out_stride + gcol + col_off,
-                                kGroup == kFp4Group ? __fdiv_rn(val, g) : val);
-        };
-        st(0, 0, acc[i][j][0]);
-        st(0, 1, acc[i][j][1]);
-        st(8, 0, acc[i][j][2]);
-        st(8, 1, acc[i][j][3]);
+        for (int h = 0; h < 2; ++h) {
+          const int row = 16 * i + r + 8 * h;
+          if (row >= m_rows) continue;
+          auto* dst = out + size_t(seg.row0 + m0 + row) * out_stride + n0 + cc;
+          if constexpr (paired) {
+            // slot_swiglu reproduces the two BF16 stores and the
+            // rounding after SiLU before multiplying by up.
+            auto pair = [&](int a) {
+              return slot_swiglu(__fdiv_rn(acc[i][0][a], g), __fdiv_rn(acc[i][1][a], *up.fp4_global), limit);
+            };
+            *reinterpret_cast<ushort2*>(dst + wn * 8) = make_ushort2(pair(2 * h), pair(2 * h + 1));
+          } else {
+#pragma unroll
+            for (int j = 0; j < 2; ++j)
+              *reinterpret_cast<float2*>(dst + wn * 16 + j * 8) =
+                  make_float2(__fdiv_rn(acc[i][j][2 * h], g), __fdiv_rn(acc[i][j][2 * h + 1], g));
+          }
+        }
+      }
+    } else {
+      // Epilogue: the warp's [TileRows x 16] slice; ÷g once per finished dot.
+#pragma unroll
+      for (int i = 0; i < TileRows / 16; ++i) {
+        const int row_lo = i * 16 + r;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          const int gcol = n0 + wn * 16 + j * 8 + cc;
+          auto st = [&](int row_off, int col_off, float val) {
+            const int mm = row_lo + row_off;
+            if (mm < m_rows && gcol + col_off < n)
+              fp8_gemv::store_dot(out + static_cast<size_t>(seg.row0 + m0 + mm) * out_stride + gcol + col_off,
+                                  kGroup == kFp4Group ? __fdiv_rn(val, g) : val);
+          };
+          st(0, 0, acc[i][j][0]);
+          st(0, 1, acc[i][j][1]);
+          st(8, 0, acc[i][j][2]);
+          st(8, 1, acc[i][j][3]);
+        }
       }
     }
   }
@@ -6360,6 +6500,27 @@ void launch_moe_grouped_mma_fp8_reg_f32(const uint16_t* act, size_t act_stride, 
   else
     launch_moe_grouped_mma_fp8_reg<float, 64>(act, act_stride, act_rows, segs, n_segs, views, which, out, out_stride, n, k,
                                               stream);
+}
+
+void launch_ling_nvfp4_prefill(const uint16_t* hidden, const int32_t* rows, const MoeSegment* tiles,
+                                int count, const MoeExpertView* views, uint16_t* act, float* down,
+                                float limit, cudaStream_t stream) {
+  using namespace fp4_ldm;
+  if (count <= 0) return;
+  if (count > 65535 || !hidden || !rows || !tiles || !views || !act || !down)
+    throw std::invalid_argument("Ling NVFP4: invalid tiled prefill buffers or grid");
+  constexpr size_t smem = kStages * (64 * A_PAD * 2 + kCodeBytes + kScaleBytes);
+  static_assert(smem <= 48 * 1024);
+  // Five 64-column pairs cover the 320 channels exactly. Down consumes
+  // their rounded products in expert order and leaves FP32 partials.
+  moe_grouped_mma_fp4_ldm_kernel<uint16_t, kFp4Group, 64, 0, true>
+      <<<dim3(320 / (BN / 2), count), kThreads, smem, stream>>>(
+          hidden, 4096, 1, rows, tiles, views, 0, act, 320, 320, 4096, 1, limit);
+  DGPP_CUDA_OK(cudaGetLastError());
+  moe_grouped_mma_fp4_ldm_kernel<float, kFp4Group, 64, 0, true>
+      <<<dim3(4096 / BN, count), kThreads, smem, stream>>>(
+          act, 320, 1, nullptr, tiles, views, 2, down, 4096, 4096, 320, 1);
+  DGPP_CUDA_OK(cudaGetLastError());
 }
 
 void launch_moe_grouped_mma_fp4_bf16(const uint16_t* act, size_t act_stride, const MoeSegment* segs,

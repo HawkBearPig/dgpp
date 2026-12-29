@@ -578,7 +578,7 @@ class ExprParser {
       const bool inv = accept_kw("not");
       if (peek().t != ETok::T::Ident) fail(line_, "'is' needs a test name");
       static const char* kTests[] = {"defined",  "undefined", "none", "string", "mapping",
-                                     "iterable", "sequence",  "true", "false",  "boolean"};
+                                     "iterable", "sequence",  "true", "false",  "boolean", "integer"};
       ExprPtr e = make(Expr::Tag::Test);
       e->name = peek().s;
       e->inverted = inv;
@@ -656,7 +656,7 @@ class ExprParser {
           e->name != "replace" && e->name != "length" && e->name != "trim" &&
           e->name != "default" && e->name != "string" && e->name != "safe" &&
           e->name != "items" && e->name != "float" && e->name != "dictsort" &&
-          e->name != "unique" && e->name != "list" && e->name != "sort")
+          e->name != "unique" && e->name != "list" && e->name != "sort" && e->name != "map")
         fail(line_, "unsupported filter '" + e->name + "'");
       a = std::move(e);
     }
@@ -1206,6 +1206,7 @@ bool Value::truthy() const {
 }
 
 bool Value::equals(const Value& o) const {
+  if (kind_ == Kind::Int && o.kind_ == Kind::Int) return i_ == o.i_;
   if ((kind_ == Kind::Int || kind_ == Kind::Double) &&
       (o.kind_ == Kind::Int || o.kind_ == Kind::Double)) {
     const double a = kind_ == Kind::Int ? static_cast<double>(i_) : d_;
@@ -1413,6 +1414,14 @@ Value Value::get_attr(std::string_view name) const {
     case Kind::Namespace:
       for (const auto& m : *object_)
         if (m.first == name) return m.second;
+      return Value();
+    case Kind::List:
+      if (name == "count" || name == "index") {
+        Value v;
+        v.kind_ = Kind::Method;
+        v.method_ = name == "count" ? 9 : 10;
+        return v;
+      }
       return Value();
     case Kind::String:
       if (name == "split" || name == "strip" || name == "startswith" ||
@@ -1646,6 +1655,19 @@ struct Renderer {
 
   Value call_method(int method, const Value& recv,
                     const std::vector<Value>& args) {
+    if (method == 9 || method == 10) {
+      if (args.size() != 1) fail(ctx_.line, "list.count() and list.index() take one argument");
+      int64_t count = 0;
+      const auto& items = recv.as_list();
+      for (size_t i = 0; i < items.size(); ++i) {
+        step();
+        if (!items[i].equals(args[0])) continue;
+        if (method == 10) return Value::integer(static_cast<int64_t>(i));
+        ++count;
+      }
+      if (method == 10) fail(ctx_.line, "list.index(): value is absent");
+      return Value::integer(count);
+    }
     if (method == 1) {  // items()
       if (recv.kind() != Value::Kind::Map)
         fail(ctx_.line, "'items' called on a non-map");
@@ -1731,6 +1753,30 @@ struct Renderer {
   Value apply_filter(const Expr& e, const Value& v,
                      const std::vector<Value>& args) {
     const std::string& name = e.name;
+    if (name == "map") {
+      // Ling orders tool responses by mapping both lists to their call IDs.
+      if (!args.empty() || v.kind() != Value::Kind::List)
+        fail(ctx_.line, "map: expected a list and keyword arguments");
+      if (v.as_list().size() > kRangeElements) fail(ctx_.line, "resource limit: collection elements");
+      Value attribute, fallback;
+      for (const auto& [key, expr] : e.kwargs) {
+        if (key == "attribute" && !attribute.is_defined()) attribute = eval(*expr);
+        else if (key == "default" && !fallback.is_defined()) fallback = eval(*expr);
+        else fail(ctx_.line, "map: unsupported or repeated argument '" + key + "'");
+      }
+      if (attribute.kind() != Value::Kind::String || attribute.as_string().empty() ||
+          attribute.as_string().find('.') != std::string::npos || is_all_digits(attribute.as_string()))
+        fail(ctx_.line, "map: attribute must be a single map key");
+      std::vector<Value> out;
+      out.reserve(v.as_list().size());
+      for (const auto& item : v.as_list()) {
+        step();
+        Value mapped = item.get_item(attribute);
+        if (!mapped.is_defined() && fallback.kind() != Value::Kind::Null) mapped = fallback;
+        out.push_back(std::move(mapped));
+      }
+      return Value::list_value(std::move(out));
+    }
     if (name == "list") {
       if (!args.empty() || !e.kwargs.empty()) fail(ctx_.line, "list: takes no arguments");
       if (v.kind() == Value::Kind::List) return v;
@@ -2352,6 +2398,8 @@ struct Renderer {
           r = v.kind() == Value::Kind::String;
         else if (e.name == "boolean")
           r = v.kind() == Value::Kind::Bool;
+        else if (e.name == "integer")
+          r = v.kind() == Value::Kind::Int;
         else if (e.name == "mapping")
           r = v.kind() == Value::Kind::Map;  // namespaces are not mappings
         else if (e.name == "sequence")

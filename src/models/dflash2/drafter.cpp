@@ -48,6 +48,8 @@ void validate_host(const DFlash2Config& cfg, const DFlash2Host& h) {
   cfg.validate_against(
       DFlash2TargetShape{h.hidden, h.target_vocab, h.num_target_layers,
                          h.position_limit > 0 ? h.position_limit : int64_t{h.max_context}});
+  if (cfg.backbone == DFlash2Config::Backbone::LingMLA && !h.mla_layers)
+    throw std::invalid_argument("Ling DSpark requires an MLA draft stack");
   if (h.tp_world < 0 || h.tp_world > h.world)
     throw std::invalid_argument("DFlash2: tp_world must be in [0, world]");
   const int tw = h.tp_world > 0 ? h.tp_world : h.world;
@@ -227,7 +229,7 @@ void DFlash2Drafter::init(const DFlash2Host& h, const DFlash2Config& cfg, DFlash
   DGPP_CUDA_OK(cudaMalloc(&df_topk_ws_, df_topk_ws_bytes_));
   DGPP_CUDA_OK(cudaMalloc(&df_hidden32_, static_cast<size_t>(BR) * cfg_.selector_rank * 4));
   DGPP_CUDA_OK(cudaMalloc(&df_sel_ws_, dflash2_selector_ws_elems(df_batch_, D, cfg_.selector_top_k) * 4));
-  if (cfg_.backbone == DFlash2Config::Backbone::MiniMaxM3 || cfg_.backbone == DFlash2Config::Backbone::DSparkQwen3 ||
+  if (cfg_.markov_head() ||
       ink) {
     DGPP_CUDA_OK(
         cudaMalloc(&df_markov_logits_, static_cast<size_t>(df_batch_) * h.vocab_count * 4));
@@ -474,7 +476,7 @@ void DFlash2Drafter::plan_entries(const DFlash2Config& cfg, int world, int decod
                   dflash2_topk_ws_bytes(V, BR, K) + BR * (RANK * 4 + 2 * K * 4) + BD * 4});
   if (cfg.backbone == DFlash2Config::Backbone::MiniMaxM3)
     out->push_back({"MiniMax full-vocabulary Markov step", BW * (V * 4 + K * 8 + 8)});
-  if (cfg.backbone == DFlash2Config::Backbone::DSparkQwen3)
+  if (cfg.backbone == DFlash2Config::Backbone::DSparkQwen3 || cfg.backbone == DFlash2Config::Backbone::LingMLA)
     out->push_back({"DSpark full-vocabulary Markov step", BW * (V * 4 + K * 8 + 8)});
   if (ink)
     out->push_back({"Inkling 2 recurrent head (a step's logits, the context terms, the states)",
@@ -688,6 +690,10 @@ void DFlash2Drafter::inkling2_block_layers(int slots, const int* reqs, bool capt
 }
 
 void DFlash2Drafter::block_layers(int slots, const int* reqs, bool capture) {
+  if (cfg_.backbone == DFlash2Config::Backbone::LingMLA) {
+    h_.mla_layers(slots, reqs, capture, df_pos_, df_resid_, df_h_);
+    return;
+  }
   if (cfg_.backbone == DFlash2Config::Backbone::MiniMaxM3) {
     minimax_block_layers(slots, reqs, capture);
     return;
@@ -1052,7 +1058,7 @@ void DFlash2Drafter::block_select(int slots, const int* reqs, bool capture) {
   // rows k*QR + 1 .. k*QR + D; the anchor rows' logits and top-K go
   // unread).
   const int R = slots * QR;
-  if (cfg_.backbone == DFlash2Config::Backbone::MiniMaxM3 || cfg_.backbone == DFlash2Config::Backbone::DSparkQwen3) {
+  if (cfg_.markov_head()) {
     // A pack with its own head proposes through it: this rank's rows of the
     // head, vocab_count of them. The walk then runs over head rows, and the
     // candidates leave it as target ids (gather_candidates).

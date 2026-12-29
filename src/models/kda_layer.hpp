@@ -52,6 +52,8 @@ struct KdaLayerBatch {
 
 struct KdaLayerWeights {
   const void* in_proj = nullptr;
+  // With direct_gates these are the complete [local_proj, hidden]
+  // matrices and in_proj starts with q (no f_a or g_a rows).
   const void* f_b = nullptr;
   const void* g_b = nullptr;
   const void* conv = nullptr;

@@ -31,10 +31,10 @@
 // tuple and dict literals, names, attribute access (digit names index
 // lists, like Jinja's foo.0), subscripts and slices (negative indexes
 // included), method calls (items/split/strip/startswith/endswith/rstrip/
-// lstrip, plus literal .format with one {} and one string argument),
+// lstrip, list count/index, plus literal .format with one {} and one string argument),
 // filters (capitalize/tojson/replace/length/trim/default/string/
-// safe/items/float/dictsort/list/unique/sort), the is-tests (defined/undefined/none/string/
-// mapping/iterable/sequence/true/false/boolean, with `is not`), in/not in,
+// safe/items/float/dictsort/list/unique/sort/map), the is-tests (defined/undefined/none/string/
+// mapping/iterable/sequence/true/false/boolean/integer, with `is not`), in/not in,
 // ==/!=/</<=/>/>=, and/or/not, + on numbers, strings and lists, - on
 // numbers, ~ concatenation, unary minus on number literals, and a if b else
 // c. tojson takes ensure_ascii, sort_keys and separators as transformers'
@@ -45,6 +45,7 @@
 // named in the error. Rendering errors (undefined names, bad call targets,
 // non-serializable tojson input) throw std::runtime_error with the
 // template line number.
+// map projects one key from a list of maps with an optional default.
 // unique accepts string lists; sort accepts lists with string or numeric
 // keys, optionally selected by one map-key attribute. Both preserve input
 // order for equal keys. Case folding is ASCII only; non-ASCII strings need

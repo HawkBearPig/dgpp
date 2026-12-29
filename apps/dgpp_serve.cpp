@@ -106,6 +106,8 @@
 #include "models/glm4/config.hpp"
 #include "models/glm4/forward.hpp"
 #include "models/glm_dsa/config.hpp"
+#include "models/ling/forward.hpp"
+#include "models/ling/vision.hpp"
 #include "models/nemochonk/forward.hpp"
 #include "serve/nemochonk_frontend.hpp"
 #include "models/ergo/config.hpp"
@@ -1125,6 +1127,67 @@ struct MimoFamily final : ServeFamily {
   }
 };
 
+struct LingFamily final : ServeFamily {
+  using Model = dgpp::ling::Model;
+  dgpp::ling::Config cfg;
+  std::unique_ptr<Model> model;
+  std::string ckpt;
+  std::vector<int64_t> eos;
+
+  LingFamily(const std::string& checkpoint, int world)
+      : cfg(dgpp::ling::Config::read(checkpoint, world)), ckpt(checkpoint), eos{cfg.eos} {
+    if (cfg.vision) eos.push_back(156892);
+  }
+  const char* name() const override { return "bailing_moe_v3_vl"; }
+  int64_t vocab_size() const override { return cfg.vocab; }
+  const std::vector<int64_t>& eos_token_ids() const override { return eos; }
+  int64_t block_tokens() const override { return dgpp::ling::kv_block; }
+  void set_draft_model(const std::string& dir, bool weights_fp8) override {
+    if (weights_fp8) throw std::invalid_argument("Ling DSpark requires dflash_weights=checkpoint");
+    cfg.dspark_dir = dir;
+  }
+  bool block_draft_graph_ok() const override { return true; }
+  bool greedy_draft_default() const override { return true; }
+  int prefill_chunk_tokens() const override { return Model::prefill_chunk_tokens(); }
+  std::string pool_check(int64_t tokens) const override {
+    return tokens / dgpp::ling::pool_size >= (int64_t{1} << 21) ? "Ling: too many compressed index keys" : "";
+  }
+  const char* kv_format_name() const override { return "bf16"; }
+  int64_t position_limit() const override { return cfg.context; }
+  // Preserve the complete [anchor, five proposals] feed for all eight
+  // slots. Scheduled verification can consume a shorter prefix per slot.
+  int decode_rows_cap() const override { return cfg.dspark_dir.empty() ? 32 : 48; }
+  size_t lat_slot_bytes(int rows) const override { return size_t(rows) * cfg.hidden * 2; }
+  dgpp::MemoryPlan plan(int rows, int64_t context, int, int, bool, int slots, bool, int decode) const override {
+    auto plan = Model::plan_memory(cfg, rows, context, slots, decode);
+    if (cfg.vision) dgpp::ling::Vision::plan(plan, ckpt, cfg.hidden);
+    return plan;
+  }
+  size_t snapshot_bytes(int, bool) const override { return Model::state_bytes(cfg); }
+  size_t cache_block_bytes(int, bool) const override { return Model::block_bytes(cfg); }
+  void build_model(dgpp::BoundaryReducer* reducer, int rank, int, bool, int rows, int64_t pool,
+                   int slots, bool, int decode) override {
+    model = std::make_unique<Model>(ckpt, cfg, rank, reducer, rows, pool, slots, decode);
+  }
+  void destroy_model() override { model.reset(); }
+  size_t model_snapshot_bytes() const override { return model ? model->session_snapshot_bytes() : 0; }
+  std::unique_ptr<ServeGraphEngine> make_graph_engine(
+      dgpp::net::CollectiveBus* bus, int rank, int world, uint16_t* pick_scratch,
+      int batch_min_live, uint16_t* prefix_scratch, uint16_t* gather_scratch, int candidates,
+      const dgpp::text::GrammarVocab* grammar, int prefix_slots, int mtp_depth,
+      bool compact_batches, int lookup_tail) override {
+    return std::make_unique<ServeGraphEngineOf<Model>>(
+        model.get(), bus, rank, world, pick_scratch, vocab_size(), 60000, batch_min_live,
+        prefix_scratch, gather_scratch, candidates, grammar, prefix_slots, mtp_depth, compact_batches, lookup_tail);
+  }
+  std::unique_ptr<dgpp::sched::SchedulerEngine> make_eager_engine(
+      int slots, dgpp::DecodePick pick, dgpp::DecodeSample sample, const dgpp::text::GrammarVocab* grammar,
+      int prefix_slots) override {
+    return std::make_unique<dgpp::EagerEngineAdapter<Model>>(
+        model.get(), slots, std::move(pick), std::move(sample), grammar, prefix_slots);
+  }
+};
+
 struct NemoChonkFamily final : ServeFamily {
   using Model = dgpp::nemo::Model;
   dgpp::nemo::Config cfg;
@@ -1928,6 +1991,11 @@ std::unique_ptr<ServeFamily> make_family(const std::string& ckpt, std::string_vi
         "(deepseek_v41) indexer's budget; this checkpoint's family has no configurable selection budget");
   if (arch == dgpp::ModelArchitecture::DeepseekV4) return std::make_unique<Dsv4Family>(ckpt);
   if (arch == dgpp::ModelArchitecture::MimoV2) return std::make_unique<MimoFamily>(ckpt, kv_format);
+  if (arch == dgpp::ModelArchitecture::Ling33) {
+    if (activations != "bf16" || kv_format != dgpp::LatentFormat::kBf16)
+      throw std::invalid_argument("Ling requires engine.activations=bf16 and engine.kv_dtype=bf16");
+    return std::make_unique<LingFamily>(ckpt, world);
+  }
   if (arch == dgpp::ModelArchitecture::NemoChonkFlash || arch == dgpp::ModelArchitecture::NemoChonkNano) {
     if (activations != "native" || kv_format != dgpp::LatentFormat::kFp8)
       throw std::invalid_argument("NemoChonk requires engine.activations=native and engine.kv_dtype=fp8");
@@ -2140,6 +2208,8 @@ int serve_openai(dgpp::sched::SchedulerEngine* engine, int64_t vocab_size,
         vision_frontend = std::make_unique<dgpp::serve::GlmVisionFrontend>(&tok, &*tpl, ids);
       else if (family_name == "hy_v4_flash")
         vision_frontend = std::make_unique<dgpp::serve::Hy41VisionFrontend>(&tok, &*tpl, ids);
+      else if (family_name == "bailing_moe_v3_vl")
+        vision_frontend = std::make_unique<dgpp::serve::LingVisionFrontend>(&tok, &*tpl, ids);
       else if (qwen4_family(family_name) || family_name == "qwen3_5")
         vision_frontend = std::make_unique<dgpp::serve::QwenVisionFrontend>(&tok, &*tpl, ids);
       else if (family_name == "muse_glimmer") {
@@ -4338,6 +4408,10 @@ int main(int argc, char** argv) {
                      family_name);
       return 1;
     }
+    if (family_name == "bailing_moe_v3_vl" && mtp) {
+      DGPP_LOG_ERROR("Ling has no bundled MTP layer. Set engine.mtp=false and use engine.dflash_model for DSpark");
+      return 1;
+    }
     if (family_name == "dory" && mtp) {
       DGPP_LOG_ERROR("the {} family ships no draft layer (docs/dory_plan.md D4): run it with "
                      "engine.mtp false (--no-mtp from the flag)",
@@ -5252,7 +5326,7 @@ int main(int argc, char** argv) {
             graph_engine->set_proposal_drafts(!greedy_draft);
             DGPP_LOG_INFO("rank {}: the DFlash2 block proposal ({} drafts a step) on the decode graph; sampled "
                           "requests {} (engine.mtp_draft {}, draft temperature {} x the request's)",
-                          rank, dgpp::kSpecRows - 1,
+                          rank, family_name == "bailing_moe_v3_vl" ? 5 : dgpp::kSpecRows - 1,
                           greedy_draft ? "take the walk's argmax, accepted with probability P(draft)"
                                        : "draw each draft from the selector's softmax under the ratio verify",
                           mtp_draft, mtp_draft_temperature);

@@ -36,6 +36,7 @@
 #include "kernels/glm_expert_prefetch.hpp"
 #include "kernels/moe_route_tables.hpp"
 #include "kernels/moe_mxfp4.hpp"
+#include "kernels/moe_nvfp4.hpp"
 #include "kernels/latent_format.hpp"
 #include "kernels/hadamard32.hpp"
 #include "kernels/packq_gemv.hpp"
@@ -2039,6 +2040,7 @@ DGPP_TEST(moe_mxfp4_draft_pairs_match_slots) {
 }
 
 DGPP_TEST(moe_nvfp4_pairs_match_slots) {
+  check_four_bit_pairs<8, 4096, 320, 16>();
   check_four_bit_pairs<8, 4096, 512, 16>();
   check_four_bit_pairs<8, 4096, 1024, 16>();
   check_four_bit_pairs<10, 2560, 640, 16>();
@@ -2552,6 +2554,60 @@ DGPP_TEST(moe_grouped_mma_fp4_mx_matches_the_oracle_per_segment) {
             "mx down output bitwise with a 16-row activation ring");
     cudaFree(d_act); cudaFree(d_down); cudaFree(d_grouped); cudaFree(d_split); cudaFree(d_segs); cudaFree(d_views);
   }
+}
+
+DGPP_TEST(ling_nvfp4_prefill_matches_separate_projections) {
+  using dgpp::kda_test::DevBuf;
+  using dgpp::MoeExpertView;
+  using dgpp::MoeSegment;
+  constexpr int H = 4096, I = 320, E = 9, T = 513;
+  SmallCase c = make_small_case(E, H, I, 2, T, 0x6F4, /*nvfp4=*/true);
+  c.alloc();
+  std::vector<MoeExpertView> views(3 * E);
+  for (int m = 0; m < 3 * E; ++m) views[m] = MoeExpertView::of(c.expert_mats_fp4[m]);
+  std::vector<MoeSegment> segments;
+  int n = 0;
+  for (int len : {0, 1, 15, 16, 17, 63, 64, 65, 513}) {
+    segments.push_back({n, len, int(segments.size())});
+    n += len;
+  }
+  std::vector<int> rows(n);
+  for (int i = 0; i < n; ++i) rows[i] = (37 * i + 1) % T;
+  DevBuf table(views.size() * sizeof(MoeExpertView)), input(E * sizeof(MoeSegment)), map(n * sizeof(int));
+  table.upload(views.data(), table.bytes);
+  input.upload(segments.data(), input.bytes);
+  map.upload(rows.data(), map.bytes);
+  auto* seg = input.as<MoeSegment>();
+  auto* v = table.as<MoeExpertView>();
+  auto* ids = map.as<int>();
+  const int cap = dgpp::moe_tile_list_capacity(E, n, 64);
+  DevBuf parts(cap * sizeof(MoeSegment));
+  dgpp::tile_moe_segments(seg, E, 64, parts.as<MoeSegment>(), cap, nullptr);
+  DevBuf gate(n * I * sizeof(uint16_t)), up(gate.bytes), act(gate.bytes), ref(gate.bytes);
+  DevBuf down(n * H * sizeof(float)), expected(down.bytes);
+  auto equal = [](const DevBuf& a, const DevBuf& b) {
+    std::vector<uint8_t> x(a.bytes), y(b.bytes);
+    a.download(x.data(), a.bytes);
+    b.download(y.data(), b.bytes);
+    return x == y;
+  };
+  dgpp::launch_moe_grouped_mma_fp4_bf16(c.d_hidden, H, seg, E, T, 0, v, 0, gate.as<uint16_t>(),
+                                        I, I, H, nullptr, ids);
+  dgpp::launch_moe_grouped_mma_fp4_bf16(c.d_hidden, H, seg, E, T, 0, v, 1, up.as<uint16_t>(),
+                                        I, I, H, nullptr, ids);
+  for (float limit : {0.125f, 1.e20f}) {
+    dgpp::launch_moe_swiglu_clamp(gate.as<uint16_t>(), up.as<uint16_t>(), ref.as<uint16_t>(),
+                                  n * I, limit, nullptr);
+    dgpp::launch_moe_grouped_mma_fp4_f32(ref.as<uint16_t>(), I, seg, E, T, 0, v, 2,
+                                         expected.as<float>(), H, H, I, nullptr);
+    DGPP_CUDA_OK(cudaMemset(act.p, 0x55, act.bytes));
+    DGPP_CUDA_OK(cudaMemset(down.p, 0xaa, down.bytes));
+    dgpp::launch_ling_nvfp4_prefill(c.d_hidden, ids, parts.as<MoeSegment>(), cap, v,
+                                    act.as<uint16_t>(), down.as<float>(), limit, nullptr);
+    require(equal(act, ref), "Ling NVFP4 gate/up and BF16 activation bits");
+    require(equal(down, expected), "Ling NVFP4 grouped down FP32 bits");
+  }
+  c.free_all();
 }
 
 DGPP_TEST(moe_grouped_mma_fp4_is_bitwise_the_dense_form_per_segment) {

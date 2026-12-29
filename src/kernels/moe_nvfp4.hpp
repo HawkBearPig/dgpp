@@ -19,6 +19,13 @@ void launch_nvfp4_warp_slots(const uint16_t* hidden, const int32_t* ids, const i
                               int tokens, int inter, float limit, cudaStream_t stream);
 MoePairKernel select_nvfp4_warp_pairs(int hidden, int inter, int top_k);
 
+// Ling TP4 W4A16. Each nonempty tile describes at most 64 rows of one
+// expert. BF16 hidden and activation rows have strides 4096 and 320.
+// The FP32 down rows keep stride 4096 for the ordered accumulation.
+void launch_ling_nvfp4_prefill(const uint16_t* hidden, const int32_t* rows, const MoeSegment* tiles,
+                                int count, const MoeExpertView* views, uint16_t* act, float* down,
+                                float limit, cudaStream_t stream);
+
 // Gate/up gather token rows and write BF16. Down reads expert-major
 // activations and writes FP32 results before the ordered route sum.
 template <typename Out>
