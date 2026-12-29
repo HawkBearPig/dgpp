@@ -72,6 +72,10 @@ report no value for that metric. Some earlier runs retained only C1 decode.
 
 | Model / weights | Nodes | C1 decode tok/s | C8 decode tok/s | Cold prefill s at 2K / 8K / 32K |
 |---|---:|---:|---:|---:|
+| [Ling 3.3 Flash NVFP4 (DSpark)](docs/model_cards/Ling-3.3-flash.md#speculative-decoding) | 4 | 37.7-88.2 | 113.3-178.9 | 1.565 / 5.674 / 23.386 |
+| [GLM-5.4 Xylolabs EXL3 3.0 bpw (DFlash2)](docs/glm54.md#xylolabs-30-bpw) | 4 | 25.0-52.1 | 60.5-66.5 | 5.886 / 22.974 / 94.391 |
+| [GLM-5.4 HawkBearPig EXL3 4.00 bpw v2 (DFlash2)](docs/glm54.md) | 4 | 24.8-42.9 | 49.1-54.0 | 7.123 / 27.296 / 111.446 |
+| [GLM-5.4 HawkBearPig EXL3 4.00 bpw v2 (plain)](docs/glm54.md) | 4 | 16.7-16.7 | 45.6-48.5 | 7.039 / 27.173 / 111.628 |
 | GLM-5.3-Flash NVFP4/FP8 (160K FP8 KV) | 2 | 35.6-45.5 | 65.9-70.2 | 2.019 / 7.463 / 30.661 |
 | GLM-5.3-Flash NVFP4/FP8 | 4 | 66.9-78.0 | 120.6-131.1 | 1.336 / 4.901 / 20.547 |
 | GLM-5.3-Flash FP8 (384K BF16 KV) | 4 | 46.7-51.5 | - | 1.334 / 5.686 / 24.491 |
@@ -113,6 +117,8 @@ report no value for that metric. Some earlier runs retained only C1 decode.
 | MiniMax-M3.1-Flash NVFP4/MXFP8 | 4 | 30.0-51.4 | 94.6-108.0 | 1.991 / 7.052 / 28.247 |
 | MiMo-V2.6-Flash MXFP4/FP8 (256K FP8 KV) | 2 | 40.5-47.0 | - | 1.559 / 5.573 / 27.945 |
 | MiMo-V2.6-Flash MXFP4/FP8 (128K BF16 KV) | 4 | 74.4-85.1 | - | 1.105 / 3.966 / 17.627 |
+| [Hy4.1-flash BF12 (Tencent BF16)](docs/model_cards/Hy4.1-flash.md#measured-performance) | 4 | 53.2-84.6 | 136.9-184.8 | 1.034 / 3.490 / 13.304 |
+| [Hy4.1-flash NVFP4 (RadixArk)](docs/model_cards/Hy4.1-flash.md) | 1, 2, 4 | - | - | - |
 | Flint FP8/NVFP4 | 1 | 56.2-58.0 | 197.8-204.0 | 0.484 / 1.951 / 12.077 |
 | Flint FP8/NVFP4 | 2 | 104.3-105.2 | 342.5-352.5 | 0.413 / 1.570 / 8.661 |
 | Flint FP8/NVFP4 | 4 | 154.8-158.9 | 524.8-542.9 | 0.358 / 1.297 / 6.468 |
@@ -192,8 +198,8 @@ the checkpoint's own format and boots from a per-rank resident image.
 
 ## Supported models and configurations
 
-Each row is a checkpoint with a shipped deployment template. The node
-counts link to the templates and the model names link to their notes.
+The node counts link to the shipped templates. The FP8 GLM-5.3-Flash
+setup uses the changes described below the table. Model names link to their notes.
 Context is the request ceiling the template serves, the lesser of the
 checkpoint's positions and the KV pool. Draft names the speculative
 mechanism and depth the template ships with.
@@ -205,6 +211,8 @@ Check `input_modalities` on `GET /v1/models` for the active deployment.
 | Model | Checkpoint | Weights | Nodes | Context | Draft | Images |
 |---|---|---|---|---|---|---|
 | [Ling 3.3 Flash](docs/model_cards/Ling-3.3-flash.md) | [Xylolabs/Ling-3.3-flash-NVFP4](https://huggingface.co/Xylolabs/Ling-3.3-flash-NVFP4) | NVFP4 routed experts, BF16 projections | [4](deploy/cluster_ling-3.3-flash_nvfp4_w4_dspark.example.json) | 1M shared | [DSpark, adaptive 0/3/5](docs/model_cards/Ling-3.3-flash.md#speculative-decoding) | yes |
+| [GLM-5.4](docs/glm54.md#xylolabs-30-bpw) | [Xylolabs/GLM-5.4-EXL3-3.0bpw](https://huggingface.co/Xylolabs/GLM-5.4-EXL3-3.0bpw) | EXL3 3.0 bpw | [4](deploy/cluster_glm-5.4_exl3-3.0bpw_w4.example.json) | 80K shared | Red Hat DFlash2, adaptive 1-7 | |
+| [GLM-5.4](docs/glm54.md) | [HawkBearPig/GLM-5.4-EXL3-4.00bpw-v2](https://huggingface.co/HawkBearPig/GLM-5.4-EXL3-4.00bpw-v2) | EXL3 4.00 bpw v2 | [4 with DFlash2](deploy/cluster_glm-5.4_exl3-4.00bpw-v2_w4_dflash2.example.json), [4 plain](deploy/cluster_glm-5.4_exl3-4.00bpw-v2_w4.example.json) | 80K shared | Red Hat DFlash2, adaptive 1-7, or none | |
 | [GLM-5.3-Flash](docs/model_cards/GLM-5.3-Flash-NVFP4-FP8.md) | [HawkBearPig/GLM-5.3-Flash-NVFP4-FP8](https://huggingface.co/HawkBearPig/GLM-5.3-Flash-NVFP4-FP8) | NVFP4 experts, FP8 rest | [2](deploy/cluster_glm-5.3-flash_nvfp4-fp8_w2.example.json), [4](deploy/cluster_glm-5.3-flash_nvfp4-fp8_w4.example.json) | 160K on two, 768K on four | MTP 2 up to two live requests, then 1 | yes |
 | GLM-5.3-Flash | [unsloth/GLM-5.3-Flash-FP8](https://huggingface.co/unsloth/GLM-5.3-Flash-FP8) | FP8 | 4, see below | 384K | MTP 1 | yes |
 | [GLM-5.3](docs/model_cards/GLM-5.3-Int4-Int8Mix-RTN-g64.md) | [HawkBearPig/GLM-5.3-Int4-Int8Mix-RTN-g64](https://huggingface.co/HawkBearPig/GLM-5.3-Int4-Int8Mix-RTN-g64) | int4 experts, int8 attention | [4](deploy/cluster_glm-5.3_int4-int8_w4.example.json) | 120K | MTP 1 | |
@@ -237,9 +245,10 @@ Check `input_modalities` on `GET /v1/models` for the active deployment.
 | [Muse Glimmer 1.5 30B Hybrid](docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md#nvfp4a16-hybrid) | [HawkBearPig/Muse-Glimmer-1.5-30B-NVFP4A16-Hybrid](https://huggingface.co/HawkBearPig/Muse-Glimmer-1.5-30B-NVFP4A16-Hybrid) | W4A16 text, lossless BF12 embedding and head, MXFP8/NVFP4 vision | [1](deploy/cluster_muse-glimmer-1.5-30b_nvfp4a16-hybrid_w1.example.json), [2](deploy/cluster_muse-glimmer-1.5-30b_nvfp4a16-hybrid_w2.example.json), [4](deploy/cluster_muse-glimmer-1.5-30b_nvfp4a16-hybrid_w4.example.json) | 512K shared | NVFP4 DFlash2, two-bit screen | yes |
 | [NemoChonk Flash Preview](docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md) | [mistralai/NemoChonk-Flash-422B-A24B-Preview](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview) | MXFP4 experts, MXFP8 expert inputs, BF16 trunk | [4](deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json) | 1M shared | Adaptive MTP ≤3 | yes |
 | [NemoChonk Nano Preview](docs/model_cards/NemoChonk-Nano-95B-A7B-Preview.md) | [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | MXFP4 experts, MXFP8 projections, BF16 GDP | [1](deploy/cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w1.example.json), [2](deploy/cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w2.example.json), [4](deploy/cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w4.example.json) | 1M shared | MTP 3 | yes |
-| [Inkling 2 Mini](docs/model_cards/Inkling-2-Mini.md) | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | NVFP4 and MXFP8 experts, BF16 rest | [1](deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w1.example.json), [2](deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w2.example.json), [4](deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w4.example.json) | 384K on one, 768K on two, 1M on four | DSpark adaptive 0-7 | yes |
+| [Inkling 2 Mini](docs/model_cards/Inkling-2-Mini.md) | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | NVFP4 and MXFP8 experts, BF16 rest | [1](deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w1.example.json), [2](deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w2.example.json), [4](deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w4.example.json), [4 with loop guidance](deploy/cluster_inkling-2-mini_nvfp4-mxfp8_w4_guided.example.json) | 384K on one, 768K on two, 1M on four | DSpark adaptive 0-7 | yes |
 | [Ergo](docs/ergo_plan.md) | [HawkBearPig/Ergo-EXL3-3.08bpw](https://huggingface.co/HawkBearPig/Ergo-EXL3-3.08bpw), [HawkBearPig/Ergo-EXL3-3.25bpw](https://huggingface.co/HawkBearPig/Ergo-EXL3-3.25bpw), [Jerrith2/Ergo-EXL3-3.79bpw](https://huggingface.co/Jerrith2/Ergo-EXL3-3.79bpw) | EXL3, 2 to 6 bits a weight | [4](deploy/cluster_ergo_exl3-3.08bpw_w4.example.json) at 3.08 bpw, [4](deploy/cluster_ergo_exl3-3.25bpw_w4.example.json) at 3.25 bpw, [6](deploy/cluster_ergo_exl3-3.79bpw_w6.example.json) at 3.79 bpw | 491K at 3.08 bpw, 159K at 3.25 bpw, 1,048K at 3.79 bpw | DSpark adaptive 0-7 | |
 | [Ergo EXL3 v2](docs/model_cards/Ergo-EXL3-3.08bpw-v2.md) | [HawkBearPig/Ergo-EXL3-3.08bpw-v2](https://huggingface.co/HawkBearPig/Ergo-EXL3-3.08bpw-v2) | EXL3, 2 to 4 bits per routed expert projection, BF16 head | [4](deploy/cluster_ergo_exl3-3.08bpw-v2_w4.example.json) | 576K | DSpark adaptive 0-7 | |
+| [Ergo with expert parallelism](docs/ergo_plan.md#five-ranks-with-four-tensor-parallel-shards) | [HawkBearPig/Ergo-EXL3-3.23bpw](https://huggingface.co/HawkBearPig/Ergo-EXL3-3.23bpw) | EXL3 3.23 bpw | [5](deploy/cluster_ergo_exl3-3.23bpw_w5_ep.example.json) | 512K shared | DSpark adaptive 0-7 | |
 | [Dory1.0-4B](docs/model_cards/Dory1.0-4B-NVFP4.md) | [nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4](https://huggingface.co/nvidia/NVIDIA-Nemotron-Labs-Dory1.0-4B-NVFP4) | NVFP4 W4A16 | [1](deploy/cluster_dory1.0-4b_nvfp4_w1.example.json) | 256K | none | |
 
 Templates are named `cluster_<model>_<quant>_w<nodes>.example.json`. Copy
