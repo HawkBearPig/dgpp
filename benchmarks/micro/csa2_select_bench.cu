@@ -216,7 +216,6 @@ int main(int argc, char** argv) {
     constexpr int candidate_blocks = 2048, block_size = 8;
     Buffer<int32_t> candidates(size_t(rows) * candidate_blocks), candidate_counts(rows);
     Buffer<float> logits(size_t(rows) * stride);
-    dgpp::csa2_prepare_kernel_smem();
     auto candidate = [&] {
       dgpp::csa2_select_candidates_decode(dq.p, dw.p, dr.p, dp.p, rows, dt.p, blocks, dk.p, ds.p,
                                           ppb, 32, block_size, candidate_blocks,
