@@ -12,7 +12,9 @@ with the site settings from [Getting started](../getting-started.md).
 The 318.3 GiB checkpoint exceeds the memory of one or two Sparks.
 Each rank also needs access to the [separate 12 GiB BF16 drafter](https://huggingface.co/inclusionAI/Ling-3.3-flash-dspark/tree/75169994ab632375fed7c84011b090390ab04abc).
 The example shares 1,048,576 BF16 KV positions across eight requests
-and reserves up to 8,192 output tokens per request by default. Retrieval
+and reserves up to 8,192 output tokens per request by default. The
+[benchmark campaign](../benchmarks.md#ling-33-flash-dspark) measured
+[context timing](../benchmarks.md#long-context) through 512K. Retrieval
 has been checked through 33,074 prompt tokens. For a populated Hugging
 Face cache, run
 

@@ -466,6 +466,8 @@ server with different slot orders, four of the eight first-burst answers
 differed. The steady-state cases all agreed. Comparisons across schedules
 need their own controls.
 
-These short engineering cases measure the combined changes. Individual
-contributions, million-token inference, media throughput, sampled
-decoding and the full publication campaign remain unmeasured.
+These short engineering cases measure the combined changes. The
+[four-node DSpark campaign](benchmarks.md#ling-33-flash-dspark) covers
+serving and context timing through 512K. Individual contributions,
+million-token inference, media throughput and sampled decoding remain
+unmeasured.

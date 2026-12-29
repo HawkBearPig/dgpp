@@ -12,7 +12,8 @@ The measurements behind the scheduler change are in
 [PR #112](https://github.com/HawkBearPig/dgpp/pull/112). When defaults
 change again, keep each row's recorded configuration with its numbers.
 
-The [short prefill table](#cold-prefill-at-512-tokens) covers 36 configurations.
+The [short prefill table](#cold-prefill-at-512-tokens) covers 37 configurations.
+The four-node [Ling 3.3 Flash](model_cards/Ling-3.3-flash.md) DSpark results use the December 29 campaign at `92db2915c09d`.
 The three [GLM-5.4](glm54.md) deployments use the December 28 build at `3cf98c318ba0`.
 The four-node Hy4.1-flash results use the December 26 build at `12f9d43f9365`.
 All three NemoChonk Nano deployments use the December 21 source tree `65455e353703`.
@@ -27,6 +28,7 @@ comparisons and quality results.
 
 | Measurement set | Date (UTC) | Source revision | Scope |
 |---|---|---|---|
+| Ling 3.3 Flash NVFP4 | 2026-12-29 | `92db2915c09d` (server `8174363b4d2e`, binary `ccf157e41bed7b8c`) | Four nodes, 17:28–18:47 UTC. Adaptive DSpark at C1/C2/C4/C8, twelve cold prefill probes, context through 512K, 564 quality items, API and transcript checks, and a fixed-depth DSpark comparison at C1. |
 | GLM-5.4 EXL3 | 2026-12-28 | `3cf98c318ba0` (binary `8b4eb7394a80896d`) | Three four-node deployments, five classes at C1/C2/C4/C8, twelve cold probes per deployment, context through 64K, API, transcripts and isolation. Both DFlash2 runs also checked plain decode. All five launches had matching operation streams and zero swap on all ranks. No task-quality evaluation. |
 | Hy4.1-flash BF12 | 2026-12-26 | `12f9d43f9365` (binary `fa28a36c383e3a23`) | Four nodes, one adaptive DFly2.1 campaign. Five classes at C1/C2/C4/C8, twelve cold probes, context through 256K, quality, API and transcript checks. |
 | NemoChonk Nano Preview MXFP4/MXFP8 | 2026-12-21 to 2026-12-22 | `693b1783d986` + local tree `65455e353703` (binary `1b27b53ce4230886`) | One full campaign per template, first on two nodes, then four, then one. Each covered serving through C8, prefill, context through 512K, quality, API checks and greedy transcripts. |
@@ -81,6 +83,26 @@ Rates are tokens per second. Ranges span the medians of five prompt classes, wit
 Client concurrency counts submitted requests. Slots limit how many can
 run at once. For example, at C8 on a four-slot deployment, four requests
 can decode while four wait. Only the wall rate includes queueing.
+
+The [Ling 3.3 Flash campaign](model_cards/Ling-3.3-flash.md) used
+`92db2915c09df441a90f59c42a46f9ea41f8c972` with the release server
+built at `8174363b4d2e10ce06aa58884789e4580176a6c5`, SHA-256
+`ccf157e41bed7b8cc30cecb85fae9d27ece011eb0609db299f103cde2836a20a`.
+The server sources were unchanged between those revisions. The build's
+`.dirty` suffix came from an edit to a microbenchmark excluded from the
+build. The Xylolabs target was `9a343b5141d6b432f25f52dc97b1983a8b080189`
+and the inclusionAI drafter was `75169994ab632375fed7c84011b090390ab04abc`.
+
+Both launches used the same binary on every rank before and after
+measurement. Process and cgroup swap stayed at zero. All four operation
+streams matched at each shutdown. The fabric was otherwise idle, and
+production was already stopped and remained stopped.
+
+All 225 serving requests generated 256 visible tokens each. The 45 JSON
+replies contained 264 complete objects. The 12 cold prefill probes
+computed 512–530, 2,052–2,099, 8,187–8,246 and 33,019–33,111 input
+tokens at the four targets. These probes and the six initial context
+requests reported zero cached tokens.
 
 The [Hy4.1-flash campaign](model_cards/Hy4.1-flash.md) used the four-node
 template with adaptive DFly2.1 and a maximum of three proposals per request.
@@ -295,6 +317,7 @@ and [numerical checks](experiments/flash-1214-decode.md).
 | GLM-5.4 Xylolabs EXL3 3.0 bpw | 4 | 80K FP8 KV, 8 slots, adaptive DFlash2 ≤7 | 25.0–52.1 | 36.9–64.3 | 46.2–65.9 | 60.5–66.5 | 5.886 / 22.974 / 94.391 |
 | GLM-5.4 HawkBearPig EXL3 4.00 bpw v2 | 4 | 80K FP8 KV, 8 slots, adaptive DFlash2 ≤7 | 24.8–42.9 | 32.1–53.4 | 40.3–53.6 | 49.1–54.0 | 7.123 / 27.296 / 111.446 |
 | GLM-5.4 HawkBearPig EXL3 4.00 bpw v2 | 4 | 80K FP8 KV, 8 slots, plain | 16.7–16.7 | 25.1–25.5 | 35.1–35.9 | 45.6–48.5 | 7.039 / 27.173 / 111.628 |
+| Ling 3.3 Flash NVFP4 | 4 | 1M BF16 KV, 8 slots, DSpark adaptive 0/3/5 | 37.7–88.2 | 60.6–120.0 | 84.2–147.1 | 113.3–178.9 | 1.565 / 5.674 / 23.386 |
 | Hy4.1-flash BF12 | 4 | 256K BF16 KV, 8 slots, adaptive DFly2.1 ≤3 | 53.2–84.6 | 69.1–117.4 | 100.6–130.7 | 136.9–184.8 | 1.034 / 3.490 / 13.304 |
 | NemoChonk Nano Preview MXFP4/MXFP8 | 1 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 39.9–69.7 | 65.9–114.8 | 102.0–156.6 | 140.9–220.3 | 0.654 / 2.347 / 9.083 |
 | NemoChonk Nano Preview MXFP4/MXFP8 | 2 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 65.4–114.1 | 109.7–197.4 | 167.2–262.6 | 257.2–394.5 | 0.460 / 1.687 / 6.530 |
@@ -377,6 +400,7 @@ Each time is the median of three uncached prompts. Pass the tag to
 | GLM-5.4 Xylolabs EXL3 3.0 bpw | 4 | 80K FP8 KV, 8 slots, adaptive DFlash2 ≤7 | `cluster_glm-5.4_exl3-3.0bpw_w4-2026-12-28T01:04:09` | 1.512 |
 | GLM-5.4 HawkBearPig EXL3 4.00 bpw v2 | 4 | 80K FP8 KV, 8 slots, adaptive DFlash2 ≤7 | `cluster_glm-5.4_exl3-4.00bpw-v2_w4_dflash2-2026-12-28T01:44:03` | 1.839 |
 | GLM-5.4 HawkBearPig EXL3 4.00 bpw v2 | 4 | 80K FP8 KV, 8 slots, plain | `cluster_glm-5.4_exl3-4.00bpw-v2_w4-2026-12-28T02:31:31` | 1.858 |
+| Ling 3.3 Flash NVFP4 | 4 | 1M BF16 KV, 8 slots, DSpark adaptive 0/3/5 | `ling33-dec29` | 0.561 |
 | Hy4.1-flash BF12 | 4 | 256K BF16 KV, 8 slots, adaptive DFly2.1 ≤3 | `cluster_hy4.1-flash_bf16_w4-2026-12-26T06:02:39` | 0.432 |
 | NemoChonk Nano Preview MXFP4/MXFP8 | 1 | native activations, 1M FP8 KV, 8 slots, MTP 3 | `cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w1-2026-12-21T23:41:43` | 0.275 |
 | NemoChonk Nano Preview MXFP4/MXFP8 | 2 | native activations, 1M FP8 KV, 8 slots, MTP 3 | `cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w2-2026-12-21T23:02:32` | 0.175 |
@@ -422,6 +446,7 @@ The wall rate divides completed output tokens by the request group’s elapsed t
 | GLM-5.4 Xylolabs EXL3 3.0 bpw | 4 | 80K FP8 KV, 8 slots, adaptive DFlash2 ≤7 | 23.7–47.4 | 34.4–57.6 | 43.4–60.8 | 56.1–61.7 |
 | GLM-5.4 HawkBearPig EXL3 4.00 bpw v2 | 4 | 80K FP8 KV, 8 slots, adaptive DFlash2 ≤7 | 23.1–38.7 | 30.0–47.3 | 37.3–48.8 | 44.8–49.4 |
 | GLM-5.4 HawkBearPig EXL3 4.00 bpw v2 | 4 | 80K FP8 KV, 8 slots, plain | 16.0–16.2 | 23.7–24.3 | 32.9–33.9 | 41.9–44.9 |
+| Ling 3.3 Flash NVFP4 | 4 | 1M BF16 KV, 8 slots, DSpark adaptive 0/3/5 | 36.5–81.2 | 58.3–110.3 | 80.9–136.1 | 107.8–165.8 |
 | Hy4.1-flash BF12 | 4 | 256K BF16 KV, 8 slots, adaptive DFly2.1 ≤3 | 51.2–78.6 | 67.1–110.6 | 98.1–125.6 | 133.9–178.3 |
 | NemoChonk Nano Preview MXFP4/MXFP8 | 1 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 39.1–67.1 | 64.5–110.8 | 99.6–150.2 | 138.1–211.0 |
 | NemoChonk Nano Preview MXFP4/MXFP8 | 2 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 63.7–108.9 | 107.1–188.8 | 163.6–250.7 | 250.7–375.0 |
@@ -551,6 +576,7 @@ revision to reproduce a historical row.
 | GLM-5.4 Xylolabs EXL3 3.0 bpw | 4 | 80K FP8 KV, 8 slots, adaptive DFlash2 ≤7 | 8 | 81,920 | fp8 | 1 | adaptive / idle floor 1,024 | DFlash2 adaptive ≤7 | [JSON](../deploy/cluster_glm-5.4_exl3-3.0bpw_w4.example.json) |
 | GLM-5.4 HawkBearPig EXL3 4.00 bpw v2 | 4 | 80K FP8 KV, 8 slots, adaptive DFlash2 ≤7 | 8 | 81,920 | fp8 | 1 | adaptive / idle floor 1,024 | DFlash2 adaptive ≤7 | [JSON](../deploy/cluster_glm-5.4_exl3-4.00bpw-v2_w4_dflash2.example.json) |
 | GLM-5.4 HawkBearPig EXL3 4.00 bpw v2 | 4 | 80K FP8 KV, 8 slots, plain | 8 | 81,920 | fp8 | 1 | adaptive / idle floor 1,024 | plain | [JSON](../deploy/cluster_glm-5.4_exl3-4.00bpw-v2_w4.example.json) |
+| Ling 3.3 Flash NVFP4 | 4 | 1M BF16 KV, 8 slots, DSpark adaptive 0/3/5 | 8 | 1,048,576 | bf16 | 2 | adaptive / idle 2,048 | DSpark adaptive ≤5 | [JSON](../deploy/cluster_ling-3.3-flash_nvfp4_w4_dspark.example.json) |
 | Hy4.1-flash BF12 | 4 | 256K BF16 KV, 8 slots, adaptive DFly2.1 ≤3 | 8 | 262,144 | bf16 | 1 | adaptive / idle 8,192 | adaptive DFly2.1 ≤3 | [JSON](../deploy/cluster_hy4.1-flash_bf16_w4.example.json) |
 | NemoChonk Nano Preview MXFP4/MXFP8 | 1 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 8 | 1,048,576 | fp8 | 2 | adaptive / idle 4,096 | MTP3, 2-bit draft screen | [JSON](../deploy/cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w1.example.json) |
 | NemoChonk Nano Preview MXFP4/MXFP8 | 2 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 8 | 1,048,576 | fp8 | 2 | adaptive / idle 4,096 | MTP3, 2-bit draft screen | [JSON](../deploy/cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w2.example.json) |
@@ -688,9 +714,10 @@ definition. HumanEval keeps its own prompts.
 
 Ling 3.3 Flash uses the same code instruction as Hy4.1-flash. In the
 first C2 attempt the safetensors response spent its 256 tokens on an
-introduction and a module docstring. The repeat uses chat with thinking
-disabled for all five classes. The code instruction applies to serving
-and transcript checks only. HumanEval uses its original tasks.
+introduction and a module docstring. The new run used chat with thinking
+disabled for all five classes. All 45 code replies contained a definition.
+The code instruction applies to serving and transcript checks only.
+HumanEval uses its original tasks.
 
 Both Qwen4-35B-A3B templates use that Python completion format for the
 code class too. On one and two nodes, the safetensors header reader
@@ -770,6 +797,7 @@ measure visible answers for every class. Older rows can include reasoning.
 | GLM-5.4 Xylolabs EXL3 3.0 bpw | 4 | 80K FP8 KV, 8 slots, adaptive DFlash2 ≤7 | 30.6 | 40.5 | 52.1 | 43.4 | 25.0 |
 | GLM-5.4 HawkBearPig EXL3 4.00 bpw v2 | 4 | 80K FP8 KV, 8 slots, adaptive DFlash2 ≤7 | 27.0 | 33.5 | 42.9 | 36.4 | 24.8 |
 | GLM-5.4 HawkBearPig EXL3 4.00 bpw v2 | 4 | 80K FP8 KV, 8 slots, plain | 16.7 | 16.7 | 16.7 | 16.7 | 16.7 |
+| Ling 3.3 Flash NVFP4 | 4 | 1M BF16 KV, 8 slots, DSpark adaptive 0/3/5 | 41.2 | 62.3 | 88.2 | 65.4 | 37.7 |
 | Hy4.1-flash BF12 | 4 | 256K BF16 KV, 8 slots, adaptive DFly2.1 ≤3 | 53.2 | 71.3 | 82.0 | 84.6 | 53.4 |
 | NemoChonk Nano Preview MXFP4/MXFP8 | 1 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 41.2 | 56.0 | 69.7 | 60.1 | 39.9 |
 | NemoChonk Nano Preview MXFP4/MXFP8 | 2 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 66.2 | 92.2 | 114.1 | 87.7 | 65.4 |
@@ -917,6 +945,20 @@ five to fit the 96-row batch.
 | Qwen3.8-27B NVFP4 | 1 | DFlash2, YaRN 512K, 1,104K FP8 KV, 2 slots | DFlash2 adaptive ≤7 | 10.8–10.8 | — | — | — | 26.4–61.1 | 26.5–61.0 |
 | Qwen3.8-27B NVFP4 | 1 | DFlash2, YaRN 768K, 1M FP8 KV, 2 slots | DFlash2 adaptive ≤7 | 10.7–10.8 | — | — | — | 26.4–60.9 | 26.4–60.9 |
 
+### Ling 3.3 Flash DSpark
+
+The [four-node template](../deploy/cluster_ling-3.3-flash_nvfp4_w4_dspark.example.json)
+verifies 0, 3 or 5 proposals per pass. The fixed-depth control uses the
+same BF16 drafter with `--no-mtp-schedule` so the target verifies all five.
+Prompt hashes, generated text and token counts matched across modes
+for all 15 C1 requests. Adaptive verification had the higher median in
+each class. The largest relative gain was on chat, from 34.4 to 37.7
+decode tokens/s.
+
+| Model / weights | Nodes | Options | DSpark full 5 | DSpark adaptive |
+| --- | --- | --- | --- | --- |
+| Ling 3.3 Flash NVFP4 | 4 | 1M BF16 KV, 8 slots, DSpark adaptive 0/3/5 | 34.4–86.7 | 37.7–88.2 |
+
 ### MiniMax DSpark
 
 MiniMax and guided Inkling both have eight slots. The C1 controls disable the native
@@ -992,6 +1034,19 @@ rate. See [the model’s notes](ergo_plan.md) for the schedule.
 
 ## Quality and correctness
 
+Ling 3.3 Flash used eight slots and low reasoning effort. Generated
+HumanEval programs ran in isolated Python containers with networking
+disabled. All 152 HumanEval answers that finished within 2,048 tokens
+passed. The other 12 used the full budget on reasoning. Eight of those
+passed at 8,192 tokens. Of ten capped GSM8K answers, seven finished on
+retry and six passed. All 100 schema extractions matched the source
+records at the standard cap.
+
+The three greedy Ling transcripts per class agreed in all five classes.
+The 256-token isolation answer matched alone and alongside seven other
+requests. Both launches kept DSpark enabled, so the plain comparison
+column has a dash.
+
 Hy4.1-flash used eight slots and its only positive reasoning effort,
 `high`, for the 564 quality items. Generated HumanEval programs ran in
 isolated Python containers with networking disabled. The transcript
@@ -1044,6 +1099,7 @@ for native 1017.
 
 | Model / weights | Nodes | Options | HumanEval | GSM8K | Schema extraction | Responses at token cap | Completed at the 8,192 retry (passed) |
 |---|---|---|---|---|---|---|---|
+| Ling 3.3 Flash NVFP4 | 4 | 1M BF16 KV, 8 slots, DSpark adaptive 0/3/5 | 152/164 | 289/300 | 100/100 | 22 | 15 (14 pass) |
 | Hy4.1-flash BF12 | 4 | 256K BF16 KV, 8 slots, adaptive DFly2.1 ≤3 | 84/164 | 279/300 | 71/100 | 129 | 82 (77 pass) |
 | NemoChonk Nano Preview MXFP4/MXFP8 | 1 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 158/164 | 292/300 | 100/100 | 3 | 2 (1 pass) |
 | NemoChonk Nano Preview MXFP4/MXFP8 | 2 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 158/164 | 293/300 | 100/100 | 5 | 4 (3 pass) |
@@ -1171,6 +1227,7 @@ DeepSeek-V4's strict HumanEval scores count responses with unclosed code fences 
 | GLM-5.4 Xylolabs EXL3 3.0 bpw | 4 | 80K FP8 KV, 8 slots, adaptive DFlash2 ≤7 | 9/9 | 5/5 classes | identical |
 | GLM-5.4 HawkBearPig EXL3 4.00 bpw v2 | 4 | 80K FP8 KV, 8 slots, adaptive DFlash2 ≤7 | 9/9 | 5/5 classes | identical |
 | GLM-5.4 HawkBearPig EXL3 4.00 bpw v2 | 4 | 80K FP8 KV, 8 slots, plain | 9/9 | — | identical |
+| Ling 3.3 Flash NVFP4 | 4 | 1M BF16 KV, 8 slots, DSpark adaptive 0/3/5 | 9/9 | — | identical |
 | Hy4.1-flash BF12 | 4 | 256K BF16 KV, 8 slots, adaptive DFly2.1 ≤3 | 9/9 | — | identical |
 | NemoChonk Nano Preview MXFP4/MXFP8 | 1 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 9/9 | 5/5 classes | identical |
 | NemoChonk Nano Preview MXFP4/MXFP8 | 2 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 9/9 | 5/5 classes | identical |
@@ -1251,6 +1308,7 @@ One row per model/quantization and deployment configuration. **Context length (l
 
 | Checkpoint family | Declared context limit | Extension used in this matrix |
 |---|---|---|
+| Ling 3.3 Flash | 1,048,576 tokens | None |
 | Hy4.1-flash | 1,048,576 tokens | None. The four-node template reserves 262,144 positions. |
 | NemoChonk Nano 95B A7B Preview | 1,048,576 tokens | None |
 | Muse Glimmer 1.5 30B | 1,048,576 tokens | None. The examples share 524,288 positions. |
@@ -1290,6 +1348,13 @@ The original matrix refresh fixed the three bottlenecks below. The completion ca
 | Full GLM-5.3 int4/int8, four nodes, 256K FP4 KV | Replaces the unmeasured FP8 case; planned allocation is 4.32 GiB lower. Eight slots, 1.5 GiB prefix-cache budget and 4 GiB reserve are unchanged. All serving, decode-mode and context measurements completed with zero serving-process swap |
 | Full GLM-5.3 int4/int8, four nodes, 512K | Memory plan rejected: 125.53 GiB with FP8 KV or 116.89 GiB with FP4 KV, plus 4 GiB headroom, against 116.7 GiB available. The measured rows retain smaller pools. |
 
+Ling 3.3 Flash used the server's default thinking mode for context
+timing. At 32K through 512K all 256 output tokens per request were
+reasoning tokens. Both repeats at each of these lengths reused all
+but seven input tokens. The 512K prompt contained 523,766 tokens.
+The measurements cover engine speed through 512K. The 1M limit is
+the advertised capacity.
+
 On Muse Glimmer, a 512K request reserves nearly the entire KV pool.
 The scheduler bypassed the prefix cache for all three repetitions on
 each deployment. The 512K prefill cell uses the first request, as at
@@ -1305,6 +1370,7 @@ the other lengths. Decode rates exclude prefill throughout.
 | GLM-5.4 Xylolabs EXL3 3.0 bpw | 4 | 80K FP8 KV, 8 slots, adaptive DFlash2 ≤7 | 81,920 | 89.286 | 127.78 | 58.7 | 131.98 | 42.0 | 110.58 | 31.2 | Limit | Limit | Limit | Limit | Limit | Limit |
 | GLM-5.4 HawkBearPig EXL3 4.00 bpw v2 | 4 | 80K FP8 KV, 8 slots, adaptive DFlash2 ≤7 | 81,920 | 105.537 | 153.92 | 48.7 | 155.44 | 35.9 | 164.45 | 33.7 | Limit | Limit | Limit | Limit | Limit | Limit |
 | GLM-5.4 HawkBearPig EXL3 4.00 bpw v2 | 4 | 80K FP8 KV, 8 slots, plain | 81,920 | 105.652 | 60.00 | 16.7 | 62.99 | 15.9 | 64.58 | 15.5 | Limit | Limit | Limit | Limit | Limit | Limit |
+| Ling 3.3 Flash NVFP4 | 4 | 1M BF16 KV, 8 slots, DSpark adaptive 0/3/5 | 1,048,576 | 21.966 | 60.64 | 60.6 | 69.63 | 76.3 | 69.76 | 70.3 | 70.27 | 71.2 | 75.21 | 69.2 | 74.91 | 68.1 |
 | Hy4.1-flash BF12 | 4 | 256K BF16 KV, 8 slots, adaptive DFly2.1 ≤3 | 262,144 | 12.898 | 35.78 | 67.9 | 36.57 | 64.0 | 37.97 | 63.4 | 38.98 | 67.4 | 40.43 | 59.5 | Limit | Limit |
 | NemoChonk Nano Preview MXFP4/MXFP8 | 1 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 1,048,576 | 8.600 | 48.62 | 56.4 | 50.34 | 48.2 | 50.57 | 48.5 | 51.38 | 47.7 | 53.64 | 54.6 | 56.71 | 52.9 |
 | NemoChonk Nano Preview MXFP4/MXFP8 | 2 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 1,048,576 | 6.236 | 29.06 | 88.6 | 30.44 | 83.8 | 30.76 | 80.5 | 31.51 | 86.1 | 34.60 | 87.7 | 36.67 | 81.8 |
@@ -1379,6 +1445,7 @@ Engine prefill seconds at each context bucket, one uncached sample per cell:
 | GLM-5.4 Xylolabs EXL3 3.0 bpw | 4 | 80K FP8 KV, 8 slots, adaptive DFlash2 ≤7 | 0.445 | 89.286 | 189.853 | Limit | Limit | Limit |
 | GLM-5.4 HawkBearPig EXL3 4.00 bpw v2 | 4 | 80K FP8 KV, 8 slots, adaptive DFlash2 ≤7 | 0.619 | 105.537 | 222.523 | Limit | Limit | Limit |
 | GLM-5.4 HawkBearPig EXL3 4.00 bpw v2 | 4 | 80K FP8 KV, 8 slots, plain | 0.507 | 105.652 | 222.873 | Limit | Limit | Limit |
+| Ling 3.3 Flash NVFP4 | 4 | 1M BF16 KV, 8 slots, DSpark adaptive 0/3/5 | 0.204 | 21.966 | 45.876 | 99.556 | 235.605 | 611.806 |
 | Hy4.1-flash BF12 | 4 | 256K BF16 KV, 8 slots, adaptive DFly2.1 ≤3 | 0.179 | 12.898 | 26.590 | 56.467 | 126.824 | Limit |
 | NemoChonk Nano Preview MXFP4/MXFP8 | 1 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 0.122 | 8.600 | 17.807 | 39.034 | 90.682 | 224.099 |
 | NemoChonk Nano Preview MXFP4/MXFP8 | 2 | native activations, 1M FP8 KV, 8 slots, MTP 3 | 0.080 | 6.236 | 12.853 | 27.669 | 63.338 | 148.879 |
@@ -1501,6 +1568,18 @@ The whole row set for one template, in one command (records under the ignored `b
 python3 scripts/serve_campaign.py run --config deploy/cluster_qwen3.8-27b_fp8_w1.example.json \
   --out benchmarks/results/$(date -u +%Y%m%d)-qwen27b-fp8-w1
 python3 scripts/serve_campaign.py rows benchmarks/results/<dir> --label "Qwen3.8-27B FP8" --nodes 1 --options "..."
+```
+
+For Ling 3.3 Flash, isolate generated HumanEval programs before starting.
+Use the scheduled DSpark template for every phase and the same template
+with scheduling off for the C1 comparison at depth five.
+
+```bash
+python3 scripts/serve_campaign.py run \
+  --config deploy/cluster_ling-3.3-flash_nvfp4_w4_dspark.example.json \
+  --bin build-release/dgpp-serve --port 18124 --probe-tag ling33-dec29 \
+  --phases serving,prefill,context,quality,api,transcripts \
+  --mode full5=--no-mtp-schedule --out benchmarks/results/ling33-dspark
 ```
 
 For Hy4.1-flash, isolate the generated HumanEval programs before running
