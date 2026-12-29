@@ -3,11 +3,21 @@
 The history by milestone. `PLAN.md` has the milestones' exit gates;
 project procedures and design guidance live in `docs/`.
 
-## Unreleased
+## v0.4.19 — 2026-12-29
 
 - Serve [Ling 3.3 Flash NVFP4](docs/model_cards/Ling-3.3-flash.md) on four
   Sparks with native packed experts, adaptive DSpark decoding, reasoning,
-  tool calls, images and video.
+  tool calls, images and video. The [campaign](docs/benchmarks.md#ling-33-flash-dspark)
+  covers up to eight concurrent requests and context timing through 512K.
+- Cache the opening tools and system messages separately from the user's
+  prompt. Enable [shared reads](docs/prefix-cache.md#openings-read-once)
+  with `engine.prefix_shared_read` so concurrent text chats can reuse a
+  new opening during prefill. The setting defaults to off.
+- Recheck prefix cache capacity after eviction changes the reusable prefix.
+- Speed up GLM-5.4 decode and EXL3 expert prefill on four Sparks. Reduce
+  routing and prefill work for Ergo and accelerate attention selection and
+  routed expert projections for DeepSeek-V4.1-Flash-1214.
+- Fix the `csa2_select_bench` build after removal of the kernel setup call.
 
 ## v0.4.18 — 2026-12-28
 

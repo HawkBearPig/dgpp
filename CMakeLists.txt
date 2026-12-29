@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(dgpp VERSION 0.4.18 LANGUAGES CXX)
+project(dgpp VERSION 0.4.19 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -1360,6 +1360,7 @@ if(DGPP_ENABLE_IBV)
   install(FILES docs/model_cards/Ergo-EXL3-3.08bpw-v2.md
     docs/model_cards/DeepSeek-V4.1-Flash-1214.md
     docs/model_cards/DeepSeek-V4.1-Flash-1214-EXL3-2.8bpw.md
+    docs/model_cards/Ling-3.3-flash.md
     docs/model_cards/Muse-Glimmer-1.5-30B-NVFP4.md
     docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md
     docs/model_cards/Hy4.1-flash.md
@@ -1369,7 +1370,8 @@ if(DGPP_ENABLE_IBV)
     docs/hy41_speculative.md docs/hy41_execution.md docs/hy41_critical.md docs/hy41_interval.md
     docs/hy41_tiles.md docs/hy41_issue.md docs/hy41_fold.md docs/hy41_opening.md docs/hy41_distributed.md
     docs/hy41_residual_pair.md docs/hy41_expert_reads.md docs/hy41_reader_overlap.md docs/hy41_indexed.md
-    docs/nemochonk_nano_plan.md docs/glm54.md docs/benchmarks.md DESTINATION docs)
+    docs/nemochonk_nano_plan.md docs/glm54.md docs/ling33_flash_plan.md
+    docs/benchmarks.md DESTINATION docs)
   install(FILES docs/experiments/flash-1214-spark-ds41f.md
     docs/experiments/nvfp4-expert-layout.md DESTINATION docs/experiments)
   install(FILES requirements-download.txt LICENSE NOTICE DESTINATION .)

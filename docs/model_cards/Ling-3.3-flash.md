@@ -8,7 +8,7 @@ the entire snapshot together, including the index and the global shard.
 ## Run on four Sparks
 
 Use the [four-node DSpark configuration](../../deploy/cluster_ling-3.3-flash_nvfp4_w4_dspark.example.json)
-with the site settings from [Getting started](../getting-started.md).
+with the site settings from [Getting started](../../README.md#getting-started).
 The 318.3 GiB checkpoint exceeds the memory of one or two Sparks.
 Each rank also needs access to the [separate 12 GiB BF16 drafter](https://huggingface.co/inclusionAI/Ling-3.3-flash-dspark/tree/75169994ab632375fed7c84011b090390ab04abc).
 The example shares 1,048,576 BF16 KV positions across eight requests
@@ -24,7 +24,8 @@ python3 scripts/download_model.py --config "$cfg" --verify-only
 scripts/dgpp-cluster up --config "$cfg" --bin build-release/dgpp-serve
 ```
 
-Use the same configuration and binary with `dgpp-cluster down` to stop it.
+In an extracted release, use `--bin bin/dgpp-serve` in place of the build
+path. Use the same configuration and binary with `dgpp-cluster down` to stop it.
 Allow about 81 GiB per rank for the target resident image and 3.2 GiB
 for the draft image at first boot.
 The launcher extends its startup wait to one hour when it detects an

@@ -46,6 +46,12 @@ is Ubuntu 24.04; older distributions may not provide compatible glibc/libstdc++.
    test -f "$CONFIG" || cp "${CONFIG%.json}.example.json" "$CONFIG"
    ```
 
+   For Ling 3.3 Flash NVFP4 on four Sparks, set
+   `CONFIG=deploy/cluster_ling-3.3-flash_nvfp4_w4_dspark.json` before copying.
+   The downloader prepares both the 318.3 GiB target and the 12 GiB BF16
+   DSpark drafter. See `docs/model_cards/Ling-3.3-flash.md` in the package
+   for the per-node memory and disk requirements.
+
    For Muse Glimmer 1.5 NVFP4 on two Sparks, set
    `CONFIG=deploy/cluster_muse-glimmer-1.5-30b_nvfp4_w2.json`
    before copying. Use `w1` or `w4` for one or four Sparks.
