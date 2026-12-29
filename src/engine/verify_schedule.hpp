@@ -238,6 +238,42 @@ struct VerifyPrediction {
   double probability = 0.;
 };
 
+// Optional calibration for an unbatched greedy request. Only the graph
+// choice uses these logits. Keep the drafter's scores and verdict intact.
+struct SoloVerifyCalibration {
+  int context_limit = 0;
+  double slope = 1., bias = 0.;
+  double initial_row_price = 0., alpha = 0.;
+};
+
+struct SoloVerifyRate {
+  int remaining = 0;
+  double rate = 0.;  // committed tokens per modeled millisecond
+
+  void record(bool alone, int committed, int rows, float base_ms, float row_ms, double alpha) {
+    // A burst draining to a single slot still belongs to the batch policy.
+    remaining = alone ? std::max(0, remaining - committed) : 0;
+    if (remaining > 0) rate = verify_lambda_update(rate, committed, rows, base_ms, row_ms, alpha);
+  }
+
+  int option(const SoloVerifyCalibration& calibration, int64_t position, const float* conf, int available,
+             float row_ms, float floor, const std::vector<int>& depths, std::span<float> scratch) const {
+    // Leave headroom for the entire last replay at the model's context boundary.
+    if (remaining <= 0 || depths.empty() || position + remaining + available > calibration.context_limit ||
+        available != depths.back() || available > static_cast<int>(scratch.size()))
+      return -1;
+    // One row is the anchor. Keep the smallest recorded graph that can
+    // finish the request and every cheaper graph, including at odd tails.
+    const auto end = std::lower_bound(depths.begin(), depths.end(), remaining - 1);
+    const int cap = end == depths.end() ? available : *end;
+    for (int i = 0; i < cap; ++i)
+      scratch[i] = static_cast<float>(calibration.slope * conf[i] + calibration.bias);
+    const float* calibrated = scratch.data();
+    return scheduled_verify_best_option(&calibrated, 1, cap, row_ms, std::max(floor, static_cast<float>(rate)),
+                                        nullptr, depths, 0, cap);
+  }
+};
+
 // Progress in emitted tokens, including the pending pick. The scheduler
 // supplies an upper bound when it admits the request. Keep the history
 // per physical slot so changing the batch layout cannot move it.

@@ -866,6 +866,26 @@ int MoeLayer::tile_list_for(MoeExpertKernel kernel, int n_segs, int routed_rows,
   return cap;
 }
 
+// Both the shared and routed-only EXL3 paths allocate room after the
+// original E+1 entries. Preserve the slot map and split only the routed
+// segments, so one hot expert cannot size every other expert's grid.
+// No host readback is needed when every piece spans at most one tile.
+MoeLayer::RoutedGrid MoeLayer::routed_grid(int tokens, int tile_cap, cudaStream_t stream) {
+  const int E = cfg_.n_experts;
+  if (w_.exl3() && g_expert_tile_list) {
+    const int routes = tokens * cfg_.top_k;
+    const int cap = std::min(routes, moe_tile_list_capacity(E, routes, kExl3MoeGroupRows));
+    if (cap > 0 && cap <= 65535) {
+      auto* pieces = d_segs_ + E + 1;
+      tile_moe_segments(d_segs_, E, kExl3MoeGroupRows, pieces, cap, stream);
+      return {pieces, cap, std::min(tokens, kExl3MoeGroupRows)};
+    }
+  }
+  // The packed kernel has its own tile list and ignores the row bound.
+  const int bound = std::max(tokens, 1);
+  return {d_segs_, E, tile_cap ? bound : routed_seg_max_rows(d_segs_, E, bound, stream)};
+}
+
 int MoeLayer::routed_seg_max_rows(const MoeSegment* d_segs, int n_segs,
                                      int fallback, cudaStream_t stream) {
   static const bool enabled = [] {
@@ -1081,27 +1101,8 @@ void MoeLayer::prefill_chain(const uint16_t* hidden, int tokens, cudaStream_t st
   // the weights; the smallest batches retain the GEMV launchers.
   const bool mma = mma_takes_grid() && (!w_.packq() || tokens >= kPackqMmaFromRows);
   const MoeExpertKernel kernel = mma ? MoeExpertKernel::kMma : MoeExpertKernel::kGemv;
-  // With the tile list the grid no longer needs the longest segment (and
-  // the host no longer syncs for it): any bound serves as max_rows.
-  // A hot expert can receive almost every token. Sizing all the other
-  // experts' grids by that length launches millions of empty CTAs. Split
-  // only the routed segments, keeping each row's existing gather offset.
-  const auto* segments = d_segs_;
-  int count = E;
-  int max_rows = 0;
   const int tile_cap = tile_list_for(kernel, E, static_cast<int>(tk), stream);
-  if (w_.exl3() && g_expert_tile_list) {
-    const int cap = std::min(static_cast<int>(tk), moe_tile_list_capacity(E, static_cast<int>(tk), kExl3MoeGroupRows));
-    if (cap > 0 && cap <= 65535) {
-      auto* pieces = d_segs_ + E + 1;
-      tile_moe_segments(d_segs_, E, kExl3MoeGroupRows, pieces, cap, stream);
-      segments = pieces;
-      count = cap;
-      max_rows = std::min(tokens, kExl3MoeGroupRows);
-    }
-  }
-  if (!max_rows)
-    max_rows = tile_cap ? std::max(tokens, 1) : routed_seg_max_rows(d_segs_, E, std::max(tokens, 1), stream);
+  const auto [segments, count, max_rows] = routed_grid(tokens, tile_cap, stream);
   chain_route_offset_ = route_offset;
   grouped_expert_chain(kernel, hidden, segments, count, max_rows,
                        d_segs_ + E, tokens, rows_total, stream, tile_cap ? d_tiles_ : nullptr,
@@ -1159,8 +1160,8 @@ void MoeLayer::enqueue_prefill_f32(const uint16_t* hidden, float* out, int token
     upload_expert_views(d_views_prefill_, /*with_shared=*/false, stream);
     // The routed chain alone (no shared segment), returned unrounded.
     const int tile_cap = tile_list_for(kernel, E, static_cast<int>(tk), stream);
-    grouped_expert_chain(kernel, reader_hidden, d_segs_, E,
-                         tile_cap ? readers : routed_seg_max_rows(d_segs_, E, readers, stream),
+    const auto [segments, count, max_rows] = routed_grid(readers, tile_cap, stream);
+    grouped_expert_chain(kernel, reader_hidden, segments, count, max_rows,
                          /*shared_seg=*/nullptr, readers, tk, stream, tile_cap ? d_tiles_ : nullptr,
                          d_tile_count_, tile_cap);
     accumulate_grouped(nullptr, out + offset, /*shared_row0=*/-1, readers, stream, grouped_positions);

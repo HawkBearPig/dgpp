@@ -1,4 +1,4 @@
-// Single-rank GLM TP4 slot kernels. Use the last eight rows of one trace
+// Single-rank GLM TP4 slot kernels. Use the tail of one prefill trace
 // chunk and synthetic 4-bit or Xylolabs tiles. Sort each visit once outside the timer.
 #include <algorithm>
 #include <cstdint>
@@ -91,13 +91,14 @@ int main(int argc, char** argv) try {
   }
   Device<MoeExpertView> views(by_visit.size());
   views.upload(by_visit);
-  // Nine rows force the generic eight-stage dispatch. Padded positions sort
-  // after every live route, preserving the mapping of inputs and outputs.
-  constexpr int padded = 9, capacity = padded * (K + 1);
+  // Force the generic dispatch one row beyond the specialized range.
+  // Padded positions sort after every live route, preserving slot order.
+  const int padded = xy ? kMoeRunTileRows + 1 : 9, capacity = padded * (K + 1);
   Device<int32_t> ref_ids(padded * K), ref_order(capacity);
   Device<int32_t> ref_runs(capacity + moe_run_groups_max(capacity));
   Device<int64_t> positions(padded);
-  for (int width : {1, 2, 4, 6, 8}) {
+  for (int width : {1, 2, 4, 6, 8, 9, 12, 16}) {
+    if (width > rows || width >= padded) break;
     const int slots = width * (K + 1), stride = slots + moe_run_groups_max(slots);
     Device<int32_t> ids(V * width * K), order(V * slots), runs(V * stride);
     Device<uint16_t> input(capacity * H), up_input(capacity * H), act(capacity * I);

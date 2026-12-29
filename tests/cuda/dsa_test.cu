@@ -29,6 +29,7 @@
 #include "common/test.hpp"
 #include "core/graph.hpp"
 #include "kernels/dsa.hpp"
+#include "kernels/bf16_gemv.hpp"
 #include "kernels/gemm.hpp"
 #include "kernels/glm_norm.hpp"
 #include "models/dsa_geometry.hpp"
@@ -1163,6 +1164,64 @@ void run_dense_attention_case(const DenseCase& dc) {
 
 }  // namespace
 
+DGPP_TEST(dsa_glm_quarter_norm_matches_contiguous) {
+  constexpr int Q = 2048, K = 512;
+  for (int rows : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16}) {
+    auto x = random_bf16_bits(150 + rows, rows * (Q + K), -3, 1);
+    auto w = random_bf16_bits(220 + rows, Q + K, -3, 1);
+    std::vector<uint16_t> quarters(4 * rows * 768, 0xffff);
+    for (int r = 0; r < rows; ++r) {
+      for (int i = 0; i < Q; ++i)
+        quarters[((i / 768) * rows + r) * 768 + i % 768] = x[r * (Q + K) + i];
+      for (int i = 0; i < K; ++i)
+        quarters[(3 * rows + r) * 768 + i] = x[r * (Q + K) + Q + i];
+    }
+    DevBuf dx(x.size() * 2), dw(w.size() * 2), dq(quarters.size() * 2), out(x.size() * 2);
+    dx.upload(x.data(), x.size() * 2);
+    dw.upload(w.data(), w.size() * 2);
+    dq.upload(quarters.data(), quarters.size() * 2);
+    auto* qw = static_cast<const uint16_t*>(dw.p);
+    auto* q = static_cast<uint16_t*>(out.p);
+    std::vector<uint16_t> expected(x.size()), got(x.size());
+    dsa_fused_qkv_rmsnorm(dx.p, q, q + rows * Q, Q, K, rows, qw, qw + Q, 1e-5f, 0);
+    out.download(expected.data(), x.size() * 2);
+    DGPP_CUDA_OK(cudaMemset(out.p, 0xee, x.size() * 2));
+    dsa_glm_quarter_norm(static_cast<const uint16_t*>(dq.p), q, q + rows * Q, rows,
+                         qw, qw + Q, 1e-5f, 0, true);
+    out.download(got.data(), x.size() * 2);
+    require_bitwise("GLM quarter norm", expected.data(), got.data(), x.size() * 2);
+  }
+}
+
+DGPP_TEST(dsa_glm_index_pair_matches_individual_rows) {
+  constexpr int H = 6144, R = 16;
+  auto x = random_bf16_bits(148, H * R, -3, 1);
+  auto w = random_bf16_bits(149, H * 160, -3, 1);
+  DevBuf dx(x.size() * 2), dw(w.size() * 2), dk(R * 128 * 2), dp(R * 32 * 4);
+  dx.upload(x.data(), x.size() * 2);
+  dw.upload(w.data(), w.size() * 2);
+  auto* act = static_cast<const uint16_t*>(dx.p);
+  auto* wk = static_cast<const uint16_t*>(dw.p);
+  auto* wp = wk + H * 128;
+  std::vector<uint16_t> keys(R * 128), actual_keys(keys.size());
+  std::vector<float> weights(R * 32), actual_weights(weights.size());
+  for (int i = 0; i < R; ++i) {
+    launch_bf16_gemv(act + i * H, H, wk, static_cast<uint16_t*>(dk.p) + i * 128, false, 1, 128, H, 0);
+    launch_bf16_gemv(act + i * H, H, wp, static_cast<float*>(dp.p) + i * 32, true, 1, 32, H, 0);
+  }
+  dk.download(keys.data(), keys.size() * 2);
+  dp.download(weights.data(), weights.size() * 4);
+  for (int rows = 1; rows <= R; ++rows) {
+    DGPP_CUDA_OK(cudaMemset(dk.p, 0xee, keys.size() * 2));
+    DGPP_CUDA_OK(cudaMemset(dp.p, 0xee, weights.size() * 4));
+    dsa_glm_index_gemv(act, wk, wp, dk.p, static_cast<float*>(dp.p), rows, 0);
+    dk.download(actual_keys.data(), keys.size() * 2);
+    dp.download(actual_weights.data(), weights.size() * 4);
+    require_bitwise("GLM index key", keys.data(), actual_keys.data(), rows * 128 * 2);
+    require_bitwise("GLM index weight", weights.data(), actual_weights.data(), rows * 32 * 4);
+  }
+}
+
 // The absorb and vout projections on tensor cores against the warp kernels
 // (which the rows path still takes below 16 rows, so the same inputs run
 // through both by chunking the rows): bf16 outputs within one ulp, tight
@@ -1215,6 +1274,24 @@ DGPP_TEST(dsa_absorb_and_vout_mma_match_the_warp_kernels) {
     dout_a.download(oa.data(), no * 2); dout_b.download(ob.data(), no * 2); dout_c.download(oc.data(), no * 2);
     require_bitwise("absorb mma repeat", qc.data(), qb.data(), nq * 2);
     require_bitwise("vout mma repeat", oc.data(), ob.data(), no * 2);
+    // Replay just the last token, keeping the arithmetic of its original
+    // tile. A decode must ignore even a wide replay hint.
+    for (const int original : {1, 15, 16, 23, rows}) {
+      for (const bool prefill : {false, true}) {
+        const size_t last = size_t(original - 1) * local_heads;
+        dsa_absorb_q(static_cast<const uint16_t*>(dq.p) + last * nope, dkb.p, dqt_c.p, 1,
+                     local_heads, nope, v, kv_lora, 0, 0, prefill, original);
+        dsa_vout_gemm(static_cast<const float*>(dc.p) + last * kv_lora, dkb.p, dout_c.p, 1,
+                      local_heads, nope, v, kv_lora, 0, prefill, original);
+        dqt_c.download(qc.data(), size_t(local_heads) * kv_lora * 2);
+        dout_c.download(oc.data(), size_t(local_heads) * v * 2);
+        const bool wide = prefill && original >= 16;
+        require_bitwise("absorb last prompt row", qc.data(), (wide ? qb : qa).data() + last * kv_lora,
+                        size_t(local_heads) * kv_lora * 2);
+        require_bitwise("vout last prompt row", oc.data(), (wide ? ob : oa).data() + last * v,
+                        size_t(local_heads) * v * 2);
+      }
+    }
     const auto sq = compare_bf16(qb, qa, 1);
     const auto so = compare_bf16(ob, oa, 1);
     std::printf("[ OK ] projections mma heads=%d: absorb l2_rel %.3g max_rel %.3g mismatches %ld/%ld; "
@@ -1905,6 +1982,23 @@ DGPP_TEST(dsa_select_decode_mtp_rows_and_short_context) {
   z.expect(want3, want_counts3);
   if (counts3[0] != 1 || got3[0] != 0 || got3[1] != -1)
     throw std::runtime_error("pos=0 decode select");
+}
+
+DGPP_TEST(dsa_select_decode_dense_prefix) {
+  for (const auto& positions : std::vector<std::vector<int64_t>>{
+           {0}, {2047}, {-1, -1}, {0, 7, 19, 33, -1, 2045, 2046, 2047},
+           {0, 7, 19, 33, -1, 2045, 2046, 2048}, {2048, 2047}}) {
+    DecodeSelScenario sc(1);
+    sc.relu = true;
+    sc.init(92, positions);
+    std::vector<int32_t> got, counts, want, want_counts;
+    for (int stripes : {8, 96}) {
+      sc.run(stripes, got, counts);
+      sc.expect(want, want_counts);
+      if (got != want || counts != want_counts)
+        throw std::runtime_error("GLM dense prefix selection mismatch");
+    }
+  }
 }
 
 // The full model's geometry (2026-11-14): a pool is a token and 2,048 are
@@ -5397,6 +5491,100 @@ DGPP_TEST(glm_loop_gate_and_residual) {
     const float result = bf(start + bf(b * bf(2.f - start)));
     for (int i = 0; i < H; ++i)
       if (bf16_bits_to_float(y[r * H + i]) != result) throw std::runtime_error("loop blend");
+  }
+}
+
+// Compare with two separate launches, including the rounded residual.
+DGPP_TEST(glm_loop_short_residual_norm) {
+  constexpr int H = 6144;
+  const auto weight = random_bf16_bits(757, H, -2, 1);
+  DevBuf dw(2 * H);
+  dw.upload(weight.data(), dw.bytes);
+  for (int rows : {1, 2, 4, 6, 8, 9, 16}) {
+    const int n = rows * H;
+    const auto x = random_bf16_bits(758, n, -5, 4);
+    auto add = random_bf16_bits(759, n, -5, 4);
+    // An all-zero row and individual cancellations exercise the epsilon and rounding.
+    for (int i = 0; i < n; ++i)
+      if ((rows > 1 && i < H) || i % 17 == 0) add[i] = x[i] ^ 0x8000;
+    DevBuf dx(n * 2), da(n * 2), dy(n * 2);
+    dx.upload(x.data(), dx.bytes);
+    da.upload(add.data(), da.bytes);
+    glm_residual_add_bf16(dx.p, da.p, n, nullptr);
+    glm_rmsnorm_bf16(dx.p, dw.p, dy.p, rows, H, 1e-5f, nullptr);
+    std::vector<uint16_t> xr(n), yr(n), got(n);
+    dx.download(xr.data(), dx.bytes);
+    dy.download(yr.data(), dy.bytes);
+    dx.upload(x.data(), dx.bytes);
+    DGPP_CUDA_OK(cudaMemset(dy.p, 0xa5, dy.bytes));
+    glm_residual_add_rmsnorm_bf16(dx.p, da.p, dw.p, dy.p, rows, H, 1e-5f, nullptr);
+    dx.download(got.data(), dx.bytes);
+    if (got != xr) throw std::runtime_error("short norm residual");
+    dy.download(got.data(), dy.bytes);
+    if (got != yr) throw std::runtime_error("short norm output");
+  }
+}
+
+// The first two chunks end before and exactly at top-k. The third uses
+// the normal EXL3 scorer and needs the keys written by both earlier chunks.
+DGPP_TEST(glm_loop_exl3_causal_prefix) {
+  auto s = dgpp::kda_test::test_stream();
+  auto cfg = full_cfg();
+  cfg.q_lora_rank = 128;
+  constexpr int T = 20, cache = 64, base = 2, N = 32 * 128;
+  TestWeights tw(cfg, 7420);
+  auto exl = tw.layer_views;
+  DevBuf codes(N * 128 * 6 / 8), scales(N * 2), ws(exl3_gemm_ws_bytes_for(N, 128));
+  DGPP_CUDA_OK(cudaMemset(codes.p, 0x39, codes.bytes));
+  std::vector<uint16_t> ones(N, 0x3c00);  // fp16
+  scales.upload(ones.data(), scales.bytes);
+  exl.wq_b = nullptr;
+  exl.index_exl = {codes.as<uint8_t>(), scales.as<uint16_t>(), scales.as<uint16_t>(), N, 128, 6};
+  exl.rotated_workspace = ws.as<uint16_t>();
+  exl.exl_ws_bytes = ws.bytes;
+  auto x = random_bf16_bits(7421, T * cfg.hidden, -2, 1);
+  DevBuf in(x.size() * 2), out(in.bytes);
+  in.upload(x.data(), in.bytes);
+  const int width = DsaGeometry::from_config(cfg).max_selected;
+  std::vector<int32_t> ids(T * width), counts(T), ref_ids, ref_counts;
+  std::vector<uint16_t> y(x.size()), ref;
+  for (bool fast : {false, true}) {
+    LayerEnv env(cfg, T, cache, 1, cache, s);
+    DsaStatePool pool;
+    pool.init(env.arena, cfg, 1, cache);
+    const auto bytes = DsaLayer::scratch_bytes(cfg, T, cache);
+    DsaLayer layer(env.gemm, fast ? exl : tw.layer_views, cfg, T, cache,
+                   env.arena.alloc_persistent(MemClass::DeviceHot, bytes, 256), bytes,
+                   env.ws.p, env.ws.bytes);
+    int start = 0;
+    for (int n : {7, 9, 4}) {
+      if (start == cfg.index_topk) layer.rebind(exl);
+      if (!layer.prepare(n)) throw std::runtime_error("gemm plans unavailable");
+      const int off = start * cfg.hidden;
+      layer.enqueue_prefill(in.as<uint16_t>() + off, pool, 0, 0, start, n,
+                            out.as<uint16_t>() + off, s, base);
+      if ((layer.debug_dot_stride() == 0) != (fast && start + n <= cfg.index_topk))
+        throw std::runtime_error("unexpected dense-prefix dispatch");
+      DGPP_CUDA_OK(cudaMemcpyAsync(ids.data() + start * width, layer.debug_topk() + base * width,
+                                   n * width * 4, cudaMemcpyDeviceToHost, s));
+      DGPP_CUDA_OK(cudaMemcpyAsync(counts.data() + start, layer.debug_counts() + base,
+                                   n * 4, cudaMemcpyDeviceToHost, s));
+      DGPP_CUDA_OK(cudaStreamSynchronize(s));
+      start += n;
+    }
+    out.download(y.data(), out.bytes);
+    for (int r = 0; r < cfg.index_topk; ++r) {
+      if (counts[r] != r + 1) throw std::runtime_error("prefix length");
+      for (int j = 0; j < width; ++j)
+        if (ids[r * width + j] != (j <= r ? j : -1)) throw std::runtime_error("prefix list");
+    }
+    if (!fast) {
+      ref = y;
+      ref_ids = ids;
+      ref_counts = counts;
+    } else if (y != ref || ids != ref_ids || counts != ref_counts) {
+      throw std::runtime_error("causal prefix or sparse continuation changed");
+    }
   }
 }
 

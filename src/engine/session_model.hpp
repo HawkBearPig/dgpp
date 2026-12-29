@@ -134,6 +134,7 @@ class SessionModel : public PrefillReporting {
     int32_t partial_block = -1;        // the entry's own copy of the partial block
     std::vector<int32_t> window_blocks;  // bounded windows, in the model's plane order
     int64_t window_reservation = 0;      // pending prefill cut, cleared before pinning
+    PrefillTail prefill_tail;           // optional in-memory projection shape for a last-token replay
   };
   struct SnapshotRequest {
     int64_t position = 0;
@@ -1570,6 +1571,7 @@ typename SessionModel<D>::SessionSnapshotMeta SessionModel<D>::pin_blocks_at(int
                                                                               const char* what) {
   SessionSnapshotMeta meta;
   meta.position = pos;
+  if constexpr (requires { derived().prefill_tail(req); }) meta.prefill_tail = derived().prefill_tail(req);
   if (!derived().has_pool()) return meta;
   auto& pool = derived().pool();
   const int64_t n_full = pos / block_tokens_;
@@ -1759,6 +1761,8 @@ void SessionModel<D>::session_attach_within(int req, const SessionSnapshotMeta& 
     mtp_pos_[static_cast<size_t>(req)] = position;
     push_mtp_position(req);
   }
+  if constexpr (requires { derived().prefill_tail(req); })
+    derived().prefill_tail(req) = meta.prefill_tail.at(position);
   session_pos_[static_cast<size_t>(req)] = position;
   push_position(req);
 }

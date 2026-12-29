@@ -59,6 +59,7 @@
 #include "engine/decode_outputs.hpp"
 #include "engine/memory_plan.hpp"
 #include "engine/session_model.hpp"
+#include "engine/verify_schedule.hpp"
 #include "kernels/bf12_companions.hpp"
 #include "kernels/draft_head.hpp"
 #include "models/dflash2/drafter.hpp"
@@ -126,6 +127,18 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
   void dflash2_draft_batch(const std::vector<int>& reqs,
                            const std::vector<int64_t>& bonuses,
                            std::vector<std::vector<int32_t>>* drafts);
+  // Fit on conditional draft matches for the GLM-5.4 EXL3 screened head.
+  // Beyond the dense prefix, require the row-stable split index projections.
+  // The limit includes the requested output and the last graph's lookahead.
+  SoloVerifyCalibration solo_verify_calibration(const std::vector<int>& depths) const {
+    if (!dflash2_ || !cfg_.xy_exl3 || !cfg_.dflash_fp8 || draft_head_.blocks() != 16 ||
+        depths != std::vector<int>{1, 3, 5, 7})
+      return {};
+    const bool split_index = cfg_.split_qkv && cfg_.hidden_size == 6144 &&
+                             cfg_.index_n_heads == 32 && cfg_.index_head_dim == 128;
+    return {.context_limit = split_index ? 16384 : cfg_.index_topk, .slope = .85,
+            .bias = -.30, .initial_row_price = .35, .alpha = .125};
+  }
   int dflash2_batch_slots() const { return df_.batch_slots(); }
   bool dflash_graph_verify_available() const {
     return dflash2_ && max_decode_rows() >= block_draft_rows();
@@ -212,6 +225,7 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
   // ---- the session core's hooks (engine/session_model.hpp) --------------------
   Outputs run_rows(const RowRun& run);
   void reset_slot_state(int req);
+  PrefillTail& prefill_tail(int req) { return prefill_tails_[static_cast<size_t>(req)]; }
   SpecSegments spec_segments(int req, int snapshot_row0 = 0) const;
   // The snapshot is the pool's blocks and the two counters: a request may
   // open on the first tokens of a deeper one.
@@ -342,6 +356,7 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
   GlmDsaGlobalsResident globals_;
   MoeConfig moe_cfg_;
   DsaConfig dsa_cfg_;
+  std::vector<PrefillTail> prefill_tails_;
   LatentFormat latent_format_ = LatentFormat::kBf16;
 
   // Layer objects (built at first use, rebound per layer).
@@ -396,7 +411,7 @@ class GlmDsaModel : public SessionModel<GlmDsaModel> {
   WeightPrefetcher prefetch_;
   size_t prefetch_window_bytes_ = 0;
   void prefetch_ffn_side(const GlmDsaLayerResident& r);
-  void prefetch_attention_side(int layer, bool split = false);
+  void prefetch_attention_side(int layer, bool split, const int64_t* positions, bool reuse);
   void prefetch_head();
   void prefetch_packed(const PackedMatrix& m);
 

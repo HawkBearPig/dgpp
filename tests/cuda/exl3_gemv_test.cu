@@ -201,6 +201,36 @@ void test_four_groups() {
       throw std::runtime_error("pair rejected valid shape");
     DGPP_CUDA_OK(cudaMemcpy(got.data(), a.out_bf16, pair_bytes, cudaMemcpyDeviceToHost));
     if (std::memcmp(ref.data(), got.data(), pair_bytes)) throw std::runtime_error("paired rotation mismatch");
+    // Replay the same graph across the dense/sparse boundary in both
+    // directions. One long proposal must retain the entire second matrix.
+    std::vector<int64_t> positions(rows, -1);
+    auto* pos = upload(positions);
+    cudaStream_t stream;
+    cudaGraph_t graph;
+    cudaGraphExec_t exec;
+    DGPP_CUDA_OK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    DGPP_CUDA_OK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    if (!dgpp::launch_exl3_pair_bf16(a.act, w[0], w[1], a.out_bf16, a.out_bf16 + rows * n,
+                                     rows, stream, a.ws, a.ws_bytes, {pos, rows, 2048}))
+      throw std::runtime_error("guarded projection rejected");
+    DGPP_CUDA_OK(cudaStreamEndCapture(stream, &graph));
+    DGPP_CUDA_OK(cudaGraphInstantiate(&exec, graph, 0));
+    for (int last : {2047, 2048, -1, 8189, 1, 2048}) {
+      positions[0] = 0;
+      positions[rows - 1] = last;
+      DGPP_CUDA_OK(cudaMemcpyAsync(pos, positions.data(), rows * sizeof(int64_t), cudaMemcpyHostToDevice, stream));
+      DGPP_CUDA_OK(cudaMemsetAsync(a.out_bf16, 0xa5, pair_bytes, stream));
+      DGPP_CUDA_OK(cudaGraphLaunch(exec, stream));
+      DGPP_CUDA_OK(cudaStreamSynchronize(stream));
+      DGPP_CUDA_OK(cudaMemcpy(got.data(), a.out_bf16, pair_bytes, cudaMemcpyDeviceToHost));
+      for (int i = 0; i < 2 * rows * n; ++i)
+        if (got[i] != (i < rows * n || last >= 2048 ? ref[i] : 0))
+          throw std::runtime_error("guarded pair replay mismatch");
+    }
+    DGPP_CUDA_OK(cudaGraphExecDestroy(exec));
+    DGPP_CUDA_OK(cudaGraphDestroy(graph));
+    DGPP_CUDA_OK(cudaStreamDestroy(stream));
+    DGPP_CUDA_OK(cudaFree(pos));
     const auto bytes = ref.size() * sizeof(uint16_t);
     DGPP_CUDA_OK(cudaMemset(a.out_bf16, 0xa5, bytes));
     for (int g = 0; g < 4; ++g)

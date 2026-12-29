@@ -467,7 +467,7 @@ void DsaLayer::project_out(void* out, int tokens, cudaStream_t stream) {
 }
 
 void DsaLayer::project_common(const void* hidden_in, int tokens,
-                              const int64_t* pos, cudaStream_t stream) {
+                              const int64_t* pos, cudaStream_t stream, bool causal_prefix) {
   const int hid = cfg_.hidden;
   const int heads = cfg_.index_n_heads;
   const int dim = cfg_.index_head_dim;
@@ -555,9 +555,13 @@ void DsaLayer::project_common(const void* hidden_in, int tokens,
            quarters ? (xy ? 768 : 656) : xy ? xy_stride : qkv_cols, 0, 1, k_rot_,
            rope, 0);
   // 2) MLA q from the normed q-lora rows; its rope slice rotated in place.
-  const bool paired = w_.qb_exl.tiles && !reuses_selection() &&
+  // In the unpooled dense prefix, selection uses every position. Keep
+  // writing index keys so that a later sparse query can still read them.
+  const PositionGuard score = xy && gathered_qkv_ && cfg_.index_kpool == 1 && tokens <= 8
+                                  ? PositionGuard{pos, tokens, geo_.select_k} : PositionGuard{};
+  const bool paired = w_.qb_exl.tiles && !reuses_selection() && !causal_prefix &&
       launch_exl3_pair_bf16(static_cast<const uint16_t*>(q_c_), w_.qb_exl, w_.index_exl, q_, q_idx_,
-                            tokens, stream, w_.rotated_workspace, w_.exl_ws_bytes);
+                            tokens, stream, w_.rotated_workspace, w_.exl_ws_bytes, score);
   if (w_.qb_exl.tiles) {
     if (!paired) launch_exl3_gemm_bf16(static_cast<const uint16_t*>(q_c_), cfg_.q_lora_rank, w_.qb_exl,
                           static_cast<uint16_t*>(q_), tokens, w_.qb_exl.rows, cfg_.q_lora_rank, 0, stream,
@@ -586,30 +590,47 @@ void DsaLayer::project_common(const void* hidden_in, int tokens,
   }
   // 3) the indexer q, also from the normed q-lora rows (its rope slice is
   // the head's first dims), then Hadamard-128 + fp8 quant.
-  if (w_.index_exl.tiles) {
-    if (!paired) launch_exl3_gemm_bf16(static_cast<const uint16_t*>(q_c_), cfg_.q_lora_rank, w_.index_exl,
-                          static_cast<uint16_t*>(q_idx_), tokens, w_.index_exl.rows, cfg_.q_lora_rank, 0, stream,
-                          w_.rotated_workspace, w_.exl_ws_bytes);
-  } else gemm_.matmul(q_c_, w_.wq_b, q_idx_, tokens, heads * dim, cfg_.q_lora_rank,
-               DType::BF16, GemmOut::BF16, size_t(cfg_.q_lora_rank), gemm_ws_,
-               gemm_ws_bytes_, stream);
-  if (rope > 0)
-    rotate(q_idx_, int64_t(heads) * dim, dim, heads, q_idx_, int64_t(heads) * dim, dim);
+  if (!causal_prefix) {
+    if (w_.index_exl.tiles) {
+      if (!paired)
+        launch_exl3_gemm_bf16(q_c_, cfg_.q_lora_rank, w_.index_exl, q_idx_, tokens,
+                              w_.index_exl.rows, cfg_.q_lora_rank, 0, stream,
+                              w_.rotated_workspace, w_.exl_ws_bytes);
+    } else {
+      gemm_.matmul(q_c_, w_.wq_b, q_idx_, tokens, heads * dim, cfg_.q_lora_rank,
+                   DType::BF16, GemmOut::BF16, size_t(cfg_.q_lora_rank), gemm_ws_,
+                   gemm_ws_bytes_, stream);
+    }
+    if (rope > 0)
+      rotate(q_idx_, int64_t(heads) * dim, dim, heads, q_idx_, int64_t(heads) * dim, dim);
+  }
   // 4) indexer k (LayerNorm, eps 1e-6 — the indexer's own norm, not
   // rms_norm_eps), rotated after the norm, and the gate (kpool > 1), both
   // straight from hidden.
-  gemm_.matmul(hidden_in, w_.wk, k_raw_, tokens, dim, hid, DType::BF16,
-               GemmOut::BF16, size_t(hid), gemm_ws_, gemm_ws_bytes_, stream);
+  // The split EXL3 graphs can verify the same token on either side of
+  // the ordinary GEMV threshold. Keep both index projections row-stable.
+  const bool index_pair = xy && gathered_qkv_ && !causal_prefix &&
+                          hid == 6144 && dim == 128 && heads == 32;
+  if (index_pair)
+    dsa_glm_index_gemv(hidden_in, w_.wk, w_.wp, k_raw_, weights_, tokens, stream);
+  else
+    gemm_.matmul(hidden_in, w_.wk, k_raw_, tokens, dim, hid, DType::BF16,
+                 GemmOut::BF16, size_t(hid), gemm_ws_, gemm_ws_bytes_, stream);
   dsa_k_layernorm(k_raw_, dim, w_.k_norm_w, w_.k_norm_b, k_rows_, tokens, dim,
                   1e-6f, stream);
   if (rope > 0) rotate(k_rows_, dim, 0, 1, k_rows_, dim, 0);
   if (w_.gate)
     gemm_.matmul(hidden_in, w_.gate, gate_rows_, tokens, dim, hid, DType::BF16,
                  GemmOut::BF16, size_t(hid), gemm_ws_, gemm_ws_bytes_, stream);
+  if (causal_prefix) {
+    rotate_all();  // Include the index keys needed by later sparse queries.
+    return;
+  }
   // 5) indexer weights in fp32 with no bf16 rounding (reference pins this):
   // bf16 inputs, fp32 accumulate, fp32 out.
-  gemm_.matmul(hidden_in, w_.wp, weights_, tokens, heads, hid, DType::BF16,
-               GemmOut::F32, size_t(hid), gemm_ws_, gemm_ws_bytes_, stream);
+  if (!index_pair)
+    gemm_.matmul(hidden_in, w_.wp, weights_, tokens, heads, hid, DType::BF16,
+                 GemmOut::F32, size_t(hid), gemm_ws_, gemm_ws_bytes_, stream);
   rotate_all();  // the chain's rotations, one launch (the quant below reads q_idx rotated)
   // 6) Hadamard-128 + fp8 quant of the indexer q, then fold the q scale and
   // the combined logit scale into the weights.
@@ -698,7 +719,7 @@ void dsa_debug_sync(cudaStream_t stream, const char* what) {
 void DsaLayer::attend_dense(DsaStatePool& state, int layer,
                             const int32_t* req_ids, int64_t row0, int rows,
                             bool listed, cudaStream_t stream, int n_split,
-                            bool decode, int one_req) {
+                            bool decode, int one_req, int replay_tile_rows) {
   const int stride = geo_.max_selected + (loop_second_ ? 128 : 0);
   const auto* list = loop_second_ ? loop_list_ : topk_;
   const auto* lengths = loop_second_ ? loop_list_ + size_t(max_tokens_) * stride : counts_;
@@ -717,7 +738,7 @@ void DsaLayer::attend_dense(DsaStatePool& state, int layer,
         int(std::min<int64_t>(kDensePrefillRows, row0 + rows - a0));
     dsa_absorb_q(q_ + a0 * geo_.local_q_rows, w_.kv_b, q_tilde_, arows,
                  geo_.local_heads, cfg_.qk_nope_head_dim, cfg_.v_head_dim,
-                 cfg_.kv_lora_rank, stream, geo_.rope_dim, /*tensor_cores=*/!decode);
+                 cfg_.kv_lora_rank, stream, geo_.rope_dim, /*tensor_cores=*/!decode, replay_tile_rows);
     dsa_debug_sync(stream, "absorb_q");
     // A prefill tile over a quantized cache: from the staged copy of the
     // tile's distinct rows (bit for bit the launch below).
@@ -772,7 +793,7 @@ void DsaLayer::attend_dense(DsaStatePool& state, int layer,
     dsa_debug_sync(stream, "combine");
     dsa_vout_gemm(c_, w_.kv_b, attn_out_ + a0 * geo_.local_v_rows, arows,
                   geo_.local_heads, cfg_.qk_nope_head_dim, cfg_.v_head_dim,
-                  cfg_.kv_lora_rank, stream, /*tensor_cores=*/!decode);
+                  cfg_.kv_lora_rank, stream, /*tensor_cores=*/!decode, replay_tile_rows);
     dsa_debug_sync(stream, "vout");
   }
 }
@@ -781,10 +802,21 @@ void DsaLayer::attend_dense(DsaStatePool& state, int layer,
 // Prefill
 // ---------------------------------------------------------------------
 
+// An unpooled indexer keeps every key while the prefix fits in top-k.
+// Reuse and the second loop visit still consume the ordered, padded list.
+__global__ void causal_prefix_list(int32_t* ids, int32_t* counts, int width, int start) {
+  dgpp_pdl_wait();
+  const int row = blockIdx.x;
+  const int length = start + row + 1;
+  for (int i = threadIdx.x; i < width; i += blockDim.x)
+    ids[size_t(row) * width + i] = i < length ? i : -1;
+  if (!threadIdx.x) counts[row] = length;
+}
+
 void DsaLayer::enqueue_prefill(const void* hidden_in, DsaStatePool& state,
                                int layer, int req, int64_t token_start,
                                int tokens, void* out, cudaStream_t stream, int row_base,
-                               bool state_only) {
+                               bool state_only, int source_rows) {
   validate_pool(state, layer);
   if (tokens <= 0 || tokens > max_tokens_)
     throw std::invalid_argument("dsa layer: token count out of range");
@@ -811,7 +843,6 @@ void DsaLayer::enqueue_prefill(const void* hidden_in, DsaStatePool& state,
   if (!state.ensure_request_blocks(req, token_start + tokens, stream))
     throw std::runtime_error("dsa layer: cache pool exhausted during prefill");
 
-  const int heads = cfg_.index_n_heads;
   const int dim = cfg_.index_head_dim;
   const int kpool = cfg_.index_kpool;
   const int blocks_per_req = int(state.total_blocks());
@@ -838,7 +869,9 @@ void DsaLayer::enqueue_prefill(const void* hidden_in, DsaStatePool& state,
                                req_ids_host_.size() * sizeof(int32_t),
                                cudaMemcpyHostToDevice, stream));
 
-  project_common(hidden_in, tokens, pos_dev_, stream);
+  const bool causal_prefix = !reuse && w_.index_exl.tiles && kpool == 1 &&
+                             token_start + tokens <= geo_.select_k;
+  project_common(hidden_in, tokens, pos_dev_, stream, causal_prefix);
 
   // Latent cache append (quantized on the way in for an fp8/fp4 cache; the
   // rope key bf16 after it).
@@ -852,25 +885,69 @@ void DsaLayer::enqueue_prefill(const void* hidden_in, DsaStatePool& state,
     dot_stride_last_ = 0;
     if (state_only) return;
   } else {
-  // Complete pools fully inside this chunk -> compressed index cache.
-  const int64_t pool_lo = token_start / kpool;
-  const int64_t pool_hi = (token_start + tokens) / kpool;
-  const uint16_t* gate_rows = w_.gate ? gate_rows_ : nullptr;
-  dsa_kpool_compress_write(k_rows_, dim, gate_rows, dim, w_.ape,
-                           state.block_tables() + size_t(req) * blocks_per_req,
-                           geo_.pools_per_block, pool_lo, pool_hi - pool_lo,
-                           state.index_k(layer), state.index_scale(layer),
-                           kpool, dim, stream);
+    // Complete pools fully inside this chunk -> compressed index cache.
+    const int64_t pool_lo = token_start / kpool;
+    const int64_t pool_hi = (token_start + tokens) / kpool;
+    const uint16_t* gate_rows = w_.gate ? gate_rows_ : nullptr;
+    dsa_kpool_compress_write(k_rows_, dim, gate_rows, dim, w_.ape,
+                             state.block_tables() + size_t(req) * blocks_per_req,
+                             geo_.pools_per_block, pool_lo, pool_hi - pool_lo,
+                             state.index_k(layer), state.index_scale(layer),
+                             kpool, dim, stream);
 
-  // Tail ring: the last kpool tokens of the request so far.
-  dsa_kpool_tail_seed(k_rows_, dim, gate_rows, dim, req_ids_dev_, pos_dev_,
-                      tokens, state.tail(layer), kpool, dim, stream);
-  // The rows' state is complete here; the rest computes their output.
-  if (state_only) return;
+    // Tail ring: the last kpool tokens of the request so far.
+    dsa_kpool_tail_seed(k_rows_, dim, gate_rows, dim, req_ids_dev_, pos_dev_,
+                        tokens, state.tail(layer), kpool, dim, stream);
+    // The rows' state is complete here; the rest computes their output.
+    if (state_only) return;
 
+    if (causal_prefix) {
+      dot_stride_last_ = 0;
+      causal_prefix_list<<<tokens, 256, 0, stream>>>(
+          topk_ + size_t(sel_base_) * geo_.max_selected, counts_ + sel_base_,
+          geo_.max_selected, static_cast<int>(token_start));
+      DGPP_CUDA_OK(cudaGetLastError());
+    } else {
+      select_prefill(state, layer, req, tokens, pool_hi, stream);
+    }
+    note_selection(SelKind::kPrefill, tokens, token_start, req, nullptr);
+  }
+
+  // Attention. Rows whose context is below index_topk tokens select
+  // densely — visible pools (pos + 1) / kpool <= select_k means every
+  // visible pool plus the tail, i.e. tokens [0, pos] — and run on the
+  // tensor-core kernel in wide tiles; the rest keep the
+  // per-row split kernel over their selection, in 8-row tiles split by a
+  // fixed 8 (<= the scratch capacity computed at construction).
+  const int64_t dense_last_pos = int64_t(kpool) * (geo_.select_k + 1) - 2;
+  int dense_rows = 0;
+  save_loop_selection(tokens, pos_dev_, state.max_token_slots(), stream);
+  if (dense_prefill_ && !loop_second_) {
+    const int64_t n = dense_last_pos - token_start + 1;
+    dense_rows = int(std::max<int64_t>(0, std::min<int64_t>(n, tokens)));
+  }
+  const int replay = tokens == 1 ? dsa_replay_tile_rows(token_start, source_rows,
+      dense_prefill_ && !loop_second_ ? dense_last_pos : -1, kDensePrefillRows) : 0;
+  if (dense_rows > 0)
+    attend_dense(state, layer, req_ids_dev_, 0, dense_rows, /*listed=*/false, stream,
+                 kDensePrefillSplit, false, -1, replay);
+  // The sparse regime: the same flash kernel over each row's selection,
+  // in the same wide tiles (falls back to the split kernel per 8 rows when
+  // the geometry is outside the kernel's).
+  if (tokens > dense_rows)
+    attend_dense(state, layer, req_ids_dev_, dense_rows, tokens - dense_rows,
+                 /*listed=*/true, stream, kDensePrefillSplit, /*decode=*/false, /*one_req=*/req, replay);
+
+  // Output projection.
+  project_out(out, tokens, stream);
+}
+
+void DsaLayer::select_prefill(DsaStatePool& state, int layer, int req, int tokens,
+                              int64_t n_gather, cudaStream_t stream) {
+  const int heads = cfg_.index_n_heads, dim = cfg_.index_head_dim;
+  const int kpool = cfg_.index_kpool, blocks_per_req = int(state.total_blocks());
   // Selection + attention over dot tiles. The gather is per-chunk (every
   // tile reads the same pools); only the dot buffer is per-tile.
-  const int64_t n_gather = pool_hi;  // pools visible to the chunk's last row
   const int64_t padded_n =
       n_gather > 0 ? round_up_to(n_gather, kPoolPadGranularity) : 0;
   if (padded_n > 0) {
@@ -929,33 +1006,6 @@ void DsaLayer::enqueue_prefill(const void* hidden_in, DsaStatePool& state,
                        topk_ + size_t(sel_base_ + row0) * geo_.max_selected, counts_ + sel_base_ + row0,
                        stream, cfg_.index_relu != 0, select_ws_);
   }
-  note_selection(SelKind::kPrefill, tokens, token_start, req, nullptr);
-  }
-
-  // Attention. Rows whose context is below index_topk tokens select
-  // densely — visible pools (pos + 1) / kpool <= select_k means every
-  // visible pool plus the tail, i.e. tokens [0, pos] — and run on the
-  // tensor-core kernel in wide tiles; the rest keep the
-  // per-row split kernel over their selection, in 8-row tiles split by a
-  // fixed 8 (<= the scratch capacity computed at construction).
-  const int64_t dense_last_pos = int64_t(kpool) * (geo_.select_k + 1) - 2;
-  int dense_rows = 0;
-  save_loop_selection(tokens, pos_dev_, state.max_token_slots(), stream);
-  if (dense_prefill_ && !loop_second_) {
-    const int64_t n = dense_last_pos - token_start + 1;
-    dense_rows = int(std::max<int64_t>(0, std::min<int64_t>(n, tokens)));
-  }
-  if (dense_rows > 0)
-    attend_dense(state, layer, req_ids_dev_, 0, dense_rows, /*listed=*/false, stream);
-  // The sparse regime: the same flash kernel over each row's selection,
-  // in the same wide tiles (falls back to the split kernel per 8 rows when
-  // the geometry is outside the kernel's).
-  if (tokens > dense_rows)
-    attend_dense(state, layer, req_ids_dev_, dense_rows, tokens - dense_rows,
-                 /*listed=*/true, stream, kDensePrefillSplit, /*decode=*/false, /*one_req=*/req);
-
-  // Output projection.
-  project_out(out, tokens, stream);
 }
 
 // ---------------------------------------------------------------------

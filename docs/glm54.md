@@ -35,9 +35,63 @@ Fractional trellises alternate shorter and longer state steps, starting
 with the shorter one. The loader permutes whole 16×16 tiles and preserves
 both FP16 scale vectors. Gate and up use independent input rotations.
 Attention, the index query and both dense and shared MLPs use the native
-six-bit kernels. The index query runs only when the layer computes a new
-selection. The engine casts the plain FP16 router, KV-B and remaining
+six-bit kernels. The engine casts the plain FP16 router, KV-B and remaining
 FP16 indexer weights to the BF16 activation format on load.
+
+For an unpooled Xylolabs prefill chunk ending at or before token 2,048,
+every visible key fits in the selection. The indexer writes positions
+zero through the current position, followed by padding. It skips the
+index query, score weights and ranking. It still rotates and stores the
+keys for subsequent chunks. A chunk crossing the cutoff runs the usual
+scorer for the whole chunk. Both paths retain the ordered lists used by
+the second visit.
+
+When an in-memory prefix hit replays the final prompt token, the
+Xylolabs path uses the original attention tile size to select the query
+absorption and value expansion kernels. A one-row replay of a tensor
+core tile still uses tensor cores. The recorded size applies only at
+that boundary. A new suffix records its own shape.
+
+In the TP4 split QKV-A decode graphs, one kernel projects the 128
+index key channels and the 32 score weights. Each row uses the same
+FP32 accumulation order as a single-row BF16 GEMV. This matters once
+keys compete for the last place in the selection. A change in the
+summation order can replace a key even with identical hidden states.
+
+For split Xylolabs decode graphs through eight rows, the index query
+projection and its light L2 prefetch check the positions on the GPU.
+If every live row sees at most 2,048 tokens, the selector uses all of
+them in order. The projection clears its unused output, while the
+ordinary index key projection and append still run for future sparse
+queries. A proposal at zero-based position 2,048 or later keeps both
+projections for the whole batch. Graph replay can move in either
+direction across this boundary without recapture. All split blocks
+make the same decision before touching the completion counters.
+
+In TP4 the routed down projection reads four 128-column windows. Through
+16 verification rows a given expert has at most 16 assignments, so its
+run fits in one tile. These grids use two stages of shared memory, including
+the 3-bit down projections in the repeated layers. Wider grids keep the
+long-run kernel. During prefill the GPU splits populated expert segments
+into pieces of at most 64 rows, preserving the gather offsets and the
+order of the FP32 weighted sum. This removes a host synchronization on
+each routed visit. The TP4 grouped projections use two stages per tile.
+
+In captured Xylolabs decode with at most eight rows, the shared MLP
+runs first when weight prefetching is enabled and there are no predicted
+expert hints. Its weights were requested during the attention reduction.
+Running it before the routed experts shortens the time those weights
+must stay in L2. The two paths read the same normalized input and write
+separate outputs. The final fold still accumulates the eight routed
+contributions in the original order and adds the shared output last.
+
+For one to eight rows of width 6,144, the fused residual add and RMSNorm
+keep twelve rounded values per thread in registers. The first warp
+reduces the 512 partial sums in the original order, first across warps
+and then across lanes. The FP64 sum and both BF16 rounding steps of
+the norm are unchanged. The CUDA test `glm_loop_short_residual_norm`
+checks the residual and the normalized output separately against the
+two unfused launches, including the nine-row fallback.
 
 QKV-A uses complete 128-output rotation blocks. The Q slices have 768,
 768 and 512 outputs. Rank 3 projects 640 KV outputs, of which 576 are
@@ -67,12 +121,54 @@ Pass `--xylolabs` to `glm_loop_expert_check` with the same route input
 described below to compare the two expert layouts. This uses synthetic
 tiles and reports logical bytes, excluding activation traffic and scales.
 The check gives gate and up different rotated inputs. It compares sampled
-visits against a nine-row padded launch that uses the generic pipeline.
+visits against a padded launch that forces the generic pipeline. With
+`--xylolabs`, provide a chunk of at least 16 rows to exercise all widths
+through 16 against a 17-row reference. The four-bit test uses nine rows
+as its reference.
 
 On Xylolabs with split QKV-A, the FFN reduction overlaps the next
 layer’s QKV-A and indexer reads. A second prefetch window stages Q-B
 during the quarter gather. The replicated path keeps Q-B in the first
 window. Both paths respect `engine.l2_prefetch`.
+
+During captured split decode through eight rows, the second visit
+skips prefetching the indexer whose list it reuses. The quarter gather
+and the two reductions allow the following normalization kernels to
+read their immutable scale vectors early. Each kernel waits for the
+collective before reading activations. The quarter norm reduces the Q
+and KV channels side by side, preserving the order of additions within
+each channel group. The CUDA tests `dsa_glm_quarter_norm_matches_contiguous`
+and `dsa_select_decode_dense_prefix` check the norm and selected IDs.
+The four-group case in `exl3_gemv_test` replays one paired projection
+graph with changing positions, including padding and mixed contexts.
+
+### Precision of the routed sum
+
+Keep each rank’s routed down outputs in FP32 through weighting and
+accumulation. A rounding test on the Xylolabs template at `bd78b317`
+inserted an FP16 or BF16 round trip just before the weighted sum on
+every routed prefill visit. All later operations used the usual precision.
+This isolates the effect of the extra rounding, including any changes to
+subsequent expert choices.
+
+For each of 20 cold requests, compare all 154,880 target logits at the
+last prompt position. Use KL from the unchanged distribution to the
+rounded distribution at temperature 1. Total variation is half the sum
+of absolute differences in token probabilities.
+
+| Round trip | Greedy changes | Mean KL (nats) | Worst KL (nats) | Worst total variation |
+|---|---:|---:|---:|---:|
+| FP16 | 1/20 | 0.008966 | 0.072004 | 0.184585 |
+| BF16 | 0/20 | 0.023212 | 0.149975 | 0.243223 |
+
+The ten length probes used `serve_prefill_probe.py` with seed 7, tag
+`glm54loss` and targets 512, 2048, 4096, 128, 256, 384, 768, 1024, 1536
+and 640. For the remaining ten, prepend `Reference glm54loss-CLASS-I. `
+to prompts 0 and 1 of each of chat, JSON, math, code and prose from
+`serve_load.py`, using the lowercase class name and zero-based index.
+Match prompt hashes and final chunk sizes. Exclude calibration requests.
+These measurements describe next-token distributions on the listed
+inputs. They do not measure task accuracy or speed with reduced storage.
 
 ## Execution order
 
@@ -387,6 +483,29 @@ stay on their native decode paths.
 The scheduler selects a graph covering all occupied slot indices.
 Five contiguous slots use the six-slot graph and seven use the
 eight-slot graph. Every accepted proposal passes target verification.
+
+For a plain greedy request running alone, the Xylolabs EXL3
+template uses a request-local rate to choose the graph. With
+the example's 14 ms row cost the initial estimate is 0.025 tokens/ms.
+Each pass moves the estimate one eighth of the way toward the tokens
+committed divided by the modeled time of that pass. The configured
+rate remains a floor for decisions. The scheduler converts each FP8
+DFlash2 confidence logit `z` to `0.85 * z - 0.30` before estimating prefix
+survival. This fit used conditional draft matches on 15 greedy prompts
+with the 16-block head screen. It affects graph selection only. The
+original scores and the target verification rule stay intact.
+
+The scheduler keeps the smallest graph that can finish the remaining
+output and all cheaper options. For example, three tokens left can use
+a two-row or four-row graph. This policy requires adaptive best-option
+scheduling with the four depths above. The current position, remaining
+output budget and seven draft positions must fit within 16,384 tokens
+on the split QKV-A template. Other eligible graph configurations retain
+the 2,048-token dense prefix limit. A large requested output limit can
+therefore keep a short prompt on the ordinary schedule. A request that has
+shared a decode step keeps the ordinary schedule as the batch drains.
+Sampling, penalties, grammar, log-probability requests and explicit
+depth hooks also retain their usual paths.
 
 The initial prefill budget and idle floor are 1,024 tokens. This lets a
 burst of short prompts share one prefill pass. For a single-request

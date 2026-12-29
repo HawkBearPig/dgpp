@@ -1078,6 +1078,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     draft_full_path_ = false;
     sched_max_live_ = 0;
     record_drafts_ = 0;
+    solo_rates_.clear();
     if (!on) {
       schedule_ = false;
       depth_options_.clear();
@@ -1207,6 +1208,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       sched_lambda_live_ = lambda_tok_per_ms;
       verify_burst_ = {};
       sched_lambda_steps_ = 0;
+      if constexpr (requires { model_->solo_verify_calibration(depth_options_); }) {
+        if (block_ && sched_adapt_ && first_policy_option() == 0) {
+          solo_calibration_ = model_->solo_verify_calibration(depth_options_);
+          if (solo_calibration_.context_limit > 0) solo_rates_.resize(slots_);
+        }
+      }
       if (!live_only_schedule() && h_conf_ == nullptr) {
         DGPP_CUDA_OK(cudaHostAlloc(reinterpret_cast<void**>(&h_conf_),
                                    sizeof(float) * static_cast<size_t>(slots_) * conf_rows_,
@@ -1296,6 +1303,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   void configure_output_budget(int req, int tokens) override {
     check_req(req);
     prefill_only_[req] = tokens == 1;
+    if (!solo_rates_.empty())
+      solo_rates_[req] = {tokens > 0 ? tokens - 1 : 0, solo_calibration_.initial_row_price / sched_row_ms_};
     if (!verify_progress_.empty()) verify_progress_[req] = {tokens > 0 ? tokens - 1 : 0};
   }
   bool supports_logprobs() const override { return sampling_; }
@@ -2620,6 +2629,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     slot_mtp_accepts_[static_cast<size_t>(req)] = {};
     prefill_only_[req] = false;
     if (!verify_progress_.empty()) verify_progress_[req] = {};
+    if (!solo_rates_.empty()) solo_rates_[req] = {};
     // The model reports its own slot diagnostics on close (GLM: the listed
     // attention's guarded gather and the select's short fills).
     model_->session_close(req);
@@ -3461,6 +3471,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     }
     const double scale = sampled_slot(req) ? static_cast<double>(sched_sampled_scale_) : 1.0;
     if (sched_best_option_ && !depth_hook_) {
+      if (!solo_rates_.empty() && step_live_ == 1 && !full_path_slot(req)) {
+        std::array<float, kSpecRows> scratch;
+        const int solo = solo_rates_[req].option(solo_calibration_, model_->session_position(req), conf, avail,
+                                                 sched_row_ms_, sched_lambda_, depth_options_, scratch);
+        if (solo >= 0) return solo;
+      }
       const int best = scheduled_verify_best_option(&conf, 1, avail, sched_row_ms_, lambda_now(), &scale, depth_options_,
                                                     first_policy_option(), avail);
       if (best >= 0) return best;
@@ -4284,6 +4300,9 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
       }
     }
     pending_[static_cast<size_t>(req)] = next;
+    if (!solo_rates_.empty())
+      solo_rates_[req].record(!batched && step_live_ == 1, static_cast<int>(decided.size()), rows,
+                              sched_base_ms_, sched_row_ms_, solo_calibration_.alpha);
     if (!verify_progress_.empty())
       verify_progress_[req].record(static_cast<int>(decided.size()));
     if (lookup_on_) {
@@ -5021,6 +5040,8 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   int graph_copies_ = 2;  // executables per shape, independent of event parity
   bool sched_rows_ = false;  // engine.mtp_schedule_per_request: a batch verifies each request's own depth
   std::vector<VerifyProgress> verify_progress_;
+  SoloVerifyCalibration solo_calibration_;
+  std::vector<SoloVerifyRate> solo_rates_;
   VerifyBurstRate verify_burst_;
   uint64_t graph_captures_ = 0;       // capture_variant calls
   uint64_t late_graph_captures_ = 0;  // those after warm_captures returned

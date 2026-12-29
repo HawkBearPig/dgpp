@@ -57,6 +57,12 @@ void dsa_fwht_quant_rows(const void* q_bf16, int64_t rows, void* q_fp8,
 void dsa_fold_weights(const float* weights, const float* q_scale, float* out,
                       int64_t n, float scale, cudaStream_t stream);
 
+// The GLM-5.4 decode indexer. For each BF16 hidden row of width 6144,
+// produce 128 BF16 key channels and 32 FP32 weights using the single-row
+// GEMV accumulation order, including in a speculative verification graph.
+void dsa_glm_index_gemv(const void* hidden, const void* wk, const void* wp, void* keys,
+                        float* weights, int rows, cudaStream_t stream);
+
 // Full LayerNorm (fp32 compute, weight+bias upcast) on a strided input —
 // the indexer's k_norm (eps 1e-6).
 //   k_raw: [rows, dim] with row stride k_stride elements; k_out: [rows, dim]
@@ -354,7 +360,7 @@ void dsa_select_prefill(const float* dot, int64_t dot_stride,
 //   tensor-core form is tolerance-equal, not bitwise, to the warp chain).
 void dsa_absorb_q(const void* q, const void* kv_b, void* q_tilde,
                   int64_t rows, int local_heads, int nope, int v, int kv_lora,
-                  cudaStream_t stream, int rope = 0, bool tensor_cores = true);
+                  cudaStream_t stream, int rope = 0, bool tensor_cores = true, int replay_tile_rows = 0);
 
 // Split-KV sparse attention over gathered latent rows (flash-decoding
 // shape: the decode hot path). One block per (row, split, head-group).
@@ -534,6 +540,6 @@ void dsa_attn_combine(const float* m_ws, const float* l_ws, const float* c_ws,
 //   out: bf16 [rows, local_heads * v].
 void dsa_vout_gemm(const void* c, const void* kv_b, void* out,
                    int64_t rows, int local_heads, int nope, int v,
-                   int kv_lora, cudaStream_t stream, bool tensor_cores = true);
+                   int kv_lora, cudaStream_t stream, bool tensor_cores = true, int replay_tile_rows = 0);
 
 }  // namespace dgpp

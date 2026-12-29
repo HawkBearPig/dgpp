@@ -3830,6 +3830,36 @@ DGPP_TEST(moe_exl3_routed_only_graph_and_prefill) {
   }
 }
 
+// Every token selects every expert. The last tile has one row and the
+// shared segment is absent, as on GLM-5.4. Compare to the host-segmented
+// chain, including the second visit's 3-bit down projections.
+DGPP_TEST(moe_exl3_routed_only_segment_tails) {
+  constexpr int H = 256, E = 8, rows = 129;
+  for (int bits : {15, 25, 35}) {
+    SmallCase c = make_small_case(E, H, 128, E, rows, 54, false, false, 0, 16, 0, 0, nullptr, -1, bits, 6);
+    if (bits == 35) {
+      Rng rng(55);
+      for (int e = 0; e < E; ++e)
+        c.host_w.exl3[3 * e + 2] = dgpp::exl3_random_matrix(rng, H, 128, 3, 0.03f, 1.0f);
+    }
+    c.alloc();
+    c.cfg.n_shared_experts = 0;
+    for (auto& w : c.dev_w.shared_exl3) w = {};
+    MoeLayer layer(c.dev_w, c.cfg, rows);
+    dgpp::kda_test::DevBuf out(rows * H * sizeof(float));
+    for (int n : {1, 63, 64, 65, 128, rows}) {
+      std::vector<float> ref(n * H), got(n * H);
+      layer.enqueue_f32(c.d_hidden, out.as<float>(), n, nullptr);
+      out.download(ref.data(), ref.size() * sizeof(float));
+      DGPP_CUDA_OK(cudaMemset(out.p, 0xff, out.bytes));
+      layer.enqueue_prefill_f32(c.d_hidden, out.as<float>(), n, nullptr, nullptr);
+      out.download(got.data(), got.size() * sizeof(float));
+      require(std::memcmp(ref.data(), got.data(), got.size() * sizeof(float)) == 0, "routed EXL3 tile tail");
+    }
+    c.free_all();
+  }
+}
+
 DGPP_TEST(glm_loop_expert_prefetch) {
   using dgpp::GlmExpertHints;
   using dgpp::kda_test::DevBuf;

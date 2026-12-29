@@ -58,6 +58,7 @@
 #include <cuda_runtime.h>
 
 #include "kernels/moe_launch.hpp"
+#include "kernels/position_guard.hpp"
 #include "models/exl3_matrix.hpp"
 
 namespace dgpp {
@@ -67,9 +68,12 @@ namespace dgpp {
 constexpr int kExl3GemvSplitRows = 128;
 
 // Two equal-size six-bit projections of the same contiguous input.
+// When every position is below the optional cutoff the second output
+// is cleared without streaming its matrix. Both slots remain initialized.
 // Returns false without launching when the ordinary GEMM path is needed.
 bool launch_exl3_pair_bf16(const uint16_t* act, const Exl3Matrix& a, const Exl3Matrix& b,
-                           uint16_t* y, uint16_t* z, int rows, cudaStream_t stream, void* ws, size_t bytes);
+                           uint16_t* y, uint16_t* z, int rows, cudaStream_t stream, void* ws, size_t bytes,
+                           PositionGuard second = {});
 
 // Four independent 6-bit [1024,4096] projections over consecutive
 // column groups. Returns false without launching outside the fast path.

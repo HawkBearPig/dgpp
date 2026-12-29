@@ -41,6 +41,15 @@
 
 namespace dgpp {
 
+// For a last-token replay, recover the size of the original attention
+// tile. A span crossing the dense limit starts a fresh tile at the split.
+inline int dsa_replay_tile_rows(int64_t last_pos, int source_rows, int64_t dense_last, int tile) {
+  if (source_rows <= 1) return 0;
+  const int64_t rows = last_pos > dense_last && last_pos - dense_last < source_rows
+                           ? last_pos - dense_last : source_rows;
+  return 1 + static_cast<int>((rows - 1) % tile);
+}
+
 // Checkpoint-level DSA/MLA configuration. Defaults are the GLM-5.3-Flash
 // values from config.json (text_config): 64 attention heads, q_lora 1536,
 // kv_lora 512, nope 256, rope 0, v 256, indexer 32 heads x 128 dim,

@@ -55,9 +55,7 @@ bool is_light(PrefetchRate rate) {
 __device__ uint32_t g_prefetch_sink[2];
 
 template <int kUnroll>
-__global__ __launch_bounds__(kThreads) void l2_prefetch_kernel(
-    const uint4* __restrict__ p, size_t vec_count) {
-  dgpp_pdl_wait();
+__device__ __forceinline__ void prefetch_vectors(const uint4* __restrict__ p, size_t vec_count) {
   const size_t stride = static_cast<size_t>(gridDim.x) * kThreads;
   size_t i = static_cast<size_t>(blockIdx.x) * kThreads + threadIdx.x;
   uint32_t fold = 0;
@@ -73,6 +71,19 @@ __global__ __launch_bounds__(kThreads) void l2_prefetch_kernel(
     fold ^= v.x ^ v.w;
   }
   if (fold == g_prefetch_sink[0] + 0x9E3779B9u) g_prefetch_sink[1] = fold;
+}
+
+template <int kUnroll>
+__global__ __launch_bounds__(kThreads) void l2_prefetch_kernel(
+    const uint4* __restrict__ p, size_t vec_count) {
+  dgpp_pdl_wait();
+  prefetch_vectors<kUnroll>(p, vec_count);
+}
+
+__global__ __launch_bounds__(kThreads) void guarded_prefetch_kernel(
+    const uint4* __restrict__ p, size_t vec_count, PositionGuard guard) {
+  dgpp_pdl_wait();
+  if (!guard.below_cutoff()) prefetch_vectors<kLightUnroll>(p, vec_count);
 }
 
 // The prefetch-instruction form (2026-09-10, DGPP_L2_PREFETCH_FORM=prefetch):
@@ -409,6 +420,21 @@ void WeightPrefetcher::add(const void* ptr, size_t bytes) {
   pending_end_ = b + take;
   uintptr_t base = 0, alloc_end = 0;
   pending_alloc_end_ = device_allocation(b, &base, &alloc_end) ? alloc_end : 0;
+}
+
+void WeightPrefetcher::add_guarded(const void* ptr, size_t bytes, PositionGuard guard) {
+  if (!guard.positions || rate_ != PrefetchRate::Light || persisting_ ||
+      l2_prefetch_settings().form != L2PrefetchForm::Load ||
+      reinterpret_cast<uintptr_t>(ptr) % 16 != 0)
+    return add(ptr, bytes);
+  const size_t take = std::min(bytes, remaining_) / sizeof(uint4);
+  if (!enabled_ || !window_open_ || !ptr || !take) return;
+  remaining_ -= take * sizeof(uint4);
+  flush_pending();
+  guarded_prefetch_kernel<<<kLightBlocksDefault, kThreads, 0, side_>>>(
+      static_cast<const uint4*>(ptr), take, guard);
+  DGPP_CUDA_OK(cudaGetLastError());
+  ++launches_;
 }
 
 void WeightPrefetcher::add_isolated(const void* ptr, size_t bytes) {

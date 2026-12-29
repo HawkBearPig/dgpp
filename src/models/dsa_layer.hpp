@@ -180,9 +180,11 @@ class DsaLayer {
   //             stop: no selection, no attention, `out` untouched. For a
   //             caller that never reads the rows' output (the draft block's
   //             prefill rows fill its caches and nothing else).
+  //   source_rows: span that originally evaluated a cached prompt's last token.
   void enqueue_prefill(const void* hidden_in, DsaStatePool& state, int layer,
                        int req, int64_t token_start, int tokens, void* out,
-                       cudaStream_t stream, int row_base = 0, bool state_only = false);
+                       cudaStream_t stream, int row_base = 0, bool state_only = false,
+                       int source_rows = 0);
 
   // Decodes a batch of `tokens` rows over `num_requests` requests.
   //   hidden_in: bf16 [tokens, hidden] (padding rows: any input — kernels
@@ -258,6 +260,7 @@ class DsaLayer {
   bool staged_prefill() const { return staged_prefill_ && stage_ws_ != nullptr; }
   const int32_t* debug_topk() const { return topk_; }        // [rows, max_selected]
   const int32_t* debug_counts() const { return counts_; }    // [rows]
+  // Index queries and weights are undefined on an all-causal EXL3 prefix.
   const void* debug_q_fp8() const { return q_fp8_; }         // [rows*heads, 128] fp8
   const float* debug_w_folded() const { return w_folded_; }  // [rows, heads]
   const void* debug_k_rows() const { return k_rows_; }       // [rows, 128] bf16
@@ -306,8 +309,11 @@ class DsaLayer {
   // fp32 weights, Hadamard quant, weight fold. Fills q_, k_rot_, q_fp8_,
   // w_folded_, kv_c_, k_rows_, gate_. Latent append and cache writes are
   // path-specific. A selection-reusing layer runs only the MLA half.
+  // An all-causal EXL3 prefix skips the index query and score weights.
   void project_common(const void* hidden_in, int tokens, const int64_t* pos,
-                      cudaStream_t stream);
+                      cudaStream_t stream, bool causal_prefix = false);
+  void select_prefill(DsaStatePool& state, int layer, int req, int tokens,
+                      int64_t n_gather, cudaStream_t stream);
   void project_out(void* out, int tokens, cudaStream_t stream);
   void validate_weights(const DsaLayerWeights& w) const;
   // The selection-reuse contract (plan D4): the last indexed enqueue's
@@ -342,7 +348,8 @@ class DsaLayer {
   // listed tile may attend from the staged copy of its distinct rows.
   void attend_dense(DsaStatePool& state, int layer, const int32_t* req_ids,
                     int64_t row0, int rows, bool listed, cudaStream_t stream,
-                    int n_split = kDensePrefillSplit, bool decode = false, int one_req = -1);
+                    int n_split = kDensePrefillSplit, bool decode = false, int one_req = -1,
+                    int replay_tile_rows = 0);
   void attend_tile(DsaStatePool& state, int layer, const int32_t* req_ids,
                    int64_t row0, int rows, int n_split, cudaStream_t stream);
 

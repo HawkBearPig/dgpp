@@ -277,6 +277,65 @@ __global__ __launch_bounds__(kBlock) void glm_residual_add_rmsnorm_kernel(uint16
   rmsnorm_row_finish(w, y + static_cast<size_t>(row) * dim, dim, eps, smem, ssq, w0);
 }
 
+// A 6144-wide row divides evenly among the same 512 threads as the
+// general kernel. Keep all 12 rounded residuals per thread in registers
+// across the same double reduction. No second read or dynamic staging.
+__global__ __launch_bounds__(kBlock) void glm_loop_residual_add_rmsnorm_kernel(
+    uint16_t* __restrict__ x, const uint16_t* __restrict__ add,
+    const uint16_t* __restrict__ w, uint16_t* __restrict__ y, float eps) {
+  dgpp_pdl_preamble();
+  constexpr int kDim = 6144, kItems = kDim / kBlock;
+  static_assert(kBlock == 512);
+  const int tid = threadIdx.x;
+  const int base = blockIdx.x * kDim + tid;
+  uint16_t a[kItems], b[kItems], weight[kItems];
+  float v[kItems];
+#pragma unroll
+  for (int i = 0; i < kItems; ++i) weight[i] = w[tid + i * kBlock];
+  dgpp_pdl_wait();
+#pragma unroll
+  for (int i = 0; i < kItems; ++i) {
+    a[i] = x[base + i * kBlock];
+    b[i] = add[base + i * kBlock];
+  }
+  double ssq = 0;
+#pragma unroll
+  for (int i = 0; i < kItems; ++i) {
+    const auto sum = float_to_bf16_bits(bf16_bits_to_float(a[i]) + bf16_bits_to_float(b[i]));
+    x[base + i * kBlock] = sum;
+    v[i] = bf16_bits_to_float(sum);
+    ssq += static_cast<double>(v[i]) * v[i];
+  }
+  // The original tree first adds across warps at strides 256, 128,
+  // 64 and 32. Give one column to each lane of the first warp, then
+  // do the remaining strides in lane order. Only two block barriers.
+  __shared__ double part[kBlock];
+  part[tid] = ssq;
+  __syncthreads();
+  if (tid < 32) {
+    constexpr int kWarps = kBlock / 32;
+    double col[kWarps];
+#pragma unroll
+    for (int i = 0; i < kWarps; ++i) col[i] = part[tid + i * 32];
+#pragma unroll
+    for (int stride = kWarps / 2; stride > 0; stride >>= 1) {
+#pragma unroll
+      for (int i = 0; i < stride; ++i) col[i] += col[i + stride];
+    }
+#pragma unroll
+    for (int stride = 16; stride > 0; stride >>= 1)
+      col[0] += __shfl_down_sync(0xffffffff, col[0], stride);
+    if (!tid) part[0] = col[0];
+  }
+  __syncthreads();
+  const float rstd = rsqrtf(static_cast<float>(part[0] / kDim) + eps);
+#pragma unroll
+  for (int i = 0; i < kItems; ++i) {
+    const auto u = float_to_bf16_bits(v[i] * rstd);
+    y[base + i * kBlock] = float_to_bf16_bits(bf16_bits_to_float(weight[i]) * bf16_bits_to_float(u));
+  }
+}
+
 // The norm with the Mixed346 activation quantizer fused into its second
 // pass: the block's warps take the row's 128-value groups in turn (warp w
 // groups w, w + warps, ...; lane j element j of each of the group's four
@@ -506,6 +565,13 @@ void glm_residual_add_rmsnorm_bf16(void* x, const void* add, const void* weight,
                                    float eps, cudaStream_t stream) {
   if (rows <= 0) return;
   if (!x || !add || !weight || !y) throw std::invalid_argument("glm_residual_add_rmsnorm: null buffer");
+  if (dim == 6144 && rows <= 8) {
+    glm_loop_residual_add_rmsnorm_kernel<<<rows, kBlock, 0, stream>>>(
+        static_cast<uint16_t*>(x), static_cast<const uint16_t*>(add), static_cast<const uint16_t*>(weight),
+        static_cast<uint16_t*>(y), eps);
+    DGPP_CUDA_OK(cudaGetLastError());
+    return;
+  }
   const size_t shmem = sizeof(float) * static_cast<size_t>(dim);
   static const bool attr_ok = [] {
     constexpr size_t kWant = 64ull << 10;

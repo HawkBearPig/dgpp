@@ -17,7 +17,9 @@
 #include <vector>
 
 #include "common/test.hpp"
+#include "engine/row_batch.hpp"
 #include "engine/verify_schedule.hpp"
+#include "models/dsa_geometry.hpp"
 
 namespace {
 void require(bool c, const char* w) {
@@ -701,4 +703,100 @@ DGPP_TEST(verify_schedule_degenerate_block) {
   std::vector<float> c(1, logit(0.99));
   require(dgpp::scheduled_verify_depth(c.data(), 1, 9.0f, lam) == 1,
           "a single confident draft is worth verifying");
+}
+
+DGPP_TEST(verify_schedule_solo_budget_and_batch_handoff) {
+  const dgpp::SoloVerifyCalibration cal{2048, .85, -.30, .35, .125};
+  const std::vector<int> depths{1, 3, 5, 7};
+  std::array<float, 7> logits, scratch;
+  logits.fill(30.f);
+  dgpp::SoloVerifyRate local{9, cal.initial_row_price / 14.};
+  const auto choose = [&](int64_t pos, int avail = 7) {
+    return local.option(cal, pos, logits.data(), avail, 14.f, 1.f / 81.f, depths, scratch);
+  };
+  require(choose(2032) == 3 && choose(2033) == -1, "keep the entire replay inside the calibrated prefix");
+  require(choose(10, 5) == -1, "incomplete block must fall back");
+  for (int left = 9; left >= 1; --left) {
+    require(choose(10) == std::min(3, (left - 1) / 2), "smallest graph that can finish");
+    local.record(true, 1, 2, 67.f, 14.f, cal.alpha);
+  }
+  require(choose(10) == -1, "no output budget");
+  local = {80, cal.initial_row_price / 14.};
+  const double initial = local.rate;
+  local.record(true, 4, 6, 67.f, 14.f, cal.alpha);
+  require(std::abs(local.rate - (initial * .875 + .125 * 4. / 151.)) < 1e-12, "local modeled rate");
+  local.record(false, 2, 6, 67.f, 14.f, cal.alpha);
+  local.record(true, 3, 4, 67.f, 14.f, cal.alpha);
+  require(choose(20) == -1, "a batch draining to one slot must stay on the batch schedule");
+}
+
+DGPP_TEST(verify_schedule_solo_matches_direct_utility) {
+  const dgpp::SoloVerifyCalibration cal{2048, .85, -.30, .35, .125};
+  const std::vector<int> depths{1, 3, 5, 7};
+  std::array<float, 7> logits, scratch;
+  for (int trial = 0; trial < 400; ++trial) {
+    for (int j = 0; j < 7; ++j) logits[j] = ((trial * (j + 7) + 13 * j) % 79 - 16) / 8.f;
+    const auto original = logits;
+    const dgpp::SoloVerifyRate local{1 + trial % 17, (trial % 20) / 400.};
+    const double rate = std::max(local.rate, 1. / 81.);
+    double best = -1e9;
+    int expected = -1;
+    for (int option = 0; option < 4; ++option) {
+      const int d = depths[option];
+      double survival = 1., gain = 1. - rate * (67. + (1 + d) * 14.);
+      for (int j = 0; j < d; ++j) {
+        survival /= 1. + std::exp(.30 - .85 * logits[j]);
+        gain += survival;
+      }
+      if (gain > best) {
+        best = gain;
+        expected = option;
+      }
+      if (d + 1 >= local.remaining) break;
+    }
+    require(local.option(cal, 100, logits.data(), 7, 14.f, 1.f / 81.f, depths, scratch) == expected,
+            "calibrated schedule differs from expected committed tokens minus time cost");
+    require(original == logits, "never overwrite the published scores");
+  }
+}
+
+DGPP_TEST(verify_schedule_extended_context_includes_output_budget_and_lookahead) {
+  const dgpp::SoloVerifyCalibration cal{16384, .85, -.30, .35, .125};
+  const std::vector<int> depths{1, 3, 5, 7};
+  std::array<float, 7> logits, scratch;
+  logits.fill(30.f);
+  // The first prediction consumed one of the template's default 8192 tokens.
+  dgpp::SoloVerifyRate local{8191, cal.initial_row_price / 14.};
+  const auto choose = [&](int64_t pos) {
+    return local.option(cal, pos, logits.data(), 7, 14.f, 1.f / 81.f, depths, scratch);
+  };
+  require(choose(8186) == 3 && choose(8187) == -1, "include the entire final graph");
+  local.record(true, 6, 8, 67.f, 14.f, cal.alpha);
+  require(choose(8192) == 3 && choose(8193) == -1, "committed rows replace remaining budget");
+  local.record(false, 1, 2, 67.f, 14.f, cal.alpha);
+  require(choose(8193) == -1 && choose(4096) == -1, "draining a batch cannot reenable the solo path");
+}
+
+DGPP_TEST(verify_schedule_replay_preserves_the_cached_prefill_tile) {
+  dgpp::PrefillTail first;
+  first.record(4096, 23);
+  require(first.at(4117).rows == 0 && first.at(4119).rows == 0, "only the original last token can replay");
+  auto repeat = first.at(4118);
+  repeat.record(4118, 1);
+  require(repeat.at(4118).rows == 23, "repeated hits keep the original projection shape");
+  repeat.record(4118, 5);
+  require(repeat.at(4122).rows == 5 && first.rows == 23, "a new suffix owns its span");
+  for (const int width : {1, 2, 15, 16, 23, 127, 128, 129, 143, 144, 1024}) {
+    for (const int start : {1024, 1999, 2047, 2048, 4096}) {
+      for (const int dense_last : {-1, 2047}) {
+        int tile = 0;
+        for (int i = 0; i < width; ++i) {
+          if (tile == 128 || start + i == dense_last + 1) tile = 0;
+          ++tile;
+        }
+        const int actual = dgpp::dsa_replay_tile_rows(start + width - 1, width, dense_last, 128);
+        require(actual == (width == 1 ? 0 : tile), "projection choice must follow the original attention tile");
+      }
+    }
+  }
 }

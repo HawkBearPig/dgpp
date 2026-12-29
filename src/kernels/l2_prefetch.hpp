@@ -17,6 +17,8 @@
 
 #include <cuda_runtime.h>
 
+#include "kernels/position_guard.hpp"
+
 namespace dgpp {
 
 // How hard a prefetch pushes the memory system. On the GB10 the GPU, the
@@ -152,6 +154,9 @@ class WeightPrefetcher {
   // neighbouring image's edge is an out-of-bounds read, compute-sanitizer
   // 2026-09-09). One launch of its own.
   void add_isolated(const void* ptr, size_t bytes);
+  // Suppress this range on dense-prefix replays of the light load
+  // kernel. Other forms keep their configured prefetch behavior.
+  void add_guarded(const void* ptr, size_t bytes, PositionGuard guard);
   // A model may interleave fixed, disjoint weight ranges in one light
   // load kernel. Keep the same side stream, fork and join as add_isolated.
   // The caller must bound each range within its own allocation.

@@ -184,6 +184,7 @@ GlmDsaModel::GlmDsaModel(const GlmDsaTextConfig& cfg, const std::string& checkpo
     sp.snapshot_align = 1;  // per-token selection: any position snapshots
     sp.draft_width = H;
     sp.eos = static_cast<int32_t>(cfg_.eos_token_ids[0]);
+    prefill_tails_.resize(sp.max_requests);
     init_session(sp);
   }
   if (max_decode_rows_ > decode_rows_cap())
@@ -882,7 +883,10 @@ void GlmDsaModel::build_layer_objects(const GlmDsaLayerResident& r) {
 
 // The state every row walk starts from on a fresh request: no blocks (the
 // cache rows are written before any row reads them), zeroed rings.
-void GlmDsaModel::reset_slot_state(int req) { pool_.reset_request(req, stream_); }
+void GlmDsaModel::reset_slot_state(int req) {
+  prefill_tail(req) = {};
+  pool_.reset_request(req, stream_);
+}
 
 SpecSegments GlmDsaModel::spec_segments(int, int) const { return SpecSegments{}; }
 
@@ -938,7 +942,7 @@ static GlmProjection quarter(GlmProjection w, int rank) {
   return w;
 }
 
-void GlmDsaModel::prefetch_attention_side(int layer, bool split) {
+void GlmDsaModel::prefetch_attention_side(int layer, bool split, const int64_t* positions, bool reuse) {
   if (!prefetch_.enabled()) return;
   if (layer >= cfg_.num_hidden_layers) {
     prefetch_head();
@@ -970,8 +974,11 @@ void GlmDsaModel::prefetch_attention_side(int layer, bool split) {
       prefetch_bf16(a.q_b, static_cast<size_t>(a.local_heads) * static_cast<size_t>(cfg_.qk_head_dim()) *
                                static_cast<size_t>(cfg_.q_lora_rank) * 2);
   }
-  if (a.owns_indexer()) {
-    if (a.index_exl.tiles) prefetch_.add(a.index_exl.tiles, a.index_exl.tiles_bytes());
+  if (a.owns_indexer() && !reuse) {
+    if (a.index_exl.tiles && split && dsa_cfg_.index_kpool == 1 && walk_rows_ <= 8)
+      prefetch_.add_guarded(a.index_exl.tiles, a.index_exl.tiles_bytes(),
+                            {positions, walk_rows_, cfg_.index_topk});
+    else if (a.index_exl.tiles) prefetch_.add(a.index_exl.tiles, a.index_exl.tiles_bytes());
     else prefetch_bf16(a.wq_b, static_cast<size_t>(cfg_.index_n_heads) * cfg_.index_head_dim *
                               static_cast<size_t>(cfg_.q_lora_rank) * 2);
     prefetch_bf16(a.wk, static_cast<size_t>(cfg_.index_head_dim) * H * 2);
@@ -1108,10 +1115,10 @@ void GlmDsaModel::enqueue_layer(const GlmDsaLayerResident& r, int pool_layer, ui
   build_layer_objects(r);
   GlmExpertHints* first_hints = nullptr;
   GlmExpertPrefetch predicted;
+  const bool repeated = cfg_.loop && r.layer >= 26 && r.layer < 54;
+  const bool second = repeated && (pool_layer & 1);
   if (cfg_.loop) {
-    const bool repeated = r.layer >= 26 && r.layer < 54;
     const size_t bank = repeated ? size_t((r.layer - 26) / 4) * max_tokens_ * (cfg_.index_topk + 129) : 0;
-    const bool second = repeated && (pool_layer & 1);
     dsa_->loop_visit(repeated ? loop_lists_ + bank : nullptr, loop_tables_, second);
     if (loop_hints_ && repeated && rows.decode && rows.capture && T <= 8) {
       auto* hints = loop_hints_ + (r.layer - 26);
@@ -1132,6 +1139,9 @@ void GlmDsaModel::enqueue_layer(const GlmDsaLayerResident& r, int pool_layer, ui
   }
   uint16_t* attn_out = stage(y_, T, H, rows.capture);
   const bool split = cfg_.split_qkv && rows.decode && rows.capture && T <= kGlmProjectionRows;
+  // Let the small norms fetch their immutable scales during the exchange.
+  // All activation reads remain behind the programmatic wait.
+  const bool preload = split && cfg_.xy_exl3 && T <= 8;
   if (cfg_.loop) {
     // Reuse the output stage before O writes it. No zero-padded fold:
     // each rank publishes only its own contiguous quarter of the row.
@@ -1147,7 +1157,10 @@ void GlmDsaModel::enqueue_layer(const GlmDsaLayerResident& r, int pool_layer, ui
         prefetch_.open_window(stream_, prefetch_window_bytes_, prefetch_.boundary_rate());
         prefetch_.add(r.attn.qb_exl.tiles, r.attn.qb_exl.tiles_bytes());
       }
-      if (!boundary_->can_gather_quarters() || !boundary_->token_partition(attn_out, 4, T * 768, true))
+      const bool gathered = boundary_->can_gather_quarters() &&
+                            (preload ? boundary_->gather_with_preload(attn_out, 4, T * 768)
+                                     : boundary_->token_partition(attn_out, 4, T * 768, true));
+      if (!gathered)
         throw std::runtime_error("GLM EXL3 QKV gather unavailable");
     } else if (split) {
       auto w = quarter(r.attn.qkv_rot, tp_rank());
@@ -1191,18 +1204,21 @@ void GlmDsaModel::enqueue_layer(const GlmDsaLayerResident& r, int pool_layer, ui
       const int len = rows.span_lens[s];
       if (!dsa_->prepare(len)) throw std::runtime_error("run_rows: DSA GEMM plans unavailable");
       dsa_->enqueue_prefill(x_ + static_cast<size_t>(row0) * H, pool_, pool_layer, rows.span_reqs[s], rows.span_pos0[s],
-                            len, attn_out + static_cast<size_t>(row0) * H, stream_, static_cast<int>(row0));
+                            len, attn_out + static_cast<size_t>(row0) * H, stream_, static_cast<int>(row0),
+                            false, prefill_tail(rows.span_reqs[s]).rows);
       project_attention(static_cast<int>(row0), len);
       row0 += len;
     }
   } else {
-    dsa_->enqueue_prefill(x_, pool_, pool_layer, rows.req, rows.pos0, T, attn_out, stream_);
+    dsa_->enqueue_prefill(x_, pool_, pool_layer, rows.req, rows.pos0, T, attn_out, stream_, 0, false,
+                          prefill_tail(rows.req).rows);
     project_attention(0, T);
   }
   if (rows.decode) prefetch_ffn_side(r);
   if (predicted.hints && !expert_prefetch_early_) predicted.issue(prefetch_, stream_);
   // block boundary 1: o_proj's partial
   if constexpr (Adapted) fold_adapted(r.layer, true, attn_out, T, H, rows.capture, attn_rider);
+  else if (preload) boundary_->reduce_with_preload(attn_out, T, H);
   else fold(attn_out, T, H, rows.capture);
   if constexpr (Research) {
     const size_t width =
@@ -1249,6 +1265,13 @@ void GlmDsaModel::enqueue_layer(const GlmDsaLayerResident& r, int pool_layer, ui
       if (cfg_.loop) {
         // The shared expert uses a different codec. Keep the routed sum
         // unrounded until the shared projection has been added.
+        // The attention fold prefetches the shared expert. A routed
+        // verification batch can stream more than the entire L2 before
+        // the shared MLP gets to use it. Both read x_ and have separate
+        // destinations. Keep the final weighted sum in the original order.
+        const bool shared_first = cfg_.xy_exl3 && rows.decode && rows.capture &&
+                                  count <= 8 && prefetch_.enabled() && !predicted.hints;
+        if (shared_first) enqueue_dense(r.dense, x_ + offset, count, ffn_out + offset);
         if (rows.decode) {
           moe_->enqueue_decode_f32(x_ + offset, routed_out_, count, nullptr, stream_,
                                    rows.moe_table_slot, false, rows.pos + row0, predicted.hints);
@@ -1265,7 +1288,7 @@ void GlmDsaModel::enqueue_layer(const GlmDsaLayerResident& r, int pool_layer, ui
           moe_->enqueue_prefill_f32(x_ + offset, routed_out_, count, rows.trace ? &trace : nullptr,
                                     stream_, MoeExpertKernel::kMma, decode ? count : 0,
                                     decode ? rows.pos + row0 : nullptr);
-        enqueue_dense(r.dense, x_ + offset, count, ffn_out + offset);
+        if (!shared_first) enqueue_dense(r.dense, x_ + offset, count, ffn_out + offset);
         if (rows.decode)
           glm_loop_fold_slots(ffn_out + offset, moe_->decode_slot_down(), moe_->decode_weights(),
                               rows.pos + row0, count, stream_);
@@ -1334,9 +1357,15 @@ void GlmDsaModel::enqueue_layer(const GlmDsaLayerResident& r, int pool_layer, ui
     enqueue(0, T, rows.decode, 0);
   }
   gemm_.set_bf12_wide(rows.decode);
-  if (rows.decode) prefetch_attention_side(cfg_.loop && pool_layer == 80 ? 26 : r.layer + 1, split);
+  if (rows.decode) {
+    // Second visits reuse the first pass's lists in place of the indexer.
+    const bool loop_back = cfg_.loop && r.layer == 53 && !second;
+    const bool reuse = loop_back || (second && r.layer < 53);
+    prefetch_attention_side(loop_back ? 26 : r.layer + 1, split, rows.pos, preload && reuse);
+  }
   // block boundary 2: the sliced down projections
   if constexpr (Adapted) fold_adapted(r.layer, false, ffn_out, T, H, rows.capture, ffn_rider);
+  else if (preload) boundary_->reduce_with_preload(ffn_out, T, H);
   else fold(ffn_out, T, H, rows.capture);
   if constexpr (Research) {
     // Dense outputs have the same replicated BF16 boundary as attention.
@@ -1421,6 +1450,11 @@ GlmDsaModel::Outputs GlmDsaModel::run_rows_impl(const RowRun& run, ResearchOutpu
   rows.span_pos0 = run.span_pos0;
   rows.span_lens = run.span_lens;
   rows.num_spans = run.num_spans;
+  if (cfg_.xy_exl3 && !run.decode && !run.capture) {
+    if (!rows.num_spans) prefill_tail(req).record(rows.pos0, T);
+    for (int s = rows.decode_spans; s < rows.num_spans; ++s)
+      prefill_tail(rows.span_reqs[s]).record(rows.span_pos0[s], rows.span_lens[s]);
+  }
   // DGPP_GLM_DSA_CAPTURE_DECODE=1: an eager decode walk keeps every layer's
   // rows too (the decode-vs-prefill localizer in glm_dsa_decode_test).
   static const bool capture_decode_env = std::getenv("DGPP_GLM_DSA_CAPTURE_DECODE") != nullptr;

@@ -22,8 +22,10 @@
 
 #include "common/cuda_check.hpp"
 #include "kernels/pdl.cuh"
+#include "kernels/position_guard.hpp"
 #include "common/dtypes.hpp"
 #include "kernels/dsa.hpp"
+#include "kernels/bf16_gemv.cuh"
 #include "kernels/csa2_finish.cuh"
 #include "kernels/latent_format.hpp"
 #include "kernels/mxfp8_scale.cuh"
@@ -400,6 +402,49 @@ __global__ void k_layernorm_kernel(const uint16_t* k_raw, int64_t k_stride,
     const float y = d0 * inv * bf16_bits_to_float(w[threadIdx.x]) +
                     bf16_bits_to_float(b[threadIdx.x]);
     k_out[r * dim + threadIdx.x] = float_to_bf16_bits(y);
+  }
+}
+
+// Xylolabs TP4, [rank, row, 768]. Only immutable scale vectors may be
+// read while the quarter gather is finishing. Reduce Q and KV side by
+// side, with the same order of adds inside each reduction as the general
+// kernel. The unused tail of rank 2 is never read.
+__global__ void glm_quarter_norm_kernel(const uint16_t* qkv, uint16_t* q, uint16_t* kv,
+                                        const uint16_t* qw, const uint16_t* kvw, float eps) {
+  dgpp_pdl_preamble();
+  const int tid = threadIdx.x, r = blockIdx.x;
+  uint16_t scale[10];
+#pragma unroll
+  for (int i = 0; i < 8; ++i) scale[i] = qw[i * 256 + tid];
+#pragma unroll
+  for (int i = 0; i < 2; ++i) scale[i + 8] = kvw[i * 256 + tid];
+  dgpp_pdl_wait();
+  __shared__ float red[2][8], inv[2];
+  float value[10], sum[2] = {};
+#pragma unroll
+  for (int i = 0; i < 10; ++i) {
+    const int rank = i < 8 ? i / 3 : 3;
+    const int col = i < 8 ? i % 3 : i - 8;
+    value[i] = bf16_bits_to_float(qkv[(rank * gridDim.x + r) * 768 + col * 256 + tid]);
+    sum[i >= 8] += value[i] * value[i];
+  }
+#pragma unroll
+  for (int j = 0; j < 2; ++j) {
+    const float s = warp_sum(sum[j]);
+    if ((tid & 31) == 0) red[j][tid >> 5] = s;
+  }
+  __syncthreads();
+  if (tid < 2) {
+    float s = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) s += red[tid][i];
+    inv[tid] = rsqrtf(s / (tid == 0 ? 2048 : 512) + eps);
+  }
+  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < 10; ++i) {
+    auto* out = i < 8 ? q + r * 2048 + i * 256 : kv + r * 512 + (i - 8) * 256;
+    out[tid] = float_to_bf16_bits(value[i] * inv[i >= 8] * bf16_bits_to_float(scale[i]));
   }
 }
 
@@ -1379,6 +1424,28 @@ __global__ __launch_bounds__(kEight ? 1024 : 256) void select_decode_kernel(
     int64_t keys_stride, int32_t* hist_ws, uint32_t* bitmap_ws,
     int64_t bitmap_stride, int32_t* counter_ws) {
   dgpp_pdl_wait();
+  if constexpr (!kEight && !kWide) {
+    // Decide across the entire grid before any block takes a ticket.
+    if (heads == 32 && rows <= 8 && kpool == 1 && select_k == 2048 &&
+        PositionGuard{pos, rows, select_k}.below_cutoff()) {
+      if (blockIdx.x == 0) {
+        const auto start = select_now();
+        const int r = blockIdx.y, count = int(pos[r] + 1);
+        if (threadIdx.x == 0) out_counts[r] = count;
+        for (int i = threadIdx.x; i < max_selected; i += blockDim.x)
+          topk_out[r * max_selected + i] = i < count ? i : -1;
+        __syncthreads();
+        if (r == 0 && threadIdx.x == 0) {
+          const auto end = select_now();
+          g_select_phase[0] = g_select_phase[1] = g_select_phase[2] = start;
+          g_select_phase[3] = 0;
+          g_select_phase[4] = end - start;
+          g_select_phase[5] = end;
+        }
+      }
+      return;
+    }
+  }
   extern __shared__ uint64_t smem_u64[];
   // Layout: [q: the block's rows (at most kShare) — kWide: as f16, heads x
   //         128 a row; else their codes, 32 x kE4Stride a row][key tiles —
@@ -4143,6 +4210,12 @@ constexpr int VBK = 32, VBK_PAD = VBK + 8;
 // to the warp chain.
 constexpr int kProjMmaMinRows = 16;
 
+// Reproduce a cached row's reduction order without padding or reading
+// extra rows. Decode always uses the warp chain regardless of the batch.
+bool projection_mma(bool tensor_cores, int64_t rows, int replay_tile_rows) {
+  return tensor_cores && (rows >= kProjMmaMinRows || (rows == 1 && replay_tile_rows >= kProjMmaMinRows));
+}
+
 __global__ __launch_bounds__(proj::kThreads) void absorb_q_mma_kernel(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ kv_b,
     uint16_t* __restrict__ q_tilde, int rows, int local_heads, int nope, int v,
@@ -4443,6 +4516,51 @@ void dsa_fold_weights(const float* weights, const float* q_scale, float* out,
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
+namespace {
+// An index score can straddle the cutoff when its dot-product order
+// changes with the verification width. Use the same GEMV chain for every
+// width. Both matrices are small, so distribute the token rows across
+// blocks and read the activation directly from the cache.
+template <int Batch>
+__global__ void glm_index_gemv_kernel(const uint16_t* hidden, const uint16_t* wk, const uint16_t* wp,
+                                      uint16_t* keys, float* weights) {
+  dgpp_pdl_wait();
+  constexpr int H = 6144;
+  const int col = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+  const int lane = threadIdx.x % 32;
+  const int row = blockIdx.y * Batch;
+  const uint16_t* w = col < 128 ? wk + col * H : wp + (col - 128) * H;
+  float acc[Batch];
+  bf16_gemv::row_dots<Batch>(w, hidden + row * H, H, lane, acc);
+  if (lane != 0) return;
+#pragma unroll
+  for (int i = 0; i < Batch; ++i) {
+    if (col < 128)
+      keys[(row + i) * 128 + col] = float_to_bf16_bits(acc[i]);
+    else
+      weights[(row + i) * 32 + col - 128] = acc[i];
+  }
+}
+}  // namespace
+
+void dsa_glm_index_gemv(const void* hidden, const void* wk, const void* wp, void* keys,
+                        float* weights, int rows, cudaStream_t stream) {
+  if (rows <= 0) return;
+  auto launch = [&](auto batch) {
+    constexpr int n = decltype(batch)::value;
+    constexpr int threads = 128;
+    constexpr int blocks = (128 + 32) / (threads / 32);
+    glm_index_gemv_kernel<n><<<dim3(blocks, rows / n), threads, 0, stream>>>(
+        static_cast<const uint16_t*>(hidden), static_cast<const uint16_t*>(wk),
+        static_cast<const uint16_t*>(wp), static_cast<uint16_t*>(keys), weights);
+  };
+  if (rows >= 8 && rows % 2 == 0)
+    launch(std::integral_constant<int, 2>{});
+  else
+    launch(std::integral_constant<int, 1>{});
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
 void dsa_k_layernorm(const void* k_raw, int64_t k_stride, const void* w,
                      const void* b, void* k_out, int64_t rows, int dim,
                      float eps, cudaStream_t stream) {
@@ -4455,7 +4573,9 @@ void dsa_k_layernorm(const void* k_raw, int64_t k_stride, const void* w,
 
 void dsa_glm_quarter_norm(const uint16_t* qkv, uint16_t* q, uint16_t* kv, int rows,
                           const uint16_t* qw, const uint16_t* kvw, float eps, cudaStream_t stream, bool exl) {
-  if (exl)
+  if (exl && rows <= 8)
+    glm_quarter_norm_kernel<<<rows, 256, 0, stream>>>(qkv, q, kv, qw, kvw, eps);
+  else if (exl)
     fused_qkv_rmsnorm_kernel<true, true><<<rows, 256, 0, stream>>>(qkv, 0, q, kv, 2048, 512, qw, kvw, eps);
   else
     fused_qkv_rmsnorm_kernel<true><<<rows, 256, 0, stream>>>(qkv, 2624, q, kv, 2048, 512, qw, kvw, eps);
@@ -5073,14 +5193,14 @@ void dsa_select_prefill(const float* dot, int64_t dot_stride,
 
 void dsa_absorb_q(const void* q, const void* kv_b, void* q_tilde,
                   int64_t rows, int local_heads, int nope, int v, int kv_lora,
-                  cudaStream_t stream, int rope, bool tensor_cores) {
+                  cudaStream_t stream, int rope, bool tensor_cores, int replay_tile_rows) {
   if (rows <= 0) return;
   // kv_lora % 8: uint4 weight streaming (8 bf16 per load); 512 % kv_lora:
   // static q smem + column mapping; the rope tail in 8s (uint4 q rows).
   if (nope > 256 || kv_lora % 8 != 0 || 512 % kv_lora != 0 || rope < 0 ||
       rope % 8 != 0)
     DGPP_CUDA_OK(cudaErrorInvalidValue);
-  if (tensor_cores && rows >= kProjMmaMinRows && nope % 16 == 0 && kv_lora % 8 == 0 &&
+  if (projection_mma(tensor_cores, rows, replay_tile_rows) && nope % 16 == 0 && kv_lora % 8 == 0 &&
       reinterpret_cast<uintptr_t>(q) % 16 == 0 &&
       (int64_t(local_heads) * (nope + rope)) % 8 == 0) {
     dim3 grid{unsigned((kv_lora + proj::BN - 1) / proj::BN), unsigned(local_heads),
@@ -5673,12 +5793,12 @@ void dsa_attn_combine(const float* m_ws, const float* l_ws, const float* c_ws,
 
 void dsa_vout_gemm(const void* c, const void* kv_b, void* out,
                    int64_t rows, int local_heads, int nope, int v,
-                   int kv_lora, cudaStream_t stream, bool tensor_cores) {
+                   int kv_lora, cudaStream_t stream, bool tensor_cores, int replay_tile_rows) {
   if (rows <= 0) return;
   // kv_lora % 8: uint4 weight streaming; <= 512: static c smem.
   if (kv_lora > 512 || kv_lora % 8 != 0)
     DGPP_CUDA_OK(cudaErrorInvalidValue);
-  if (tensor_cores && rows >= kProjMmaMinRows && kv_lora % 16 == 0 &&
+  if (projection_mma(tensor_cores, rows, replay_tile_rows) && kv_lora % 16 == 0 &&
       reinterpret_cast<uintptr_t>(c) % 16 == 0) {
     dim3 grid{unsigned((v + proj::BN - 1) / proj::BN), unsigned(local_heads),
               unsigned((rows + proj::BM - 1) / proj::BM)};

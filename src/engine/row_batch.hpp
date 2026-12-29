@@ -4,6 +4,23 @@
 #include <numeric>
 
 namespace dgpp {
+// A cache hit inside a snapshot can replay the last prompt token alone.
+// Keep its original span size when a model needs the same arithmetic.
+struct PrefillTail {
+  int64_t end = 0;
+  int rows = 0;
+
+  void record(int64_t start, int count) {
+    if (count == 1 && end == start + 1) return;
+    end = start + count;
+    rows = count;
+  }
+
+  PrefillTail at(int64_t position) const {
+    return end == position + 1 ? *this : PrefillTail{};
+  }
+};
+
 // One walk over request-owned spans.
 struct RowRun {
   int req = 0;                   // the request (scalar); 0 for the fixed batch

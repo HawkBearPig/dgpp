@@ -337,6 +337,12 @@ class MoeLayer {
   // wide packed int4 kernel (engine.expert_tile_list = false keeps the max_rows grid).
   bool packq_tile_list() const;
   int tile_list_for(MoeExpertKernel kernel, int n_segs, int routed_rows, cudaStream_t stream);
+  struct RoutedGrid {
+    const MoeSegment* segments;
+    int count;
+    int max_rows;
+  };
+  RoutedGrid routed_grid(int tokens, int tile_cap, cudaStream_t stream);
   // Longest routed segment for grid sizing (the grouped launchers document
   // max_rows as the longest segment's row count): reads the device segment
   // table back into the pinned staging and takes the max over the routed
