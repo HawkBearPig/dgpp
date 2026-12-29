@@ -7,7 +7,7 @@ at `9a343b5141d6b432f25f52dc97b1983a8b080189`. The reference is
 `modeling_bailing_moe_v3_3.py` from the same snapshot. Use the supplied
 `tokenizer.json`, `chat_template.jinja` and `generation_config.json`.
 The DSpark directory contains configuration for a separate download.
-There are no bundled next-token prediction layers. Begin with plain decoding.
+There are no bundled next-token prediction layers. Initial validation used plain decoding.
 
 The index agrees with all 419,587 tensor headers. The weights occupy
 341,745,538,528 bytes before file headers. The routed experts alone rule
@@ -96,7 +96,7 @@ space for generated tokens.
 | 31 prefix snapshots | 1.97 |
 | Subtotal with checkpoint matrices and pinned buffers | 98.15 |
 | Lossless BF12 copies for KDA decode | 4.64 |
-| Planned total with the four-node template | 102.79 |
+| Planned total for the original four-node control without a drafter | 102.79 |
 | Driver page records in addition | 1.39 |
 
 The total comes from the planner before rounding components. Rank zero
@@ -363,7 +363,7 @@ preserved the accepted report.
 
 ### Scoped paired service comparison
 
-The engineering suite used the template `deploy/cluster_ling-3.3-flash_nvfp4_w4.example.json`
+The engineering suite used the original four-node deployment without a drafter,
 with graph decode, eight slots, greedy generation, BF16 KV and the existing
 lossless KDA weight copies. The four GB10 ranks used driver 580.173.02,
 CUDA 13.0.88 and dual RoCE. The checkpoint and tokenizer used revision

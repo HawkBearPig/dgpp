@@ -8,17 +8,15 @@ engine settings. See the [tuning guide](optimizing_performance.md) for
 tradeoffs and the [configuration reference](configuration.md) for defaults
 and supported values.
 
-The [Ling 3.3 Flash template](../deploy/cluster_ling-3.3-flash_nvfp4_w4.example.json)
-requires four ranks. Keep the entire snapshot accessible to each rank,
-including the vision processor settings. The first load creates about
-81 GiB of resident weights per rank. On shared storage, allow extra time
-for all four ranks to read their slices and use a local resident cache.
-At startup, `engine.bf16_weights=bf12+bf16` adds lossless packed copies
-of selected projections for decode. Setting it to `checkpoint` reduces
-the plain template's per-rank memory plan from 103.87 GiB to 98.15 GiB
-before driver overhead. Both settings use the same resident files.
-The [DSpark template](../deploy/cluster_ling-3.3-flash_nvfp4_w4_dspark.example.json)
-plans 113.11 GiB per rank with the packed copies and draft enabled.
+The [Ling 3.3 Flash DSpark template](../deploy/cluster_ling-3.3-flash_nvfp4_w4_dspark.example.json)
+requires four ranks. Each rank needs the entire target snapshot, including
+the vision processor settings, and the separate BF16 drafter. The first
+load creates about 81 GiB of target weights and 3.2 GiB of draft weights
+per rank in the resident cache. On shared storage, allow extra time for
+all four ranks to read their slices and use a local resident cache.
+The memory plan of 113.11 GiB per rank before driver overhead includes
+5.72 GiB for lossless decode copies with `engine.bf16_weights=bf12+bf16`.
+Setting it to `checkpoint` saves that memory and uses the same resident files.
 See the [model card](model_cards/Ling-3.3-flash.md) for setup and chat.
 
 The [Muse Glimmer templates](model_cards/Muse-Glimmer-1.5-30B-NVFP4.md)

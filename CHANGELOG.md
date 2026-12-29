@@ -6,7 +6,7 @@ project procedures and design guidance live in `docs/`.
 ## Unreleased
 
 - Serve [Ling 3.3 Flash NVFP4](docs/model_cards/Ling-3.3-flash.md) on four
-  Sparks with native packed experts, optional DSpark decoding, reasoning,
+  Sparks with native packed experts, adaptive DSpark decoding, reasoning,
   tool calls, images and video.
 
 ## v0.4.18 — 2026-12-28

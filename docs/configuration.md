@@ -365,7 +365,7 @@ storage is separate. For supported Qwen models, see also
 
 | Model | Cache formats and scope |
 |---|---|
-| [Ling 3.3 Flash](model_cards/Ling-3.3-flash.md) | `bf16` for the latent cache, rotary channels and pooled index keys. The four-rank templates support plain and [DSpark decoding](model_cards/Ling-3.3-flash.md#speculative-decoding). |
+| [Ling 3.3 Flash](model_cards/Ling-3.3-flash.md) | `bf16` for the latent cache, rotary channels and pooled index keys. The four-rank template also stores the [DSpark drafter's](model_cards/Ling-3.3-flash.md#speculative-decoding) latents in BF16. |
 | GLM-5.3 and GLM-5.3-Flash | `bf16`, `fp8` or `fp4` for the latent cache. The index stays FP8. |
 | [Hy4.1-flash](model_cards/Hy4.1-flash.md#kv-cache) | `bf16` (templates) or `fp8` for the latent cache on both Tencent and RadixArk. FP8 attention reads E4M3 codes directly. Rotary channels and sparse index keys stay BF16. |
 | MiMo, Flint and Ergo | `bf16` or `fp8`. Ergo keeps sliding layers and draft rows in BF16. |

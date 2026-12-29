@@ -204,7 +204,7 @@ Check `input_modalities` on `GET /v1/models` for the active deployment.
 
 | Model | Checkpoint | Weights | Nodes | Context | Draft | Images |
 |---|---|---|---|---|---|---|
-| [Ling 3.3 Flash](docs/model_cards/Ling-3.3-flash.md) | [Xylolabs/Ling-3.3-flash-NVFP4](https://huggingface.co/Xylolabs/Ling-3.3-flash-NVFP4) | NVFP4 routed experts, BF16 projections | [4](deploy/cluster_ling-3.3-flash_nvfp4_w4.example.json) | 1M shared | Plain or [DSpark, up to 5](deploy/cluster_ling-3.3-flash_nvfp4_w4_dspark.example.json) | yes |
+| [Ling 3.3 Flash](docs/model_cards/Ling-3.3-flash.md) | [Xylolabs/Ling-3.3-flash-NVFP4](https://huggingface.co/Xylolabs/Ling-3.3-flash-NVFP4) | NVFP4 routed experts, BF16 projections | [4](deploy/cluster_ling-3.3-flash_nvfp4_w4_dspark.example.json) | 1M shared | [DSpark, adaptive 0/3/5](docs/model_cards/Ling-3.3-flash.md#speculative-decoding) | yes |
 | [GLM-5.3-Flash](docs/model_cards/GLM-5.3-Flash-NVFP4-FP8.md) | [HawkBearPig/GLM-5.3-Flash-NVFP4-FP8](https://huggingface.co/HawkBearPig/GLM-5.3-Flash-NVFP4-FP8) | NVFP4 experts, FP8 rest | [2](deploy/cluster_glm-5.3-flash_nvfp4-fp8_w2.example.json), [4](deploy/cluster_glm-5.3-flash_nvfp4-fp8_w4.example.json) | 160K on two, 768K on four | MTP 2 up to two live requests, then 1 | yes |
 | GLM-5.3-Flash | [unsloth/GLM-5.3-Flash-FP8](https://huggingface.co/unsloth/GLM-5.3-Flash-FP8) | FP8 | 4, see below | 384K | MTP 1 | yes |
 | [GLM-5.3](docs/model_cards/GLM-5.3-Int4-Int8Mix-RTN-g64.md) | [HawkBearPig/GLM-5.3-Int4-Int8Mix-RTN-g64](https://huggingface.co/HawkBearPig/GLM-5.3-Int4-Int8Mix-RTN-g64) | int4 experts, int8 attention | [4](deploy/cluster_glm-5.3_int4-int8_w4.example.json) | 120K | MTP 1 | |
