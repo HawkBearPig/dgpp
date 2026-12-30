@@ -35,13 +35,18 @@ per pair. Check the resolved rate in the bus startup log. The four-rank
 template sets `engine.bulk_pace_gbps` to 28 Gb/s for six incoming pairs.
 Omit that override to derive the rate on another fabric.
 
-The initial busy budget is 1,024 tokens. Both templates allow 4,096-token
-chunks when idle. The three-rank template also starts at 4,096 tokens
-when idle, before learning the first chunk cost. A new arrival can wait
+Both templates start prefill at 1,024 tokens when busy and 4,096 when
+idle, before learning the first chunk cost. A new arrival can wait
 for that chunk. Set `engine.prefill_idle_initial_tokens` to zero to inherit
 the busy start. Set `engine.prefill_chunk_tokens` and
 `engine.prefill_idle_floor_tokens` together to use a smaller chunk.
 The supported sizes are 1,024, 2,048, 3,072 and 4,096.
+
+The four-rank template sets `engine.decode_gap_target_ms` to 800.
+Once the scheduler has timing samples, this soft target favors shorter
+prefill chunks during generation. It can help a running stream at the
+cost of a longer wait for a new prompt. Set it to 1,000 to restore the
+default target.
 
 ## Numerical behavior
 

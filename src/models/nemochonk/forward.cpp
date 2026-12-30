@@ -512,7 +512,7 @@ void routed(const Weights& layer, const Work& w, const Batch& b, B* out, cudaStr
   else route(w.logits, bias, w.ids, w.weights, b.rows, s, w.cfg.nano);
   // Large prefill spans have enough repeated experts to amortize the
   // extra padding. The list and both products must use the same height.
-  const bool wide = (w.cfg.nano && b.rows >= 1024) || (w.cfg.ranks == 3 && b.rows >= 2048);
+  const bool wide = b.rows >= (w.cfg.nano ? 1024 : 2048);
   const int tile_rows = wide ? kMoeA8w4TileRows : kMoeA8w4LatentRows;
   build_moe_route_tiles(w.ids, b.rows, routes, experts, b.pos, w.gather, w.order, w.segments,
                         tile_rows, w.tiles, w.tile_count, s);

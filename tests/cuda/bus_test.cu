@@ -1304,9 +1304,18 @@ void partition_replay_cases(CollectiveBus& bus, int rank, bool gather_only = fal
     // The compact kernel uses the flag grid even when an ordinary write
     // this small would report a different number of ready blocks.
     shapes.clear();
-    for (unsigned rows : {1, 2, 3, 4, 5, 7, 8, 16, 17, 24, 28, 32}) {
-      shapes.emplace_back(world, (world == 3 ? 864 : 448) * rows);
-      shapes.emplace_back(world, (world == 3 ? 1888 : 1280) * rows);
+    for (unsigned rows : {1, 2, 3, 4, 5, 7, 8, 16, 17, 24, 28, 29, 30, 32}) {
+      if (world == 3) {
+        shapes.emplace_back(world, 864 * rows);
+        shapes.emplace_back(world, 1888 * rows);
+      } else {
+        // Nano and Flash have different router, latent and output widths.
+        shapes.emplace_back(world, 448 * rows);
+        shapes.emplace_back(world, 1280 * rows);
+        shapes.emplace_back(world, 640 * rows);
+        // Include gathers at and beyond the two-stage reduction threshold.
+        shapes.emplace_back(world, 1408 * rows);
+      }
     }
   }
   cudaStream_t stream;

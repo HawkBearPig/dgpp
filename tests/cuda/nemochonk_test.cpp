@@ -809,13 +809,14 @@ void test_tp3_companions() {
 void test_stage_bounds() {
   constexpr auto nano = Config::nano_config(4);
   constexpr auto tp3 = Config::flash_config(3);
-  for (auto [count, limit] : {std::pair{1024, 12288}, {2047, 12288}, {2048, 14336},
+  for (auto [count, limit] : {std::pair{128, 12288}, {1024, 12288}, {2047, 12288}, {2048, 14336},
                               {4095, 14336}, {4096, 16384}}) {
     const size_t scratch = staged_prefill_floats(limit, count);
-    check(stage_visible_tokens(tp3, limit - count, count, scratch) == limit, "TP3 staging boundary");
-    check(!stage_visible_tokens(tp3, limit - count + 1, count, scratch + 256), "TP3 dispersed fallback");
-    check(!stage_visible_tokens(tp3, limit - count, count, scratch - 1), "TP3 short staging buffer");
-    check(!stage_visible_tokens(flash, 0, count, scratch), "TP4 keeps direct FP8 attention");
+    for (const auto& cfg : {tp3, flash}) {
+      check(stage_visible_tokens(cfg, limit - count, count, scratch) == limit, "Flash staging boundary");
+      check(!stage_visible_tokens(cfg, limit - count + 1, count, scratch + 256), "Flash dispersed fallback");
+      check(!stage_visible_tokens(cfg, limit - count, count, scratch - 1), "Flash short staging buffer");
+    }
   }
   constexpr int rows = 512, visible = 65536;
   constexpr size_t space = staged_prefill_floats(visible, rows);
@@ -831,7 +832,7 @@ void test_stage_bounds() {
   const int64_t positions[] = {41, topk - 1, 0, 0, visible};
   const RowRun run{.T = 901, .span_pos0 = positions, .span_lens = lengths, .num_spans = 5, .decode_spans = 1};
   const int expected[] = {0, topk - 1 + 128, 240, 0, 0};
-  for (const auto& cfg : {nano, tp3}) {
+  for (const auto& cfg : {nano, tp3, flash}) {
     int i = 0, offset = 0;
     attention_groups(cfg, run, space, [&](int first, int count, bool warp, int staged) {
       check(i < 5 && first == offset && count == lengths[i], "staged attention span boundaries");
@@ -945,7 +946,8 @@ int main() try {
   test_projection_groups();
   test_attention_groups();
   test_tp3_column_padding();
-  for (int rows : {1, 4, 7, 8, 16, 17, 28, 32}) test_columns(5632, 1536, 3, rows);
+  for (int world : {3, 4})
+    for (int rows : {1, 4, 7, 8, 16, 17, 28, 29, 30, 32}) test_columns(5632, 1536, world, rows);
   test_tp3_companions();
   test_stage_bounds();
   for (int local : {4, 8, 11, 16}) {

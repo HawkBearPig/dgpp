@@ -5428,7 +5428,9 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
     *error = "token partition needs a compatible world, a supported two-lane transport and complete eight-BF16-aligned rows";
     return false;
   }
-  if (options_.latency_transport == BusLatencyTransport::kWrite &&
+  // An explicit gather already has one valid quarter per owner. Reducing
+  // first would fold the other ranks' uninitialized quarters into it.
+  if (!partition.gather && options_.latency_transport == BusLatencyTransport::kWrite &&
       bus_write_two_stage(options_.write_two_stage && options_.write_trailer_wait,
                           options_.world_size, lane_count(), bf16_elems)) {
     // Each owner folds its quarter in the original rank order. Gather

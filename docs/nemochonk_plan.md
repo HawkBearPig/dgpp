@@ -75,15 +75,6 @@ the full activation stride and reads 768, 2,304, 7,424 or 2,560 live
 columns respectively. Prefill and the fallback retain the complete
 BF16 matrix. The memory budget uses the widest rank.
 
-For prefill spans of at least 128 queries, the three-rank path can
-expand FP8 keys and values to BF16 once in split-attention scratch.
-The visible prefix limit is 12,288 tokens below 2,048 queries, 14,336
-from 2,048 queries and 16,384 from 4,096 queries. The prefix must also
-fit the scratch buffer. Each request uses its own page table.
-The warp kernel then reads the same BF16 values in the same order.
-Beyond the cutoff, dispersed selections can make the expanded cache
-more expensive to read. Those spans retain direct FP8 reads.
-
 The vocabulary slices end on 128-row screen blocks. Both the draft and
 target score exactly the local rows, including the shorter last rank.
 The draft fusion multiplies the normalized embedding on rank zero and
@@ -105,8 +96,10 @@ Bulk prefill uses two alternating banks on a two-rail write bus with
 32 slots per lane and 256 KiB stripes. A segment spans 96 stripes on
 TP3 or 128 on TP4. Either way each owner has at most 32 stripes,
 16 per lane. The next segment can start staging while prior sends retire.
-Flash TP3 uses 64-row expert tiles from 2,048 rows and 32-row tiles below
-that size. Both expert products and the route list use the same tile height.
+Both Flash deployments use 64-row expert tiles from 2,048 rows and
+32-row tiles below that size. Both expert products and the route list
+use the same tile height. Larger tiles reduce repeated reads on busy
+experts but can increase padding on lightly used ones.
 
 ## Four-rank placement
 
@@ -151,8 +144,14 @@ and projects the reduced latent. Each transfer finishes before its
 consumer reads the result. If the reducer declines the first event,
 the original combined reduction handles both buffers.
 
-The four-rank template allows prefill chunks of 4,096 tokens when idle.
-The first budget is 1,024. The family accepts multiples of 1,024 through
+Both Flash templates start at 4,096 tokens when idle and 1,024 when
+a decoder or eligible arrival needs a turn. The first idle chunk can
+delay a new arrival. Set `engine.prefill_idle_initial_tokens` to zero to
+start at the busy budget in either case. Once the scheduler has cost
+samples, it can choose a different chunk size. The four-rank template
+uses an 800 ms decode gap target to limit pauses for active readers.
+
+Flash accepts multiples of 1,024 through
 4,096 for `engine.prefill_chunk_tokens`. The choice sizes scratch before
 model allocation. The cuBLASLt plan still uses the original 2,048-row
 reference shape so even short prompts keep the same reduction order.
@@ -180,11 +179,12 @@ second gather's output quarters in rank order. The draft uses the same
 overlap after computing its projections from the post-attention residual
 and adds the shared output as it reads the quarters.
 
-At 30 rows the 5,632-wide output crosses the bus's two-stage
-threshold. Each rank computes the full output locally in these graphs.
-The 2,560-wide input message still fits the single-stage path, so the
-shared expert can overlap the gather and routed computation at 30 and
-32 rows too.
+From 30 rows each rank computes the full 5,632-wide output locally.
+The 2,560-wide input message still uses a gather, so the shared expert
+can overlap it and the routed computation at 30 and 32 rows too.
+An explicit gather copies each owner's slice in one graph node, even
+at sizes where a reduction uses two nodes. Only the owner's slice
+contains valid data.
 
 The L2 prefetcher can read the routed output projection during the
 combined reduction, the next query weights during the output gather
@@ -385,6 +385,15 @@ path per request before coalescing neighbors so the batch's total length
 cannot change the softmax reduction order for a short prompt. Keep projection
 groups of 32 rows or fewer separate as well. Their tensor-core dispatch
 threshold stays fixed when the draft depth changes.
+
+On both Flash deployments, a warp prefill can expand FP8 keys and
+values to BF16 once in split-attention scratch.
+The visible prefix limit is 12,288 tokens below 2,048 queries, 14,336
+from 2,048 queries and 16,384 from 4,096 queries. The prefix must also
+fit the scratch buffer. Each request uses its own page table.
+The warp kernel then reads the same BF16 values in the same order.
+Beyond the cutoff, dispersed selections can make the expanded cache
+more expensive to read. Those spans retain direct FP8 reads.
 
 Recurrence snapshots contain the convolution
 history and FP32 matrices. An MTP proposal consumes the previous normalized

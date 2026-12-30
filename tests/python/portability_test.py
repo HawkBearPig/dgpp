@@ -654,14 +654,18 @@ class PortabilityTest(unittest.TestCase):
                 if cfg["model"] == "mistralai/NemoChonk-Flash-422B-A24B-Preview":
                     self.assertIn(cfg["world_size"], (3, 4))
                     self.assertEqual((engine["activations"], engine["kv_dtype"]), ("native", "fp8"))
+                    self.assertEqual(engine["bf16_weights"], "bf12+bf16")
+                    self.assertEqual(engine["prefill_initial_tokens"], 1024)
+                    self.assertEqual(engine["prefill_idle_initial_tokens"], 4096)
+                    self.assertEqual(engine["mtp_depth"], 3)
+                    self.assertEqual(engine["max_concurrency"], 8)
                     if cfg["world_size"] == 3:
-                        self.assertEqual(engine["bf16_weights"], "bf12+bf16")
-                        self.assertEqual(engine["prefill_initial_tokens"], 1024)
-                        self.assertEqual(engine["prefill_idle_initial_tokens"], 4096)
                         self.assertNotIn("bulk_pace_gbps", engine)
                         self.assertEqual(engine["kv_capacity"], 262144)
-                        self.assertEqual(engine["mtp_depth"], 3)
-                        self.assertEqual(engine["max_concurrency"], 8)
+                    else:
+                        self.assertEqual(engine["bulk_pace_gbps"], 28.0)
+                        self.assertEqual(engine["decode_gap_target_ms"], 800)
+                        self.assertEqual(engine["kv_capacity"], 1048576)
                 if cfg["model"] in ("tencent/Hy4.1-flash", "RadixArk/Hy4.1-flash-NVFP4"):
                     if cfg["model"] == "tencent/Hy4.1-flash":
                         self.assertEqual(cfg["world_size"], 4)
