@@ -88,6 +88,50 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(rows[0]["drafts"], (8, 8, 8))
         self.assertIsNone(rows[0]["read_fraction"])
 
+    def test_compiled_gather_at_same_width(self):
+        with sqlite3.connect(":memory:") as db:
+            db.executescript("""
+                CREATE TABLE StringIds(id, value);
+                INSERT INTO StringIds VALUES(1, 'norm_kernel'), (2, 'conv_kernel'), (3, 'route_kernel'),
+                    (4, 'write_kernel'), (5, 'void nemo::write_kernel<(bool)0, (int)5632, (int)4>()'),
+                    (6, 'void nemo::write_kernel<true, 5632, 3>()');
+                CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(
+                    correlationId, shortName, start, end, gridX, gridY, graphNodeId, demangledName);
+            """)
+            for replay, gathered in enumerate([0, 36, 1]):
+                seq = [(1, 32, 1, 1)] + [(2, 55, 8, 2)] * 40
+                seq += [(3, 32, 2, 3)] * 36 + [(3, 8, 2, 3)] * 4
+                seq += [(4, 1, 1, 5 + (i < gathered)) for i in range(92)]
+                db.executemany("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES(?,?,?,?,?,?,?,?)",
+                               ((replay, name, i, i + 1, x, y, 1, symbol)
+                                for i, (name, x, y, symbol) in enumerate(seq)))
+            rows = list(profile.summarize(db, {}, 230.0, world=3))
+        self.assertEqual([(r["output_gather"], r["replays"]) for r in rows], [(False, 2), (True, 1)])
+        self.assertEqual(rows[0]["drafts"], (8, 8, 8, 8))
+        self.assertAlmostEqual(rows[0]["dense_gb"] - rows[1]["dense_gb"], 0.258342912)
+
+    def test_eager_target_and_tail(self):
+        with sqlite3.connect(":memory:") as db:
+            db.executescript("""
+                CREATE TABLE StringIds(id, value);
+                INSERT INTO StringIds VALUES(1, 'embed_gather_kernel'), (2, 'recur_kernel'),
+                    (3, 'transition_kernel'), (4, 'write_kernel');
+                CREATE TABLE CUPTI_ACTIVITY_KIND_KERNEL(shortName, start, end, gridX, gridY, graphNodeId);
+            """)
+            t = 0
+            for width, graph, writes in [(128, None, 92), (128, None, 0), (4, 22, 92),
+                                         (32, 0, 91), (1, 0, 92)]:
+                names = [1] + [2] * 40 + [3 if width >= 128 else 4] * writes
+                for name in names:
+                    db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES(?,?,?,?,?,?)",
+                               (name, t, t + 4, width, 1, graph))
+                    t += 5
+            walks = list(profile.eager_walks(db))
+        self.assertEqual([w["rows"] for w in walks], [128, 1])
+        self.assertEqual(walks[-1]["start_ns"], t - 133 * 5)
+        self.assertEqual(walks[0]["span_ms"], 664e-6)
+        self.assertEqual(walks[0]["gap_ms"], 132e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

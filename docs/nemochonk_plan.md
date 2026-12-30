@@ -423,6 +423,21 @@ start to the last kernel end. The bus intervals separate overlap with
 compute, overlap with prefetch alone and time on its own. Individual
 kernel sums may overlap across streams.
 
+For an experiment that changes projection widths, capture demangled kernel
+names. The profiler identifies the output gather from the rank-major
+residual writes in a complete 92-layer graph. With missing or unrecognized
+specializations it falls back to the standard Flash width cutoff.
+
+Add `--eager-walks` to check where prefill splits a prompt. The report
+lists eager target walks in capture order with their starting timestamp,
+row count, GPU span, idle gaps and bus overlap. Each walk starts at the
+embedding and stops before the next embedding or graph replay. The
+profiler requires 40 GDP recurrences and 92 residual updates, which
+excludes shifted draft passes. Match these intervals to request logs
+before attributing a one-row walk to a prompt boundary. Eager decode can
+also produce a one-row walk. Use the engine's prefill counter for request
+timing.
+
 Use `--world 3 --rank 0` for a three-rank head trace. Choose the
 corresponding rank for a peer trace. The default is rank zero of four.
 When analyzing an earlier TP3 build that used raw BF16 for all three

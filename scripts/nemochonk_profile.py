@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Explain Flash TP3 and TP4 NemoChonk decode graphs from a single-rank Nsight Systems SQLite export.
+"""Explain Flash TP3 and TP4 NemoChonk graphs and eager walks from a single-rank Nsight Systems SQLite export.
 
 Times describe device execution, never request throughput. The read model counts
 matrix payload once per use. It excludes cache effects, activation and state I/O,
@@ -40,7 +40,7 @@ def decode_shape(kernels):
     # grid has one span per slot. The draft can change width at each step.
     conv = [k for k in kernels if k.name == "conv_kernel"]
     routes = [k for k in kernels if k.name == "route_kernel"]
-    if len(conv) != 40 or not 36 <= len(routes) <= 39:
+    if len(conv) != 40 or not 36 <= len(routes) <= 40:
         return None
     rows = next((k.x for k in kernels if k.name == "norm_kernel"), 0)
     if not 1 <= rows <= 32 or not 1 <= conv[0].y <= rows:
@@ -129,18 +129,60 @@ def weights(shape, means, short_context=False, world=4, rank=0, raw_tails=False)
     return dense, routed
 
 
+def output_gathers(db):
+    # Only routed layers consume rank-major outputs. Read the compiled
+    # specialization so a change in the width cutoff is visible in the trace.
+    if not any(c[1] == "demangledName" for c in db.execute("PRAGMA table_info(CUPTI_ACTIVITY_KIND_KERNEL)")):
+        return {}
+    counts = collections.defaultdict(collections.Counter)
+    for replay, symbol, n in db.execute("""
+        SELECT k.correlationId, d.value, COUNT(*)
+          FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON s.id = k.shortName
+          JOIN StringIds d ON d.id = k.demangledName
+         WHERE k.graphNodeId != 0 AND s.value = 'write_kernel'
+         GROUP BY k.correlationId, k.demangledName
+    """):
+        match = re.search(r"\bwrite_kernel<\s*(?:\(bool\)\s*)?(true|false|[01])\s*,", symbol)
+        if match:
+            counts[replay][match[1] in ("1", "true")] += n
+    return {key: c[True] == 36 for key, c in counts.items()
+            if c[True] + c[False] == 92 and c[True] in (0, 36)}
+
+
 def graphs(db):
     # A graph launch shares one CUDA correlation ID across all its streams.
+    observed = output_gathers(db)
     rows = db.execute("""
         SELECT k.correlationId, s.value, k.start, k.end, k.gridX, k.gridY
           FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON s.id = k.shortName
          WHERE k.graphNodeId != 0 ORDER BY k.correlationId, k.start
     """)
-    for _, group in itertools.groupby(rows, key=lambda r: r[0]):
+    for replay, group in itertools.groupby(rows, key=lambda r: r[0]):
         kernels = [Kernel(*r[1:]) for r in group]
         shape = decode_shape(kernels)
         if shape:
+            if replay in observed:
+                shape = shape._replace(output_gather=observed[replay])
             yield shape, kernels
+
+
+def eager_walks(db):
+    """Report complete eager target walks in capture order, excluding shifted drafts."""
+    rows = db.execute("""
+        SELECT k.graphNodeId, s.value, k.start, k.end, k.gridX, k.gridY
+          FROM CUPTI_ACTIVITY_KIND_KERNEL k JOIN StringIds s ON s.id = k.shortName
+         ORDER BY k.start
+    """)
+    walk = []
+    for graph, *row in itertools.chain(rows, [(True,)]):
+        if graph or row[0] == "embed_gather_kernel":
+            if walk:
+                counts = collections.Counter(k.name for k in walk)
+                if counts["recur_kernel"] == 40 and counts["write_kernel"] + counts["transition_kernel"] == 92:
+                    yield dict(rows=walk[0].x, start_ns=walk[0].start, **intervals(walk))
+            walk = [] if graph else [Kernel(*row)]
+        elif walk:
+            walk.append(Kernel(*row))
 
 
 def summarize(db, means, read_gbs, short_context=False, world=4, rank=0, raw_tails=False):
@@ -173,6 +215,8 @@ def main():
     parser.add_argument("--read-gbs", type=float, required=True, help="measured sustained GB/s on this rank")
     parser.add_argument("--short-context", action="store_true",
                         help="all target and draft queries in the capture stay within 2,048 tokens")
+    parser.add_argument("--eager-walks", action="store_true",
+                        help="also list eager target walks in time order, including separate prefill tails")
     args = parser.parse_args()
     if not 0 <= args.rank < args.world:
         parser.error("rank must be in the selected world")
@@ -188,10 +232,14 @@ def main():
             parser.error("rank log contains no route counts")
     with sqlite3.connect(args.sqlite.resolve().as_uri() + "?mode=ro", uri=True) as db:
         rows = list(summarize(db, means, args.read_gbs, args.short_context, args.world, args.rank, args.raw_tails))
-    if not rows:
+        walks = list(eager_walks(db)) if args.eager_walks else []
+    if not rows and not walks:
         parser.error("no complete NemoChonk decode graphs found, capture CUDA graphs at node granularity")
-    print(json.dumps(dict(world=args.world, rank=args.rank, raw_tails=args.raw_tails,
-                          read_gbs=args.read_gbs, short_context=args.short_context, graphs=rows), indent=2))
+    report = dict(world=args.world, rank=args.rank, raw_tails=args.raw_tails,
+                  read_gbs=args.read_gbs, short_context=args.short_context, graphs=rows)
+    if args.eager_walks:
+        report["eager_walks"] = walks
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":
