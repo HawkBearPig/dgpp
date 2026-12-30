@@ -342,6 +342,65 @@ DGPP_TEST(http_connectionClose_matchesWholeOptionsAcrossRepeatedFields) {
           "only the second request closes the connection");
 }
 
+DGPP_TEST(http_connectionClose_discardsInputBeyondTheFirstRead) {
+  // Queue more than a read buffer after the final request. Closing with unread
+  // bytes can reset the connection while the reply is still in the send queue.
+  const std::string extra = "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 32768\r\n\r\n" +
+                            std::string(32768, 'x');
+  const std::string body(48 * 1024, 'z');
+  for (const std::string path : {"/echo", "/stream", "/drip"}) {
+    TestHandler handler;
+    const bool echo = path == "/echo";
+    HttpServer server(0, &handler, 1, "127.0.0.1", echo ? body.size() : 1024);
+    Client client(server.port(), 8 * 1024);
+    std::string request = (echo ? "POST " : "GET ") + path +
+                          " HTTP/1.1\r\nHost: t\r\nConnection: TE, close\r\n";
+    if (echo) request += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    request += "\r\n";
+    if (echo) request += body;
+    client.send_all(request + extra);
+    std::thread loop([&] { server.serve(); });
+    const auto reply = client.read_available(2000);
+    server.stop();
+    loop.join();
+
+    require(handler.requests == 1 && client.closed(), path + " must end in EOF after one dispatch");
+    require(reply.starts_with("HTTP/1.1 200 OK\r\n") &&
+                reply.find("Connection: close\r\n\r\n") != std::string::npos &&
+                reply.find("HTTP/1.1", 1) == std::string::npos,
+            path + " must send only the requested reply");
+    require(echo ? reply.substr(reply.find("\r\n\r\n") + 4) == body
+                 : reply.ends_with("\r\n0\r\n\r\n"),
+            path + " must drain the entire reply");
+  }
+}
+
+DGPP_TEST(http_connectionClose_waitsForFragmentedBodyAndDrainsLargeReply) {
+  // Hold the final byte back, then leave the echo blocked on a small receive
+  // window while the server handles another connection.
+  const std::string body(8 * 1024 * 1024, 'z');
+  ServerHandle sh(2, body.size());
+  Client slow(sh.port(), 64 * 1024);
+  slow.send_all("POST /echo HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: " +
+                std::to_string(body.size()) + "\r\n\r\n");
+  slow.send_all(std::string_view(body).substr(0, body.size() - 1));
+  require(slow.read_available(50).empty() && !slow.closed() && sh.handler.requests == 0,
+          "close must wait for the complete request body");
+  slow.send_all("z");
+  for (int i = 0; i < 1000 && sh.handler.requests == 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  require(sh.handler.requests == 1, "fragmented request dispatched");
+
+  Client other(sh.port());
+  other.send_all("GET /hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+  require(other.read_available(1000).ends_with("{\"ok\":true}") && other.closed(),
+          "another connection can finish while the echo is draining");
+  const auto reply = slow.read_available(2000);
+  require(slow.closed() && reply.starts_with("HTTP/1.1 200 OK\r\n") &&
+              reply.substr(reply.find("\r\n\r\n") + 4) == body,
+          "the complete echo precedes EOF under backpressure");
+}
+
 DGPP_TEST(http_postBody_contentLengthDeliveredVerbatim) {
   // GIVEN a running server,
   ServerHandle sh;

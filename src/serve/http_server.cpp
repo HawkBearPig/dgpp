@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <utility>
@@ -32,6 +33,20 @@ bool set_nonblock(int fd) {
   const int flags = fcntl(fd, F_GETFL, 0);
   if (flags < 0) return false;
   return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+// Closing with unread input can reset TCP and truncate the queued reply. Bound
+// the drain to the bytes already here so a writer cannot hold the epoll loop.
+void discard_queued_input(int fd) {
+  int pending = 0;
+  if (::ioctl(fd, FIONREAD, &pending) < 0) return;
+  char buf[kReadChunk];
+  while (pending > 0) {
+    const ssize_t n = ::recv(fd, buf, std::min<size_t>(pending, sizeof(buf)), 0);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) break;
+    pending -= static_cast<int>(n);
+  }
 }
 
 std::string to_lower(std::string_view s) {
@@ -442,10 +457,9 @@ void HttpServer::on_readable(Conn& c) {
       close_conn(c, /*notify_disconnect=*/true);
       return;
     }
-    // Once a refusal is queued, discard later input without parsing or
-    // buffering it. Leaving it unread can make close() reset the socket
-    // and discard response bytes that are still in the kernel send queue.
-    if (c.closing) continue;
+    // A close request can still be waiting for its answer in idle(). Later
+    // bytes must neither dispatch a request nor trigger a body-limit error.
+    if (c.closing || !c.keep_alive) return;  // level-triggered epoll will report more input
     c.in.append(buf, static_cast<size_t>(got));
     if (!process_requests(c)) {
       if (c.fd < 0) return;
@@ -579,7 +593,10 @@ bool HttpServer::process_requests(Conn& c) {
 
     req.body.assign(c.in, head_len, content_length);
     c.keep_alive = !close_requested;
-    c.in.erase(0, head_len + content_length);  // keep-alive: next request
+    if (c.keep_alive)
+      c.in.erase(0, head_len + content_length);
+    else
+      c.in.clear();
 
     // --- route ------------------------------------------------------------
     // One request in the handler's hands at a time: the writer and the
@@ -664,6 +681,8 @@ bool HttpServer::flush_out(Conn& c) {
   // Close here so every flush path, including EPOLLOUT, drains the entire
   // queue before releasing the connection and notifying the handler.
   if (c.closing) {
+    // handle() or idle() can finish before on_readable() drains the socket.
+    discard_queued_input(c.fd);
     close_conn(c, /*notify_disconnect=*/false);
     return false;
   }
