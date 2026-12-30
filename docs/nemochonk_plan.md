@@ -316,6 +316,40 @@ memory plan together before capture.
 The [tree verification design note](nemochonk_tree_verification.md)
 covers the cost and correctness checks for branching beyond one chain.
 
+### Parallel draft feasibility on three ranks
+
+These estimates assume a proposed five-layer BF16 drafter with hidden
+width 5,632, FFN width 12,288, 32 query heads and eight KV heads.
+A compatible checkpoint and loader support are still required.
+The deployment continues to use native MTP.
+
+The three-Spark template uses a 4,096-row prefill workspace and eight
+request slots. The drafter would keep each group of four queries with its
+KV head. The widest draft vocabulary slice holds 87,424 rows.
+
+| Rank | Query / KV heads | FFN rows | BF16 weights | BF16 draft KV | Estimated total |
+|---|---|---:|---:|---:|---:|
+| 0, 1 | 12 / 3 | 4,096 | 1.542 GiB | 1.875 GiB | 3.633 GiB |
+| 2 | 8 / 2 | 4,096 | 1.475 GiB | 1.250 GiB | 2.941 GiB |
+
+These are incremental planning estimates before graph growth and any
+savings from removing MTP. Obtain each slice with `DFlash2Config::tp_slice`.
+Use `dflash2_weights_bytes` on the local dimensions at world one, then
+pass that weight count to `DFlash2Drafter::plan_entries` at world three.
+Use 32 decode rows, 4,096 workspace rows and the widest vocabulary slice.
+The draft KV planes add two BF16 arrays of 262,144 positions × five
+layers × local KV heads × 128 channels. The feature path and scratch
+account for the remaining 0.216 GiB per rank.
+
+The standard BF16 loader requires even head counts across ranks.
+A Flash integration needs unequal row slices for Q, K and V, matching
+input slices for O and a native weight count for the planner. Compare
+the summed projections against an unsplit checkpoint before testing
+acceptance. At seven proposals a full block costs eight verification
+rows. Four blocks fill the 32-row target graph. Serving eight clients
+at once requires shorter proposals or another pass. Include both
+concurrency levels in the comparison with native MTP.
+
 ## Draft vocabulary search
 
 With `engine.draft_head` set to `screen`, each rank builds an auxiliary
