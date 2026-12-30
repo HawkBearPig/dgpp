@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Explain TP4 NemoChonk decode graphs from a single-rank Nsight Systems SQLite export.
+"""Explain Flash TP3 and TP4 NemoChonk decode graphs from a single-rank Nsight Systems SQLite export.
 
 Times describe device execution, never request throughput. The read model counts
 matrix payload once per use. It excludes cache effects, activation and state I/O,
@@ -32,6 +32,7 @@ class Shape(NamedTuple):
     drafts: tuple[int, ...]
     input_gather: bool
     output_gather: bool
+    draft_gathers: tuple[bool, ...] = ()
 
 
 def decode_shape(kernels):
@@ -47,7 +48,8 @@ def decode_shape(kernels):
     if any((r.x, r.y) != (rows, routes[0].y) for r in routes[:36]):
         return None
     gather = routes[0].y == 2
-    return Shape(conv[0].y, rows, tuple(r.x for r in routes[36:]), gather, gather and rows * 5632 < 32 * 5120)
+    return Shape(conv[0].y, rows, tuple(r.x for r in routes[36:]), gather,
+                 gather and rows * 5632 < 32 * 5120, tuple(r.y == 2 for r in routes[36:]))
 
 
 def intervals(kernels):
@@ -81,24 +83,45 @@ def route_means(lines):
     return {k: v["experts"] / v["calls"] for k, v in sums.items()}
 
 
-def weights(shape, means, short_context=False):
+def weights(shape, means, short_context=False, world=4, rank=0, raw_tails=False):
     """Read demand on one rank with the deployed lossless decode companions."""
-    h, latent, inner, vocab = 5632, 1536, 1792, 65536
-    packed = 1.5
-    # GDP Q/K/V and gate with coefficients, plus a BF16 K=640 output.
-    gdp = h * ((128 + 384 + 192 + 68) * 10 * packed + 640 * 2)
+    if world not in (3, 4) or not 0 <= rank < world:
+        raise ValueError("expected TP3 or TP4 and a rank in that world")
+    h, latent, packed = 5632, 1536, 1.5
+    heads, q, inner, width = (14, 2816, 2432, 7552) if world == 3 else (10, 2048, 1792, h)
+    vocab_stride = math.ceil(262144 / (128 * world)) * 128
+    vocab = min(vocab_stride, 262144 - rank * vocab_stride)
+    if raw_tails and world != 3:
+        raise ValueError("raw tails option requires TP3")
+    # Input projections include the padding. Only the last TP3 rank
+    # can trim the loader's zero columns from packed output matrices.
+    last = world == 3 and rank == 2
+    trim = last and not raw_tails
+    gdp_out = 2 if world == 4 or raw_tails else packed
+    gdp = h * (heads * (128 + 384 + 192 + 68) * packed + (heads * 64 - 128 * trim) * gdp_out)
     # A short replay still writes the index keys. Any query beyond the
     # dense prefix enables both raw BF16 index projections for the pass.
     index = 0 if short_context else h * (1024 + 8) * 2
-    sparse = h * (2048 + 256 + 256 + 128 + 2048) * packed + index
-    dense_ffn = 2 * h * h * packed
-    shared = 2 * h * inner * packed
-    quarter = (512 + 2 * latent) * h * 2 / 4
-    inputs = (512 + latent) * h * 2 / 4 if shape.input_gather else h * (512 * 2 + latent * packed)
-    output = h * latent * (2 / 4 if shape.output_gather else packed)
-    dense = 40 * gdp + 12 * sparse + 4 * dense_ffn + h * vocab * packed + 36 * (shared + inputs + output)
-    # Per draft, fusion, sparse mixer, FFN and two-bit vocabulary screen.
-    dense += len(shape.drafts) * (h * h / 2 * packed + sparse + shared + quarter + h * vocab / 4)
+    sparse_out = 2 if last and raw_tails else packed
+    sparse = h * ((q + 256 + 256 + 128) * packed + (q - 256 * trim) * sparse_out) + index
+    # At TP3 the two FFN output widths end in a half step.
+    output_bytes = 2 if raw_tails else packed
+    dense_ffn = h * (width * packed + (width - 128 * trim) * output_bytes)
+    shared = h * (inner * packed + (inner - 128 * trim) * output_bytes)
+    # TP3 gathers equally sized slices. The last slice repeats a few
+    # columns of its neighbor to keep GEMM and wire alignment.
+    gate, down, up = (176, 512, 1888) if world == 3 else (128, 384, 1408)
+    def projections(gather_in, gather_out):
+        inputs = (gate + down) * h * 2 if gather_in else h * (512 * 2 + latent * packed)
+        output = latent * (up * 2 if gather_out else h * packed)
+        return inputs + output
+
+    moe = shared + projections(shape.input_gather, shape.output_gather)
+    dense = 40 * gdp + 12 * sparse + 4 * dense_ffn + h * vocab * packed + 36 * moe
+    # Drafts can use the compact gather even when the target is wide.
+    fusion = h * (h if world == 3 and rank == 0 else h // 2) * packed
+    for gather in shape.draft_gathers or (world == 4,) * len(shape.drafts):
+        dense += fusion + sparse + shared + projections(gather, gather) + h * vocab / 4
     # E2M1 payload and one E8M0 byte per 32 weights for each product.
     expert = 2 * latent * inner * (0.5 + 1 / 32)
     keys = [(shape.slots, shape.rows)] * 36 + [(0, width) for width in shape.drafts]
@@ -120,7 +143,7 @@ def graphs(db):
             yield shape, kernels
 
 
-def summarize(db, means, read_gbs, short_context=False):
+def summarize(db, means, read_gbs, short_context=False, world=4, rank=0, raw_tails=False):
     groups = collections.defaultdict(list)
     for shape, kernels in graphs(db):
         times = intervals(kernels)
@@ -131,7 +154,7 @@ def summarize(db, means, read_gbs, short_context=False):
         groups[shape].append(times)
     for shape, samples in sorted(groups.items()):
         avg = {name: statistics.mean(s[name] for s in samples) for name in samples[0]}
-        dense, routed = weights(shape, means, short_context)
+        dense, routed = weights(shape, means, short_context, world, rank, raw_tails)
         span = avg["span_ms"]
         ref = (dense + routed) / (read_gbs * 1e6) if routed is not None else None
         yield dict(**shape._asdict(), replays=len(samples), **avg,
@@ -143,11 +166,18 @@ def summarize(db, means, read_gbs, short_context=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("sqlite", type=Path)
+    parser.add_argument("--world", type=int, choices=[3, 4], default=4)
+    parser.add_argument("--rank", type=int, default=0, help="rank whose device was traced")
+    parser.add_argument("--raw-tails", action="store_true", help="TP3 before packed half-step support")
     parser.add_argument("--rank-log", type=Path, help="same run, rank zero with DGPP_NEMO_ROUTE_COUNTS=1")
     parser.add_argument("--read-gbs", type=float, required=True, help="measured sustained GB/s on this rank")
     parser.add_argument("--short-context", action="store_true",
                         help="all target and draft queries in the capture stay within 2,048 tokens")
     args = parser.parse_args()
+    if not 0 <= args.rank < args.world:
+        parser.error("rank must be in the selected world")
+    if args.raw_tails and args.world != 3:
+        parser.error("--raw-tails requires --world 3")
     if not math.isfinite(args.read_gbs) or args.read_gbs <= 0:
         parser.error("read bandwidth must be positive and finite")
     means = {}
@@ -157,10 +187,11 @@ def main():
         if not means:
             parser.error("rank log contains no route counts")
     with sqlite3.connect(args.sqlite.resolve().as_uri() + "?mode=ro", uri=True) as db:
-        rows = list(summarize(db, means, args.read_gbs, args.short_context))
+        rows = list(summarize(db, means, args.read_gbs, args.short_context, args.world, args.rank, args.raw_tails))
     if not rows:
         parser.error("no complete NemoChonk decode graphs found, capture CUDA graphs at node granularity")
-    print(json.dumps(dict(read_gbs=args.read_gbs, short_context=args.short_context, graphs=rows), indent=2))
+    print(json.dumps(dict(world=args.world, rank=args.rank, raw_tails=args.raw_tails,
+                          read_gbs=args.read_gbs, short_context=args.short_context, graphs=rows), indent=2))
 
 
 if __name__ == "__main__":

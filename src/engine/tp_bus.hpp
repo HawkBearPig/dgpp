@@ -521,6 +521,7 @@ struct GraphRecordReducer final : BoundaryReducer {
   bool can_partition_tokens(int extra_graph_nodes) const override {
     return bus_.supports_token_partition(extra_graph_nodes);
   }
+  bool can_gather_thirds() const override { return bus_.supports_third_gather(); }
   bool can_gather_quarters() const override { return bus_.supports_quarter_gather(); }
 
   bool token_partition(uint16_t* buffer, int rows, int width, bool gather) override {
@@ -530,7 +531,7 @@ struct GraphRecordReducer final : BoundaryReducer {
     return record_partition(buffer, rows, width, true, true);
   }
   bool record_partition(uint16_t* buffer, int rows, int width, bool gather, bool release) {
-    const bool compact = gather && rows == 4 && can_gather_quarters();
+    const bool compact = gather && ((rows == 4 && can_gather_quarters()) || (rows == 3 && can_gather_thirds()));
     if ((!compact && !bus_.supports_token_partition()) || rows <= 0 || width <= 0 || width % 8 ||
         static_cast<size_t>(rows) * width > max_elems_) return false;
     std::string error;

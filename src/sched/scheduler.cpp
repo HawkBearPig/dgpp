@@ -1677,10 +1677,11 @@ std::optional<int64_t> Scheduler::next_prefill_budget() const {
     target = target > 0 ? std::min(target, double(policy_.decode_gap_target_ms)) : policy_.decode_gap_target_ms;
   const int64_t cap = std::min<int64_t>(engine_->prefill_chunk_limit(),
       std::max(policy_.prefill_budget_tokens, policy_.prefill_idle_budget_tokens));
-  const int64_t initial = std::min<int64_t>(policy_.prefill_budget_tokens, policy_.prefill_latency.initial_tokens);
+  const bool idle = decoders == 0 && !waiting_arrival;
+  const int64_t initial = policy_.prefill_latency.initial_budget(policy_.prefill_budget_tokens, idle);
   // A lone reader — nothing decoding, nothing queued for a free slot —
   // keeps the engine's efficient chunk (PrefillLatencyTuning::idle_floor_tokens).
-  const int64_t floor = decoders == 0 && !waiting_arrival ? policy_.prefill_latency.idle_floor_tokens : 0;
+  const int64_t floor = idle ? policy_.prefill_latency.idle_floor_tokens : 0;
   return prefill_latency_.limit(decoders, prefill_context(), target, initial,
                                 cap, engine_->prefill_chunk_alignment(), floor, engine_->prefill_wave_rows(),
                                 policy_.prefill_latency);

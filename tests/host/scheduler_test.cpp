@@ -7778,6 +7778,14 @@ DGPP_TEST(prefill_latency_controller_keys_cost_by_context_and_floors_idle_quanta
   require(c.limit(0, 0, 0, 256, 4096, 16, 0, 192) == 4096, "the cap is never exceeded (21.3 waves stay the cap)");
   require(fresh.limit(0, 0, 3000, 256, 4096, 16, 0, 192) == 384, "the cold start rounds up too");
   dgpp::sched::PrefillLatencyTuning tuning;
+  require(tuning.initial_budget(128, true) == 128, "default idle start respects the busy budget");
+  tuning.idle_initial_tokens = 4100;
+  require(tuning.initial_budget(128, false) == 128, "decoders and eligible waiters keep the busy budget");
+  const auto start = tuning.initial_budget(128, true);
+  require(fresh.limit(0, 0, 3000, start, 4096, 16, 0, 0, tuning) == 4096, "idle start respects capacity");
+  require(fresh.limit(0, 0, 3000, start, 8192, 16, 0, 0, tuning) == 4096, "idle start rounds down");
+  fresh.observe(0, 0, 128, 128, 1000);
+  require(fresh.limit(0, 0, 3000, start, 4096, 16, 0, 0, tuning) == 256, "learned cost supersedes idle start");
   tuning.idle_floor_tokens = -1;
   require(!tuning.valid(), "a negative floor has no interpretation");
 }

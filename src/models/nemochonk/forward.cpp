@@ -47,13 +47,9 @@ void dense_matrices(const Layout& l, const Config& cfg, const Fn& fn) {
   for (const auto& b : l.tensors) {
     if (b.mxfp8 || b.dtype != DType::BF16 || b.cols < 64 || b.name == "tok_embeddings.weight") continue;
     const int n = b.local_rows(), k = b.local_cols();
-    // The TP3 output projections with K = 896, 2432 or 7552 end
-    // halfway through a 256-column step. Both packed MMA forms decline
-    // them, so omit their unused copies from the plan and the upload.
-    if (cfg.ranks == 3 && k % 256 != 0) continue;
     // Decode folds the two adjacent GDP coefficient matrices into
     // the gate. The same extent sizes the plan and the packed copy.
-    if (n >= 128) fn(b.name, b.name == "attention.wo_gate.weight" ? cfg.heads * 68 : n, k);
+    if (n >= 128) fn(b, b.name == "attention.wo_gate.weight" ? cfg.heads * 68 : n, k);
   }
 }
 
@@ -215,6 +211,29 @@ struct Model::Impl {
   const std::vector<ImageInput>* images = nullptr;
   CublasLtGemm gemm;
   Bf12Companions packed;
+  // A padded column slice keeps its physical pitch on the BF16 path.
+  // Its shorter BF12 view belongs only to the unsplit decode launch.
+  struct Prefix {
+    int pitch;
+    Bf12Matrix matrix;
+  };
+  std::unordered_map<const B*, Prefix> unpadded;
+  const Bf12Matrix* prefix(const B* weight, int n, int k) const {
+    if (unpadded.empty() || n != w.cfg.hidden) return nullptr;
+    const auto it = unpadded.find(weight);
+    if (it == unpadded.end() || it->second.matrix.n != n || it->second.pitch != k) return nullptr;
+    return &it->second.matrix;
+  }
+  void project(const B* x, const B* weight, void* out, int rows, int n, int k, GemmOut type, cudaStream_t s) {
+    if (rows <= projection_rows) {
+      if (const auto* m = prefix(weight, n, k); m && mma_gemv_bf12_multi_accepts(*m, x, k, rows)) {
+        const MmaBf12Problem p{x, *m, out};
+        launch_mma_gemv_bf12_multi(&p, 1, type == GemmOut::F32, k, rows, m->k, s);
+        return;
+      }
+    }
+    gemm.matmul(x, weight, out, rows, n, k, DType::BF16, type, k, w.gemm, gemm_bytes, s);
+  }
   DraftHead draft_head;
   WeightPrefetcher reads;
 
@@ -237,7 +256,12 @@ struct Model::Impl {
     const void* ptr;
     size_t bytes;
     const size_t size = size_t(cols) * width * sizeof(B);
-    gemm.resident_view(weight, size, rows, &ptr, &bytes);
+    if (const auto* m = prefix(weight, cols, width); m && rows <= projection_rows) {
+      ptr = m->packed;
+      bytes = bf12_packed_bytes(m->n, m->k);
+    } else {
+      gemm.resident_view(weight, size, rows, &ptr, &bytes);
+    }
     // Short collectives have time for only a few MiB at the light rate.
     const size_t limit = size_t(3 + rows / 4) << 20;
     const size_t configured = l2_prefetch_settings().boundary_window_bytes;
@@ -359,8 +383,17 @@ Model::Model(const std::string& checkpoint, int rank, BoundaryReducer* reducer, 
     r.upload(layer, l, data, cfg);
     if (layer <= cfg.draft && Bf12Companions::enabled()) {
       const auto start = std::chrono::steady_clock::now();
-      dense_matrices(l, cfg, [&](const auto& name, int n, int k) {
-        impl_->packed.pack(r[name], n, k, impl_->gemm, stream_);
+      dense_matrices(l, cfg, [&](const Binding& b, int n, int k) {
+        const B* weight = r[b.name];
+        // On the last rank the loader zeros 128 or 256 trailing columns.
+        // Encoding those zeros as exponent escapes forces every row raw.
+        const int live = b.placement == Split::Columns ? std::min(k, b.cols - b.slice.begin) : k;
+        if (cfg.ranks == 3 && live < k && n == cfg.hidden) {
+          const auto m = impl_->packed.pack_single(weight, n, live, stream_, k);
+          if (m.packed) impl_->unpadded.emplace(weight, Impl::Prefix{k, m});
+        } else {
+          impl_->packed.pack(weight, n, k, impl_->gemm, stream_);
+        }
       });
       pack_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     }
@@ -475,11 +508,12 @@ void routed(const Weights& layer, const Work& w, const Batch& b, B* out, cudaStr
   auto* input = reinterpret_cast<uint8_t*>(w.fc2);
   auto* scales = input + b.rows * latent;
   const auto* bias = reinterpret_cast<const float*>(layer["router_biases"]);
-  if (columns) route_columns(columns, bias, w.ids, w.weights, input, scales, b.rows, s, w.cfg.nano);
+  if (columns) route_columns(columns, bias, w.ids, w.weights, input, scales, b.rows, s, w.cfg.nano, w.cfg.ranks);
   else route(w.logits, bias, w.ids, w.weights, b.rows, s, w.cfg.nano);
   // Large prefill spans have enough repeated experts to amortize the
   // extra padding. The list and both products must use the same height.
-  const int tile_rows = w.cfg.nano && b.rows >= 1024 ? kMoeA8w4TileRows : kMoeA8w4LatentRows;
+  const bool wide = (w.cfg.nano && b.rows >= 1024) || (w.cfg.ranks == 3 && b.rows >= 2048);
+  const int tile_rows = wide ? kMoeA8w4TileRows : kMoeA8w4LatentRows;
   build_moe_route_tiles(w.ids, b.rows, routes, experts, b.pos, w.gather, w.order, w.segments,
                         tile_rows, w.tiles, w.tile_count, s);
   const int cap = std::min(n, moe_tile_list_capacity(experts, n, tile_rows));
@@ -643,24 +677,27 @@ struct Columns {
   int rank, rows;
   const Config& cfg;
   Columns(BoundaryReducer* reducer, int rank, int rows, bool graph, const Config& cfg)
-      : bus(graph && rows <= 32 && cfg.ranks == 4 && reducer && reducer->can_gather_quarters() ? reducer : nullptr),
+      : bus(graph && reducer && ((cfg.ranks == 4 && rows <= 32 && reducer->can_gather_quarters()) ||
+                                 (cfg.ranks == 3 && rows <= 32 && reducer->can_gather_thirds()))
+                ? reducer : nullptr),
         bulk(!graph && rows >= 512 ? reducer : nullptr), graph(graph), rank(rank), rows(rows), cfg(cfg) {}
-  // Nano's 3072 by 768 projection costs less to repeat locally from
-  // 16 rows on. Keep gathering the two input projections.
-  // Flash stops gathering at the two-stage reduction cutoff.
+  int gate_width() const { return cfg.ranks == 3 ? third_gate : experts / cfg.ranks; }
+  int up_width() const { return cfg.ranks == 3 ? third_up : cfg.hidden / cfg.ranks; }
+  // The output gather stops earlier than the inputs on Nano and TP4 Flash.
   bool gather_output() const {
     return bus && (cfg.nano ? rows < 16 : rows * cfg.hidden < 32 * 5120);
   }
   void project(const Weights& r, const Work& w, const B* x, cudaStream_t s) const {
-    const int g = experts / cfg.ranks, l = cfg.latent / cfg.ranks, hidden = cfg.hidden;
+    const int g = gate_width(), l = cfg.latent / cfg.ranks, hidden = cfg.hidden;
     auto* slot = w.a + rank * rows * (2 * g + l);
-    launch_mma_gemv_bf16_mixed_pair(x, r["gate.weight"] + rank * g * hidden, reinterpret_cast<float*>(slot), g,
+    const int start = std::min(rank * g, experts - g);
+    launch_mma_gemv_bf16_mixed_pair(x, r["gate.weight"] + start * hidden, reinterpret_cast<float*>(slot), g,
                                    r["routed_expert_down_proj.weight"] + rank * l * hidden, slot + rows * 2 * g,
                                    l, rows, hidden, s);
   }
   void gather(const Work& w, bool input) const {
-    const int width = input ? 2 * experts + cfg.latent : cfg.hidden;
-    if (!bus->token_partition(w.a, cfg.ranks, rows * width / cfg.ranks, true))
+    const int width = input ? 2 * gate_width() + cfg.latent / cfg.ranks : up_width();
+    if (!bus->token_partition(w.a, cfg.ranks, rows * width, true))
       throw std::logic_error("NemoChonk: projection gather exceeds latency slot");
   }
 };
@@ -711,8 +748,8 @@ B* ffn(const Weights& r, auto& model, const Batch& batch, const B* routed_input,
     fold(update, message);
     return update;
   }
-  const int cols = columns.gather_output() ? hidden / w.cfg.ranks : hidden;
-  const int offset = columns.gather_output() ? columns.rank * cols : 0;
+  const int cols = columns.gather_output() ? columns.up_width() : hidden;
+  const int offset = columns.gather_output() ? std::min(columns.rank * cols, hidden - cols) : 0;
   const auto* up = r["routed_expert_up_proj.weight"] + offset * latent;
   if (columns.graph) model.prefetch(s, up, batch.rows, cols, latent, true);
   // The event fences only the producer of the buffer being reduced.
@@ -724,7 +761,7 @@ B* ffn(const Weights& r, auto& model, const Batch& batch, const B* routed_input,
   if (overlap) columns.bulk->end_async();
   else fold(update, message);
   normalize(partial, r["routed_expert_norm.weight"], nullptr, w.down, batch.rows, latent, s);
-  matmul(w.down, up, columns.gather_output() ? w.a + offset * batch.rows : w.extra, cols, latent);
+  matmul(w.down, up, columns.gather_output() ? w.a + columns.rank * cols * batch.rows : w.extra, cols, latent);
   if (overlap) {
     if (columns.bulk->begin_async_after(update, batch.rows, hidden, model.mixer_ready)) columns.bulk->end_async();
     else fold(update, hidden);
@@ -734,7 +771,7 @@ B* ffn(const Weights& r, auto& model, const Batch& batch, const B* routed_input,
       const int q_cols = w.cfg.pattern[next_mixer] == 'M' ? w.cfg.heads * 128 : w.cfg.sparse_heads * 256;
       model.prefetch(s, model.weights[next_mixer]["attention.wq.weight"], batch.rows, q_cols, hidden, true);
     }
-    // Leave the quarters in rank order for the residual update.
+    // Leave the slices in rank order for the residual update.
     columns.gather(w, false);
   }
   return update;
@@ -761,8 +798,7 @@ Model::Outputs Model::run_rows(const RowRun& run) {
     constexpr auto type = std::is_same_v<Dst, float> ? GemmOut::F32 : GemmOut::BF16;
     run.for_each_kernel_group(merge_projection_spans,
       [&](int start, int rows, bool, int) {
-        gemm.matmul(x + start * width, weight, out + start * cols, rows, cols, width,
-                    DType::BF16, type, width, w.gemm, gemm_bytes, stream);
+        impl_->project(x + start * width, weight, out + start * cols, rows, cols, width, type, stream);
       });
   };
   const auto matmul = [&](const B* x, const B* weight, auto* out, int cols, int width = 0,
@@ -889,7 +925,7 @@ Model::Outputs Model::run_rows(const RowRun& run) {
       const auto [a, b] = readers(i + 1);
       wide_transition(w.residual, update, extra, write, keep, n, s, a, b, hidden);
     } else {
-      wide_write(w.residual, update, extra, write, keep, n, s, extra && columns.gather_output(), hidden);
+      wide_write(w.residual, update, extra, write, keep, n, s, extra && columns.gather_output(), hidden, cfg_.ranks);
       read(i + 1);
     }
     if (run.capture_layers) {
@@ -924,8 +960,7 @@ void Model::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, int 
                           cudaStream_t stream = nullptr) {
     if (!width) width = hidden;
     constexpr auto type = std::is_same_v<decltype(out), float*> ? GemmOut::F32 : GemmOut::BF16;
-    impl_->gemm.matmul(x, weight, out, n, cols, width, DType::BF16, type, width, w.gemm, gemm_bytes,
-                       stream ? stream : s);
+    impl_->project(x, weight, out, n, cols, width, type, stream ? stream : s);
   };
   const auto stage = [&](int width) {
     if (!boundary_) return w.y;
@@ -1001,7 +1036,7 @@ void Model::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, int 
   add_rmsnorm_bf16_one(residual, attention, r["ffn_norm.weight"], w.x, n, hidden, 1e-5f, s);
   const Columns columns(boundary_, rank_, n, capture, cfg_);
   B* shared = ffn(r, *impl_, b, cfg_.nano ? w.extra : w.x, matmul, stage, fold, s, columns);
-  if (columns.gather_output()) add_columns(w.a, shared, w.extra, n, s, hidden);
+  if (columns.gather_output()) add_columns(w.a, shared, w.extra, n, s, hidden, cfg_.ranks);
   else glm_residual_add_bf16(w.extra, shared, int64_t(n) * hidden, s);
   add_rmsnorm_bf16_one(residual, w.extra, r["mtp_norm.weight"], normalized, n, hidden, 1e-5f, s);
   const B* source = normalized + (n - head_rows) * hidden;

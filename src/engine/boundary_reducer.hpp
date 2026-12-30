@@ -26,7 +26,8 @@ struct BoundaryReducer {
 
   // One recorded reduce-scatter of contiguous token rows, or their dissemination after the owner combines them.
   virtual bool can_partition_tokens(int /*extra_graph_nodes*/) const { return false; }
-  // token_partition(buffer, 4, width, true) gathers four equal runs.
+  // token_partition(buffer, world, width, true) gathers one equal run per rank.
+  virtual bool can_gather_thirds() const { return false; }
   virtual bool can_gather_quarters() const { return false; }
   virtual bool token_partition(uint16_t*, int, int, bool) { return false; }
 

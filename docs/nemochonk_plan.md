@@ -36,8 +36,8 @@ The [three-Spark template](../deploy/cluster_nemochonk-flash-422b-a24b-preview_m
 keeps the checkpoint's BF16 matrices, three-token MTP and Pixtral.
 Eight slots share a 262,144-token pool. The memory plan uses the largest
 weight and vocabulary slices, both on rank zero. With `bf12+bf16`, it
-budgets 99.63 GiB of device memory, 9.46 GiB of pinned host memory and
-1.47 GiB for driver page records on GB10. The `checkpoint` setting uses
+budgets 100.89 GiB of device memory, 9.46 GiB of pinned host memory and
+1.49 GiB for driver page records on GB10. The `checkpoint` setting uses
 92.59 GiB, 7.62 GiB and 1.35 GiB respectively. Each rank needs about
 87 GiB of local disk for its resident images. The three- and four-rank
 images have separate cache keys.
@@ -58,14 +58,28 @@ use 14 heads on every rank. All ranks keep Flash's 40-layer stride and
 log-decay floor. Split attention uses one block of 11 query heads per
 split during decode.
 
-The packed decode kernels handle complete 256-column steps. The GDP,
-shared and dense output projections have 896, 2,432 and 7,552 input
-columns respectively. Their last step has only 128 columns. The plan
-and loader skip the unused BF12 copies of those matrices together.
+The GDP, shared and dense output projections have 896, 2,432 and 7,552
+input columns. Their final 128 columns occupy a separate packed unit.
+The decode kernel stages only the live activations and multiplies two
+groups of 64 columns in that step. Every dot product follows the original
+BF16 accumulation order, including rows that the encoder stored raw.
+These copies add 1.26 GiB per rank to the memory plan. The short GDP
+output fills the grid at 5,632 rows even though it falls below the usual
+8 MiB threshold. Prefetch and GEMM use the same size rule.
 
-For a prefill span of at least 128 queries with up to 12,288 visible
-tokens, the three-rank path expands the FP8 keys and values to BF16
-once in split-attention scratch. Each request uses its own page table.
+Rank two's column slices have 128 trailing zeros in those three
+projections and 256 in the sparse output. Packing those zeros can
+exceed the escape allowance on every row. For decode the loader packs
+just the live columns at the original source pitch. The kernel uses
+the full activation stride and reads 768, 2,304, 7,424 or 2,560 live
+columns respectively. Prefill and the fallback retain the complete
+BF16 matrix. The memory budget uses the widest rank.
+
+For prefill spans of at least 128 queries, the three-rank path can
+expand FP8 keys and values to BF16 once in split-attention scratch.
+The visible prefix limit is 12,288 tokens below 2,048 queries, 14,336
+from 2,048 queries and 16,384 from 4,096 queries. The prefix must also
+fit the scratch buffer. Each request uses its own page table.
 The warp kernel then reads the same BF16 values in the same order.
 Beyond the cutoff, dispersed selections can make the expanded cache
 more expensive to read. Those spans retain direct FP8 reads.
@@ -74,9 +88,25 @@ The vocabulary slices end on 128-row screen blocks. Both the draft and
 target score exactly the local rows, including the shorter last rank.
 The draft fusion multiplies the normalized embedding on rank zero and
 half of the normalized previous hidden state on each peer. An all-reduce
-combines the three products. For the shortcut MoE each rank computes
-the small router and latent projections locally. Only the four-rank
-path uses the quarter gathers described below.
+combines the three products.
+
+On a two-rail write bus decode graphs through 32 rows split the
+shortcut router and latent input projection by output column. Each rank projects 176 router
+logits and 512 latent channels. The router logits travel as two 16-bit
+words each, so the combined gather uses 864 words per row per rank.
+The output gather uses 1,888 columns per rank. The final rank starts
+16 router columns and 32 output columns early to keep all runs the same
+size. The consumers skip those duplicates. Every dot product still uses
+all its inputs. The output projection stays local from 30 rows onward.
+Graphs above 32 rows and other transports keep all three projections
+local.
+
+Bulk prefill uses two alternating banks on a two-rail write bus with
+32 slots per lane and 256 KiB stripes. A segment spans 96 stripes on
+TP3 or 128 on TP4. Either way each owner has at most 32 stripes,
+16 per lane. The next segment can start staging while prior sends retire.
+Flash TP3 uses 64-row expert tiles from 2,048 rows and 32-row tiles below
+that size. Both expert products and the route list use the same tile height.
 
 ## Four-rank placement
 
@@ -393,9 +423,14 @@ start to the last kernel end. The bus intervals separate overlap with
 compute, overlap with prefetch alone and time on its own. Individual
 kernel sums may overlap across streams.
 
-For the TP4 deployment, `read_ms` divides the modeled matrix payload
-by the supplied bandwidth. Each active expert reads two local matrices
-of 1,536 by 1,792 elements with one scale byte per 32 packed 4-bit
+Use `--world 3 --rank 0` for a three-rank head trace. Choose the
+corresponding rank for a peer trace. The default is rank zero of four.
+When analyzing an earlier TP3 build that used raw BF16 for all three
+output projections, add `--raw-tails`.
+
+`read_ms` divides the modeled matrix payload by the supplied bandwidth.
+Each active expert reads two local matrices of 1,536 by 2,432 elements
+on TP3 or 1,536 by 1,792 on TP4. One scale byte covers 32 packed 4-bit
 weights. The model uses the mean distinct expert count in each shape
 and includes the lossless decode matrices, raw BF16 slices and draft
 screen. The estimate includes both BF16 index projections by default.

@@ -586,12 +586,13 @@ void test_journal_codec() {
     chunk_policy.prefill_idle_budget_tokens = 2048;
     chunk_policy.decode_gap_target_ms = 300;
     chunk_policy.first_token_target_ms = 1500;
-    chunk_policy.prefill_latency = {20, 4, 50, 512};
+    chunk_policy.prefill_latency = {20, 4, 50, 512, 1536, 2048};
     chunk_policy.prefill_budget_automatic = true;
     chunk_policy.prefill_early_admission = true;
     const auto chunk_warm = dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_warm(chunk_policy));
     require(chunk_warm.admission == chunk_policy && warm0.admission.prefill_budget_tokens == 0 &&
-                warm0.admission.prefill_idle_budget_tokens == 0 && !warm0.admission.prefill_early_admission,
+                warm0.admission.prefill_idle_budget_tokens == 0 &&
+                warm0.admission.prefill_latency.idle_initial_tokens == 0 && !warm0.admission.prefill_early_admission,
             "the deterministic prefill budget round-trips; old records keep monolithic admission");
     const auto fixed_warm = dgpp::serve::decode_journal_line(
         R"({"op":"warm","adm":0,"win":256,"pfbudget":256})");
@@ -680,7 +681,7 @@ void test_journal_codec() {
     ws.prefill_idle_budget_tokens = 2048;
     ws.decode_gap_target_ms = 300;
     ws.first_token_target_ms = 1500;
-    ws.prefill_latency = {20, 4, 50, 512};
+    ws.prefill_latency = {20, 4, 50, 512, 1536, 2048};
     ws.prefill_early_admission = true;
     ws.prefix_min_tokens = 1024;
     ws.prefix_head_snapshots = true;
@@ -2869,7 +2870,7 @@ DGPP_TEST(fabric_serve_adaptive_prefill_tick_codec) {
       catch (const std::runtime_error&) { rejected = true; }
       require(rejected, "invalid latency policy rejected before warmup");
     }
-  for (const std::string key : {"pfhr", "pfgrow", "pfrec", "pfstart", "pfifloor"})
+  for (const std::string key : {"pfhr", "pfgrow", "pfrec", "pfstart", "pfifloor", "pfistart"})
     for (const std::string value : {"-1", "1073741825", "1.5", "true", "null"}) {
       bool rejected = false;
       try { (void)dgpp::serve::decode_journal_line(R"({"op":"warm","adm":0,"win":256,")" + key + "\":" + value + "}"); }

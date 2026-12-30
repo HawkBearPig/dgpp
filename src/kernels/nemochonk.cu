@@ -181,19 +181,21 @@ __global__ void transition_kernel(B* __restrict__ x, const B* __restrict__ updat
   }
 }
 
-// A gather carries one contiguous [rows, hidden / ranks] array per rank.
-template <int hidden>
+// The last TP3 slice ends exactly at the last column. Skip the
+// duplicated leading columns of that slice when reading the wire.
+template <int hidden, int World>
 __device__ __forceinline__ int column_index(int d) {
-  constexpr int quarter = hidden / ranks;
-  return (d / quarter * gridDim.y + blockIdx.y) * quarter + d % quarter;
+  constexpr int width = World == 3 ? third_up : hidden / World;
+  const int owner = d / width;
+  return (owner * gridDim.y + blockIdx.y) * width + d - min(owner * width, hidden - width);
 }
 
-template <bool RankMajor, int hidden>
+template <bool RankMajor, int hidden, int World = ranks>
 __global__ void write_kernel(B* residual, const B* update, const B* extra, const B* write, const B* retention) {
   dgpp_pdl_wait();
   const int d = blockIdx.x * 256 + threadIdx.x;
   const int i = blockIdx.y * hidden + d;
-  const int j = RankMajor ? column_index<hidden>(d) : i;
+  const int j = RankMajor ? column_index<hidden, World>(d) : i;
   const float u = f(update[i]) + (extra ? f(extra[j]) : 0.f);
 #pragma unroll
   for (int s = 0; s < 3; ++s) {
@@ -212,7 +214,7 @@ __global__ void relu_kernel(B* x, int count) {
 }
 
 // Bias affects membership only. Route weights use the original logits.
-template <bool RankMajor, bool ScoreBias>
+template <bool RankMajor, bool ScoreBias, int World = ranks>
 __global__ void route_kernel(const float* logits, const float* bias, int32_t* ids, float* weights,
                              uint8_t* codes, uint8_t* scales) {
   dgpp_pdl_wait();
@@ -220,7 +222,7 @@ __global__ void route_kernel(const float* logits, const float* bias, int32_t* id
   __shared__ float scores[routes];
   const int tid = threadIdx.x, lane = tid & 31;
   constexpr int latent = ScoreBias ? nano_latent : flash.latent;
-  constexpr int gate = experts / ranks, down = latent / ranks;
+  constexpr int gate = World == 3 ? third_gate : experts / World, down = latent / World;
   const int row = blockIdx.x, rows = gridDim.x;
   const int stride = rows * (gate * 2 + down);
   if constexpr (RankMajor) {
@@ -237,7 +239,9 @@ __global__ void route_kernel(const float* logits, const float* bias, int32_t* id
       return;
     }
   }
-  const int i = RankMajor ? (tid / gate) * (stride / 2) + row * gate + tid % gate : row * experts + tid;
+  const int owner = tid / gate;
+  const int local = tid - min(owner * gate, experts - gate);
+  const int i = RankMajor ? owner * (stride / 2) + row * gate + local : row * experts + tid;
   const float logit = logits[i];
   float key = (ScoreBias ? sigmoid(logit) : logit) + bias[tid];
   for (int r = 0; r < routes; ++r) {
@@ -542,12 +546,13 @@ void wide_read(const B* x, const B* r, const B* w, B* out, int rows, cudaStream_
   else norm_kernel<hidden, true, false><<<grid, 256, 0, s>>>(x, r, w, nullptr, out, read2, weight2, out2);
 }
 void wide_write(B* x, const B* u, const B* extra, const B* w, const B* keep, int rows, cudaStream_t s,
-                bool rank_major, int width) {
+                bool rank_major, int width, int world) {
   const dim3 grid(width / 256, rows);
   if (width == nano_hidden) {
     if (rank_major) write_kernel<true, nano_hidden><<<grid, 256, 0, s>>>(x, u, extra, w, keep);
     else write_kernel<false, nano_hidden><<<grid, 256, 0, s>>>(x, u, extra, w, keep);
-  } else if (rank_major) write_kernel<true, hidden><<<grid, 256, 0, s>>>(x, u, extra, w, keep);
+  } else if (rank_major && world == 3) write_kernel<true, hidden, 3><<<grid, 256, 0, s>>>(x, u, extra, w, keep);
+  else if (rank_major) write_kernel<true, hidden><<<grid, 256, 0, s>>>(x, u, extra, w, keep);
   else write_kernel<false, hidden><<<grid, 256, 0, s>>>(x, u, extra, w, keep);
 }
 void normalize(const B* x, const B* w, const B* bias, B* out, int rows, int width, cudaStream_t s) {
@@ -575,9 +580,10 @@ void route(const float* logits, const float* bias, int32_t* ids, float* weights,
   else route_kernel<false, false><<<rows, experts, 0, s>>>(logits, bias, ids, weights, nullptr, nullptr);
 }
 void route_columns(const B* wire, const float* bias, int32_t* ids, float* weights, uint8_t* codes,
-                   uint8_t* scales, int rows, cudaStream_t s, bool nano) {
+                   uint8_t* scales, int rows, cudaStream_t s, bool nano, int world) {
   const auto* logits = reinterpret_cast<const float*>(wire);
   if (nano) route_kernel<true, true><<<dim3(rows, 2), experts, 0, s>>>(logits, bias, ids, weights, codes, scales);
+  else if (world == 3) route_kernel<true, false, 3><<<dim3(rows, 2), experts, 0, s>>>(logits, bias, ids, weights, codes, scales);
   else route_kernel<true, false><<<dim3(rows, 2), experts, 0, s>>>(logits, bias, ids, weights, codes, scales);
 }
 void combine(const float* x, const float* weights, const int32_t* order, const int64_t* pos,
@@ -716,16 +722,18 @@ void cast_rows(const float* x, B* out, int count, cudaStream_t s) {
   cast_kernel<<<(count + 255) / 256, 256, 0, s>>>(x, out, count);
 }
 
-template <int hidden>
+template <int hidden, int World = ranks>
 __global__ void add_columns_kernel(const B* wire, const B* shared, B* out) {
   dgpp_pdl_wait();
   const int d = blockIdx.x * 256 + threadIdx.x;
   const int i = blockIdx.y * hidden + d;
-  out[i] = bf(f(wire[column_index<hidden>(d)]) + f(shared[i]));
+  out[i] = bf(f(wire[column_index<hidden, World>(d)]) + f(shared[i]));
 }
-void add_columns(const B* wire, const B* shared, B* out, int rows, cudaStream_t stream, int width) {
+void add_columns(const B* wire, const B* shared, B* out, int rows, cudaStream_t stream, int width, int world) {
   if (width == nano_hidden)
     add_columns_kernel<nano_hidden><<<dim3(width / 256, rows), 256, 0, stream>>>(wire, shared, out);
+  else if (world == 3)
+    add_columns_kernel<hidden, 3><<<dim3(width / 256, rows), 256, 0, stream>>>(wire, shared, out);
   else add_columns_kernel<hidden><<<dim3(width / 256, rows), 256, 0, stream>>>(wire, shared, out);
   DGPP_CUDA_OK(cudaGetLastError());
 }

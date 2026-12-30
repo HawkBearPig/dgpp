@@ -181,7 +181,7 @@ struct BusRequest {
   // segment's stripes across the ranks (its plan).
   bool is_bulk = false;
   uint32_t bulk_stripes = 0;       // C = ceil(elems / stripe_elems)
-  uint32_t bulk_seg_stripes = 0;    // physical pool stripes, or twice that for a paired launch
+  uint32_t bulk_seg_stripes = 0;    // stripes fitting one staging bank per owner
   uint32_t bulk_seg_count = 0;     // ceil(C / bulk_seg_stripes)
   uint32_t bulk_stripe_bytes = 0;  // a stripe: a bulk slot, or the caller's unit (reduce_scatter_bulk)
   bool bulk_rs_only = false;       // done after the reduce-scatter phase
@@ -596,9 +596,11 @@ struct CollectiveBus::Impl {
     return static_cast<size_t>(opt.bulk_slots) * lane_count() *
            static_cast<size_t>(opt.bulk_slot_bytes);
   }
-  uint32_t bulk_segments_per_launch() const { return opt.pair_bulk_segments ? 2u : 1u; }
   uint32_t bulk_seg_stripes() const {
-    return bulk_segments_per_launch() * static_cast<uint32_t>(bulk_arena_row_bytes() / opt.bulk_slot_bytes);
+    // A paired launch leaves half of each staging row free for the next
+    // segment. Two lanes, 32 stripes per owner (16 per QP), on TP3 and TP4.
+    const auto stripes = static_cast<uint32_t>(bulk_arena_row_bytes() / opt.bulk_slot_bytes);
+    return opt.pair_bulk_segments ? (stripes / 2) * opt.world_size : stripes;
   }
   // Submit-thread handout state (guarded by coll_mu with the queue).
   void* stage_held_ptr = nullptr;
@@ -3850,16 +3852,17 @@ struct CollectiveBus::Impl {
 CollectiveBus::CollectiveBus(BusOptions options)
     : impl_(std::make_unique<Impl>()), options_(std::move(options)) {
   impl_->opt = options_;
-  // A paired 128-stripe segment assigns 32 stripes per owner. Each QP uses
+  // A paired segment assigns at most 32 stripes per owner. Each QP uses
   // at most 16 of its 32 slots before the deferred acknowledgments arrive.
-  impl_->opt.pair_bulk_segments = options_.pair_bulk_segments && options_.world_size == 4 &&
+  impl_->opt.pair_bulk_segments = options_.pair_bulk_segments &&
+                                  (options_.world_size == 3 || options_.world_size == 4) &&
                                   options_.lane_devices.size() == 2 && options_.bulk_slots == 32 &&
                                   options_.bulk_slot_bytes == 262144;
   g_live_buses.fetch_add(1, std::memory_order_relaxed);
 }
 
 size_t CollectiveBus::bulk_segment_bytes() const {
-  return impl_->bulk_segments_per_launch() * impl_->bulk_arena_row_bytes();
+  return impl_->bulk_seg_stripes() * options_.bulk_slot_bytes;
 }
 
 CollectiveBus::~CollectiveBus() {
@@ -3988,7 +3991,7 @@ bool CollectiveBus::start(std::string* error) {
   // Credits return at the end of a segment. A queue pair has to hold
   // its whole share until then, including both segments on paired launches.
   // Resolve the window once so the posting loop and startup log agree.
-  const int stripes = static_cast<int>(impl.bulk_segments_per_launch()) * opt.bulk_slots;
+  const int stripes = static_cast<int>(impl.bulk_seg_stripes() / impl.lane_count());
   const int segment_share = (stripes + opt.world_size - 1) / opt.world_size;
   impl.opt.bulk_inflight_per_lane = opt.bulk_inflight_per_lane > 0
       ? std::clamp(opt.bulk_inflight_per_lane, segment_share, opt.bulk_slots)
@@ -5416,11 +5419,13 @@ bool CollectiveBus::allreduce_record(cudaStream_t capture_stream,
                                      const void* device_src, void* device_dst,
                                      size_t bf16_elems, std::string* error,
                                      bool release_dependents, BusTokenPartition partition) {
-  const bool compact = partition.gather && 4ull * partition.width == bf16_elems && supports_quarter_gather();
+  const bool compact = bf16_elems <= UINT32_MAX &&
+                       partition.one_run_each(static_cast<uint32_t>(bf16_elems), options_.world_size) &&
+                       (supports_quarter_gather() || supports_third_gather());
   if (partition.stripe_owner || ((partition.gather || partition.width) &&
       ((!compact && !supports_token_partition()) || !partition.width || partition.width % 8 || !bf16_elems ||
        bf16_elems > UINT32_MAX || bf16_elems % partition.width))) {
-    *error = "token partition needs four ranks, a supported two-lane transport and complete eight-BF16-aligned rows";
+    *error = "token partition needs a compatible world, a supported two-lane transport and complete eight-BF16-aligned rows";
     return false;
   }
   if (options_.latency_transport == BusLatencyTransport::kWrite &&

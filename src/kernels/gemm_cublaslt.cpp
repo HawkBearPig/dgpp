@@ -515,11 +515,11 @@ void CublasLtGemm::resident_view(const void* weight, size_t bytes, int m, const 
         bytes != static_cast<size_t>(p.n) * p.k * sizeof(uint16_t))
       return;
     // The unsplit multi form also serves individual matrices with a
-    // 256-column tail. Prefetch its packed allocation, just as matmul
+    // supported tail. Prefetch its packed allocation, just as matmul
     // does for aligned decode inputs. Partial row slices stay BF16.
     const bool multi = impl_->bf12_mma_multi && !impl_->mma_split_k && m >= impl_->decode_mma_min_rows &&
                        (!impl_->decode_mma_max_rows || m <= impl_->decode_mma_max_rows) &&
-                       mma_gemv_bf12_multi_pays(bf12_packed_bytes(p.n, p.k)) &&
+                       mma_gemv_bf12_single_pays(p.n, p.k) &&
                        mma_gemv_bf12_multi_accepts(p, weight, p.k, m);
     if (!multi && !mma_gemv_bf12_accepts(p, m)) return;
   } else if (!it->second.released &&
@@ -581,7 +581,7 @@ void CublasLtGemm::matmul(const void* act, const void* weight, void* out,
     if (impl_->bf12_mma_multi && split_ws == nullptr && m <= kMmaGemvMaxRows) {
       const Impl::Bf12Entry* mid = impl_->bf12_for(weight, n, k);
       if (mid != nullptr && mma_gemv_bf12_multi_accepts(mid->m, x, act_row_stride, m) &&
-          mma_gemv_bf12_multi_pays(bf12_packed_bytes(n, k))) {
+          mma_gemv_bf12_single_pays(n, k)) {
         const MmaBf12Problem one{x, mid->m, y};
         launch_mma_gemv_bf12_multi(&one, 1, out_dtype == GemmOut::F32, act_row_stride, m, k, stream);
         return;

@@ -35,9 +35,12 @@ per pair. Check the resolved rate in the bus startup log. The four-rank
 template sets `engine.bulk_pace_gbps` to 28 Gb/s for six incoming pairs.
 Omit that override to derive the rate on another fabric.
 
-The initial prefill budget is 1,024 tokens. With no active decode both
-templates allow chunks of 4,096 tokens. Set `engine.prefill_chunk_tokens`
-and `engine.prefill_idle_floor_tokens` together to use a smaller chunk.
+The initial busy budget is 1,024 tokens. Both templates allow 4,096-token
+chunks when idle. The three-rank template also starts at 4,096 tokens
+when idle, before learning the first chunk cost. A new arrival can wait
+for that chunk. Set `engine.prefill_idle_initial_tokens` to zero to inherit
+the busy start. Set `engine.prefill_chunk_tokens` and
+`engine.prefill_idle_floor_tokens` together to use a smaller chunk.
 The supported sizes are 1,024, 2,048, 3,072 and 4,096.
 
 ## Numerical behavior
@@ -57,8 +60,8 @@ checkpoint matrices. Eligible decode projections use a second, lossless
 representation. Each row stores its sign and mantissa bits, an exponent
 window, and any outliers needed to recover the original BF16 bits.
 
-On three ranks the copies and packing workspace add 8.88 GiB per rank
-plus about 0.12 GiB of driver page records. To save that memory, set
+On three ranks the copies and packing workspace add 10.14 GiB per rank
+plus about 0.14 GiB of driver page records. To save that memory, set
 `engine.bf16_weights` to `checkpoint`. Both settings use the same on-disk
 cache. The routed experts stay in MXFP4. The draft uses the same FP8
 cache as the target, following the reference server's global cache setting.

@@ -10,6 +10,7 @@
     "bf16_weights": "bf12+bf16",
     "collective_transport": "write",
     "prefill_initial_tokens": 1024,
+    "prefill_idle_initial_tokens": 4096,
     "prefill_chunk_tokens": 4096,
     "prefill_idle_floor_tokens": 4096,
     "default_max_tokens": 32768,

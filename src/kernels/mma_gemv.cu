@@ -871,7 +871,7 @@ constexpr int kStride = kWinK + 8;    // the staged row stride (Win's)
 template <int kTiles> constexpr size_t smem_bytes() { return static_cast<size_t>(2) * kTiles * 16 * kStride * 2; }
 }  // namespace bf12_multi
 
-template <int kTiles, typename OutT, bool ThreeSteps>
+template <int kTiles, typename OutT, bool ThreeSteps, bool Half>
 __global__ __launch_bounds__(bf12_multi::warps<kTiles> * 32, kTiles == 4 ? 1 : 2) void mma_gemv_bf12_multi_kernel(const Bf12MultiDev p,
                                                                                     size_t act_stride, int m, int k) {
   dgpp_pdl_wait();
@@ -945,7 +945,7 @@ __global__ __launch_bounds__(bf12_multi::warps<kTiles> * 32, kTiles == 4 ? 1 : 2
       uE[i] = in ? *reinterpret_cast<const uint4*>(sbp + 1024 + u * 16) : zero;
     }
   };
-  auto load_tail = [&](bool pair) {
+  auto load_tail = [&](bool pair, bool half = false) {
     const uint8_t* up = rowp + static_cast<size_t>(tail.nsb) * kBf12SuperBytes;
     if (pair) {
 #pragma unroll
@@ -956,10 +956,15 @@ __global__ __launch_bounds__(bf12_multi::warps<kTiles> * 32, kTiles == 4 ? 1 : 2
         uE[gg] = in ? *reinterpret_cast<const uint4*>(up + 512 + (4 * gg + t) * 16) : zero;
     } else {
       if constexpr (ThreeSteps) up += bf12_gemv::kTailPairBytes;
+      // The last 128 columns are a separate 16-lane F unit. Its
+      // exponent vectors immediately follow 128 sign/mantissa bytes.
+      if (half) up += bf12_gemv::kTailFullBytes;
+      const int sm_bytes = half ? 128 : 256;
 #pragma unroll
       for (int gg = 0; gg < 4; ++gg) {
+        if (half && gg >= 2) continue;
         uA[gg] = in ? *reinterpret_cast<const uint4*>(up + (4 * gg + t) * 16) : zero;
-        uE[gg] = in ? *reinterpret_cast<const uint4*>(up + 256 + (2 * gg + (t >> 1)) * 16) : zero;
+        uE[gg] = in ? *reinterpret_cast<const uint4*>(up + sm_bytes + (2 * gg + (t >> 1)) * 16) : zero;
       }
     }
   };
@@ -968,6 +973,9 @@ __global__ __launch_bounds__(bf12_multi::warps<kTiles> * 32, kTiles == 4 ? 1 : 2
     if (base < k) {
       for (int i = threadIdx.x; i < rows_live * kUnits; i += kThreads) {
         const int srow = i / kUnits, u = i - srow * kUnits;
+        if constexpr (Half) {
+          if (base + u * 8 >= k) continue;
+        }
         cp_async_16(dst + static_cast<size_t>(srow) * kStride + u * 8,
                     act + static_cast<size_t>(srow) * act_stride + base + u * 8, true);
       }
@@ -987,7 +995,10 @@ __global__ __launch_bounds__(bf12_multi::warps<kTiles> * 32, kTiles == 4 ? 1 : 2
   for (int base = 0; base < k; base += kWinK, buf ^= 1) {
     const int step = (base / 256) & 3;
     stage(base + kWinK, sA[buf ^ 1]);  // in flight while this window is multiplied
-    if (base < tail_k) {
+    const bool half = Half && base + 128 == k;
+    if (half) {
+      load_tail(false, true);
+    } else if (base < tail_k) {
       if (step == 0) load_sb(base / kBf12Super);
     } else if constexpr (ThreeSteps) {
       // The pair occupies steps 0 and 1. Reuse its registers for the
@@ -1000,6 +1011,7 @@ __global__ __launch_bounds__(bf12_multi::warps<kTiles> * 32, kTiles == 4 ? 1 : 2
     const uint16_t* sAc = sA[buf];
 #pragma unroll
     for (int g = 0; g < 4; ++g) {
+      if (half && g >= 2) continue;
       const int c0 = base + g * 64 + t * 16;  // the lane's run of the group
       const int u0 = (c0 - base) / 8;         // its first activation unit (window-local)
 #pragma unroll
@@ -1081,23 +1093,25 @@ void launch_bf12_multi_form(const MmaBf12Problem* problems, int count, size_t ac
     blocks += (problems[i].w.n + kW * kRowsPerWarp - 1) / (kW * kRowsPerWarp);
   }
   p.block0[count] = blocks;
-  auto launch = [&]<bool ThreeSteps>() {
+  auto launch = [&]<bool ThreeSteps, bool Half>() {
     constexpr size_t bytes = smem_bytes<kTiles>();
     if constexpr (bytes > 48 * 1024) {
       static thread_local bool opted_in = false;
       if (!opted_in) {
-        DGPP_CUDA_OK(cudaFuncSetAttribute(mma_gemv_bf12_multi_kernel<kTiles, OutT, ThreeSteps>,
+        DGPP_CUDA_OK(cudaFuncSetAttribute(mma_gemv_bf12_multi_kernel<kTiles, OutT, ThreeSteps, Half>,
                                           cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
         opted_in = true;
       }
     }
-    mma_gemv_bf12_multi_kernel<kTiles, OutT, ThreeSteps>
+    mma_gemv_bf12_multi_kernel<kTiles, OutT, ThreeSteps, Half>
         <<<blocks, kW * 32, bytes, stream>>>(p, act_stride, m, k);
   };
-  if (k % kBf12Super == 768)
-    launch.template operator()<true>();
-  else
-    launch.template operator()<false>();
+  switch (k % kBf12Super) {
+    case 896: launch.template operator()<true, true>(); break;
+    case 384: launch.template operator()<false, true>(); break;
+    case 768: launch.template operator()<true, false>(); break;
+    default: launch.template operator()<false, false>(); break;
+  }
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
@@ -1447,7 +1461,8 @@ bool launch_mma_gemv_bf12_bf16(const uint16_t* act, size_t act_stride, const Bf1
 bool mma_gemv_bf12_multi_accepts(const Bf12Matrix& w, const void* act, size_t act_stride, int m) {
   const int tail = w.k % kBf12Super;
   return w.packed != nullptr && w.rows != nullptr && w.esc != nullptr && w.raw != nullptr && w.n >= 1 &&
-         w.k >= kBf12Super && tail % 256 == 0 && m >= 1 && m <= kMmaGemvMaxRows &&
+         ((w.k >= 768 && tail % 256 == 0) || w.k == 896 || w.k == 2432 || w.k == 7552) &&
+         m >= 1 && m <= kMmaGemvMaxRows &&
          mma_gemv_shape_ok(w.packed, act, act_stride, m, w.k);
 }
 bool mma_gemv_bf12_multi_pays(size_t packed_bytes) { return packed_bytes >= (static_cast<size_t>(8) << 20); }

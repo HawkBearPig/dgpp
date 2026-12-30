@@ -138,6 +138,7 @@ static void append_latency_tuning(std::string& out, const sched::PrefillLatencyT
   if (tuning.recovery_pct != defaults.recovery_pct) out += ",\"pfrec\":" + std::to_string(tuning.recovery_pct);
   if (tuning.initial_tokens != defaults.initial_tokens) out += ",\"pfstart\":" + std::to_string(tuning.initial_tokens);
   if (tuning.idle_floor_tokens != defaults.idle_floor_tokens) out += ",\"pfifloor\":" + std::to_string(tuning.idle_floor_tokens);
+  if (tuning.idle_initial_tokens != defaults.idle_initial_tokens) out += ",\"pfistart\":" + std::to_string(tuning.idle_initial_tokens);
 }
 
 std::string encode_journal_tick(const GenerationService::PassEvents& events) {
@@ -501,7 +502,7 @@ std::string canonical_world_config(const WorldSettings& s, uint16_t journal_port
              "msad={} msss={} msdr={} mdr={} mdt={} mvf={} dbr={} "
              "batchmin={} cand={} "
              "pcgib={} adm={} win={} pfbudget={} pfidle={} gapms={} ttftms={} pfhr={} pfgrow={} "
-             "pfrec={} pfstart={} pfifloor={} pfearly={} pmin={} phead={} ppin={} ppart={} "
+             "pfrec={} pfstart={} pfifloor={} pfistart={} pfearly={} pmin={} phead={} ppin={} ppart={} "
              "pshare={} pace={} inflight={} "
              "reasoning_in_content={} "
              "rs={} dflash={} dfw={} lk={} lkn={} lks={} lka={} lkt={} nvme={}",
@@ -524,6 +525,7 @@ std::string canonical_world_config(const WorldSettings& s, uint16_t journal_port
              s.first_token_target_ms, s.prefill_latency.headroom_pct, s.prefill_latency.growth_factor,
              s.prefill_latency.recovery_pct, s.prefill_latency.initial_tokens,
              s.prefill_latency.idle_floor_tokens,
+             s.prefill_latency.idle_initial_tokens,
              s.prefill_early_admission.has_value() ? (*s.prefill_early_admission ? 1 : 0) : -1,
              s.prefix_min_tokens, s.prefix_head_snapshots ? 1 : 0, s.prefix_pin_max_pct,
              s.prefix_partial_hits ? 1 : 0, s.prefix_shared_read ? 1 : 0,
@@ -854,6 +856,7 @@ static sched::PrefillLatencyTuning read_latency_tuning(const dgpp::minijson::Val
   if (record.find("pfrec")) tuning.recovery_pct = optional_policy_integer(record, "pfrec", 1, 100);
   if (record.find("pfstart")) tuning.initial_tokens = optional_policy_integer(record, "pfstart", 1, 1 << 30);
   if (record.find("pfifloor")) tuning.idle_floor_tokens = optional_policy_integer(record, "pfifloor", 0, 1 << 30);
+  if (record.find("pfistart")) tuning.idle_initial_tokens = optional_policy_integer(record, "pfistart", 0, 1 << 30);
   return tuning;
 }
 

@@ -1286,7 +1286,8 @@ std::vector<size_t> bulk_case_sizes(bool one_lane) {
 // non-owned row before gathering so a replicated fold or a wrong owner
 // cannot accidentally match the rank-order oracle.
 void partition_replay_cases(CollectiveBus& bus, int rank, bool gather_only = false) {
-  if (!bus.supports_quarter_gather() || bus.supports_token_partition() == gather_only || bus.supports_token_partition(1))
+  const unsigned world = bus.supports_third_gather() ? 3 : 4;
+  if ((world == 4 && !bus.supports_quarter_gather()) || bus.supports_token_partition() == gather_only || bus.supports_token_partition(1))
     throw std::runtime_error("unexpected partition capabilities for explicit graph");
   std::string invalid;
   for (const auto bad : {dgpp::net::BusTokenPartition{0, true}, {7, false}, {24, false}})
@@ -1303,9 +1304,9 @@ void partition_replay_cases(CollectiveBus& bus, int rank, bool gather_only = fal
     // The compact kernel uses the flag grid even when an ordinary write
     // this small would report a different number of ready blocks.
     shapes.clear();
-    for (unsigned rows : {1, 2, 3, 4, 5, 7, 8, 16}) {
-      shapes.emplace_back(4, 448 * rows);
-      shapes.emplace_back(4, 1280 * rows);
+    for (unsigned rows : {1, 2, 3, 4, 5, 7, 8, 16, 17, 24, 28, 32}) {
+      shapes.emplace_back(world, (world == 3 ? 864 : 448) * rows);
+      shapes.emplace_back(world, (world == 3 ? 1888 : 1280) * rows);
     }
   }
   cudaStream_t stream;
@@ -1313,7 +1314,7 @@ void partition_replay_cases(CollectiveBus& bus, int rank, bool gather_only = fal
   for (size_t variant = 0; variant < shapes.size(); ++variant) {
     const auto [rows, width] = shapes[variant];
     const size_t n = rows * width;
-    const size_t per = (rows + 3) / 4;
+    const size_t per = (rows + world - 1) / world;
     const size_t first = std::min<size_t>(rows, rank * per) * width;
     const size_t last = std::min<size_t>(rows, (rank + 1) * per) * width;
     uint16_t *input, *output;
@@ -1327,7 +1328,7 @@ void partition_replay_cases(CollectiveBus& bus, int rank, bool gather_only = fal
     uint16_t* partial = gather_only ? input : output;
     if (first) DGPP_CUDA_OK(cudaMemsetAsync(partial, 0xff, first * 2, stream));
     if (last < n) DGPP_CUDA_OK(cudaMemsetAsync(partial + last, 0xff, (n - last) * 2, stream));
-    uint16_t* gathered = rows == 4 && (variant % 2) ? input : output;
+    uint16_t* gathered = rows == world && (variant % 2) ? input : output;
     if (!bus.allreduce_record(stream, partial, gathered, n, &error, false, {width, true}))
       throw std::runtime_error(error);
     cudaGraph_t graph;
@@ -1339,7 +1340,7 @@ void partition_replay_cases(CollectiveBus& bus, int rank, bool gather_only = fal
     for (int replay = 0; replay < 9; ++replay) {
       const int seed = static_cast<int>(random() % 100000);
       std::vector<float> sum(n);
-      for (int r = 0; r < 4; ++r) {
+      for (int r = 0; r < static_cast<int>(world); ++r) {
         std::vector<uint16_t> data;
         fill_rank_bf16(&data, n, seed + r);
         if (gather_only)
@@ -1419,19 +1420,20 @@ int distributed_bulk_cases(int rank, int world, const std::string& peer,
   options.launch_consumers = false;
   if (one_lane) options.lane_devices.resize(1);
   if (paired) {
-    if (world != 4 || options.lane_devices.size() != 2)
-      throw std::invalid_argument("--paired needs four ranks and two lanes");
-    options.latency_transport = BusLatencyTransport::kFlag;
+    if ((world != 3 && world != 4) || options.lane_devices.size() != 2)
+      throw std::invalid_argument("--paired needs three or four ranks and two lanes");
+    options.latency_transport = world == 3 ? BusLatencyTransport::kWrite : BusLatencyTransport::kFlag;
     options.pair_bulk_segments = true;
-    options.token_owned_graphs = true;
+    options.token_owned_graphs = world == 4;
     options.bulk_slots = 32;
     options.bulk_inflight_per_lane = 8;
     options.lat_slot_bytes = 524288;
   }
   if (write_gather) {
-    if (one_lane || paired || world != 4) throw std::invalid_argument("--write-gather needs four ranks and two lanes");
+    if (one_lane || paired || (world != 3 && world != 4)) throw std::invalid_argument("--write-gather needs three or four ranks and two lanes");
     options.latency_transport = BusLatencyTransport::kWrite;
-    options.write_trailer_wait = options.write_two_stage = true;
+    options.write_trailer_wait = true;
+    options.write_two_stage = world == 4;
     options.lat_slot_bytes = 524288;
   }
   CollectiveBus bus(options);
@@ -1449,8 +1451,8 @@ int distributed_bulk_cases(int rank, int world, const std::string& peer,
   distributed_gather_cases(bus, rank);
   auto sizes = bulk_case_sizes(one_lane);
   if (paired) {
-    if (bus.bulk_segment_bytes() != (32u << 20)) throw std::runtime_error("paired segment size");
-    partition_replay_cases(bus, rank);
+    if (bus.bulk_segment_bytes() != world * (size_t{8} << 20)) throw std::runtime_error("paired segment size");
+    if (world == 4) partition_replay_cases(bus, rank);
     const size_t segment = bus.bulk_segment_bytes() / 2;
     sizes = {segment / 2 + 6, segment - 2, segment, segment + 2, segment + 131074, 2 * segment + 2};
     std::mt19937 random(42191);
@@ -3591,9 +3593,9 @@ int main(int argc, char** argv) {
         else if (arg == "--port") port = std::stoi(value);
         else throw std::invalid_argument("unknown option " + arg);
       }
-      if ((world != 2 && world != 4) || rank < 0 || rank >= world ||
+      if ((world != 2 && world != 3 && world != 4) || rank < 0 || rank >= world ||
           (rank != 0 && peer.empty()) || port < 1 || port > 65535)
-        throw std::invalid_argument("use --bulk-rank R --world 2|4 --peer HOST [--port N] [--one-lane | --paired | --write-gather]");
+        throw std::invalid_argument("use --bulk-rank R --world 2|3|4 --peer HOST [--port N] [--one-lane | --paired | --write-gather]");
       return distributed_bulk_cases(rank, world, peer, static_cast<uint16_t>(port), one_lane, paired, write_gather);
     } catch (const std::exception& e) {
       DGPP_LOG_ERROR("distributed bulk: {}", e.what());

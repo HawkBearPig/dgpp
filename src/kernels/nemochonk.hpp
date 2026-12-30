@@ -57,7 +57,7 @@ void wide_transition(B* residual, const B* update, const B* extra, const B* writ
 void wide_read(const B* residual, const B* read, const B* weight, B* out, int rows, cudaStream_t,
                const B* read2 = nullptr, const B* weight2 = nullptr, B* out2 = nullptr, int width = hidden);
 void wide_write(B* residual, const B* update, const B* extra, const B* write, const B* retention,
-                int rows, cudaStream_t, bool rank_major = false, int width = hidden);
+                int rows, cudaStream_t, bool rank_major = false, int width = hidden, int world = ranks);
 void normalize(const B* x, const B* weight, const B* bias, B* out, int rows, int width, cudaStream_t);
 // Set the GEMV gate when every live query sees the whole causal prefix.
 void normalize_index(const B* x, const B* w, const B* bias, B* out, int rows,
@@ -65,10 +65,13 @@ void normalize_index(const B* x, const B* w, const B* bias, B* out, int rows,
 void activate(B* x, int count, cudaStream_t);
 void route(const float* logits, const float* bias, int32_t* ids, float* weights, int rows, cudaStream_t,
            bool score_bias = false);
-// Both products come from the same four rank-major slices. Consume the
+// Equal, aligned slices. The last TP3 slice overlaps the preceding
+// slice by 16 gate rows or 32 output rows. Consume every column once.
+inline constexpr int third_gate = 176, third_up = 1888;
+// Both products come from the same rank-major slices. Consume the
 // gate logits directly and quantize the latent input alongside routing.
 void route_columns(const B* wire, const float* bias, int32_t* ids, float* weights, uint8_t* codes,
-                   uint8_t* scales, int rows, cudaStream_t, bool nano = false);
+                   uint8_t* scales, int rows, cudaStream_t, bool nano = false, int world = ranks);
 struct RouteCounts {
   uint64_t calls, experts;
 };
@@ -88,8 +91,8 @@ void causal_list(const Batch&, int32_t* selected, int32_t* counts, cudaStream_t)
 void pack_selected(const int32_t* selected, uint16_t* packed, int rows, cudaStream_t);
 void finish_selected(const uint16_t* packed, int32_t* selected, int32_t* counts, int rows, cudaStream_t);
 void cast_rows(const float* x, B* out, int count, cudaStream_t);
-// Add the draft's shared expert to the four gathered output quarters.
-void add_columns(const B* wire, const B* shared, B* out, int rows, cudaStream_t, int width = hidden);
+// Add the draft's shared expert to the gathered output slices.
+void add_columns(const B* wire, const B* shared, B* out, int rows, cudaStream_t, int width = hidden, int world = ranks);
 // TP1 quantizes the concatenation of both normalized MTP inputs.
 void quantize_draft_inputs(const B* embedding, const B* previous, uint8_t* codes, uint8_t* scales,
                            int rows, cudaStream_t);

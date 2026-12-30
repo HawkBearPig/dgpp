@@ -45,6 +45,31 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual(routed, same)
         self.assertEqual(routed, (36 * 95 + 2 * 45 + 21) * 2 * 1536 * 1792 * 17 / 32)
 
+    def test_three_rank_padded_experts_and_uneven_draft(self):
+        shape = profile.Shape(1, 4, (1, 1, 1), False, False)
+        means = {(1, 4): 37, (0, 1): 10}
+        first, expert = profile.weights(shape, means, True, 3)
+        second, _ = profile.weights(shape, means, True, 3, 1)
+        last, _ = profile.weights(shape, means, True, 3, 2)
+        raw, _ = profile.weights(shape, means, True, 3, raw_tails=True)
+        gathered = shape._replace(input_gather=True, output_gather=True, draft_gathers=(True,) * 3)
+        full = 5632 * (512 * 2 + 2 * 1536 * 1.5)
+        sliced = 2 * (5632 * (176 + 512) + 1536 * 1888)
+        self.assertEqual(first - profile.weights(gathered, means, True, 3)[0], 39 * (full - sliced))
+        drafts = shape._replace(draft_gathers=(True, True, True))
+        self.assertEqual(first - profile.weights(drafts, means, True, 3)[0], 3 * (full - sliced))
+        self.assertEqual(expert, (36 * 37 + 30) * 2 * 1536 * 2432 * 17 / 32)
+        self.assertEqual(first - second, 3 * 5632 * 2816 * 1.5)
+        vocab = 128 * 5632 * (1.5 + 3 / 4)
+        zeros = (128 * (40 + 39 + 4) + 256 * 15) * 5632 * 1.5
+        self.assertEqual(second - last, vocab + zeros)
+        self.assertEqual(raw - first, (40 * 896 + 39 * 2432 + 4 * 7552) * 5632 / 2)
+        self.assertEqual(profile.weights(shape, means, world=3)[0] - first, 15 * 5632 * 1032 * 2)
+        with self.assertRaises(ValueError):
+            profile.weights(shape, means, world=3, rank=3)
+        with self.assertRaises(ValueError):
+            profile.weights(shape, means, world=4, raw_tails=True)
+
     def test_replay_boundary(self):
         with sqlite3.connect(":memory:") as db:
             db.executescript("""

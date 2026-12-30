@@ -210,28 +210,28 @@ void test_router_pair(int hidden, int latent) {
   }
 }
 
-void test_columns(int hidden, int latent) {
-  const int rows = 7, n = rows * hidden, m = rows * latent, picks = rows * routes;
-  const int g = experts / ranks, l = latent / ranks, up = hidden / ranks;
+void test_columns(int hidden, int latent, int world = ranks, int rows = 7) {
+  const int n = rows * hidden, m = rows * latent, picks = rows * routes;
+  const int g = world == 3 ? 176 : experts / world, l = latent / world, up = world == 3 ? 1888 : hidden / world;
   std::mt19937 rng(123);
   const auto draw = [&] { return std::uniform_real_distribution<float>(-5.f, 5.f)(rng); };
-  Buffer<B> wire(n), down(m);
+  Buffer<B> wire(rows * world * up), down(m);
   Buffer<float> gate(rows * experts), bias(experts), weight(picks), ref_weight(picks);
   Buffer<int32_t> ids(picks), ref_ids(picks);
   Buffer<uint8_t> codes(m), ref_codes(m), scales(m / 32), ref_scales(m / 32);
   for (int i = 0; i < rows * experts; ++i) gate[i] = draw();
   for (int i = 0; i < experts; ++i) bias[i] = draw();
   for (int i = 0; i < m; ++i) down[i] = i < 32 ? 0 : bf(draw());
-  for (int r = 0; r < ranks; ++r) {
+  for (int r = 0; r < world; ++r) {
     B* slice = wire.ptr + r * rows * (2 * g + l);
     for (int t = 0; t < rows; ++t) {
-      std::memcpy(slice + t * 2 * g, gate.ptr + t * experts + r * g, g * sizeof(float));
+      std::memcpy(slice + t * 2 * g, gate.ptr + t * experts + std::min(r * g, experts - g), g * sizeof(float));
       std::copy_n(down.ptr + t * latent + r * l, l, slice + rows * 2 * g + t * l);
     }
   }
   route(gate, bias, ref_ids, ref_weight, rows, nullptr, hidden == nano_hidden);
   launch_mxfp8_quantize_rows(down, latent, rows, latent, ref_codes, ref_scales, nullptr);
-  route_columns(wire, bias, ids, weight, codes, scales, rows, nullptr, hidden == nano_hidden);
+  route_columns(wire, bias, ids, weight, codes, scales, rows, nullptr, hidden == nano_hidden, world);
   sync();
   check(!std::memcmp(ref_ids.ptr, ids.ptr, picks * sizeof(int32_t)), "gathered router ids");
   check(!std::memcmp(ref_weight.ptr, weight.ptr, picks * sizeof(float)), "gathered router weights");
@@ -245,12 +245,12 @@ void test_columns(int hidden, int latent) {
   }
   for (int i = 0; i < 6; ++i) params[i] = bf(draw());
   for (int i = 0; i < 3 * n; ++i) x[i] = ref[i] = bf(draw());
-  for (int r = 0; r < ranks; ++r)
+  for (int r = 0; r < world; ++r)
     for (int t = 0; t < rows; ++t)
-      std::copy_n(extra.ptr + t * hidden + r * up, up, wire.ptr + (r * rows + t) * up);
+      std::copy_n(extra.ptr + t * hidden + std::min(r * up, hidden - up), up, wire.ptr + (r * rows + t) * up);
   wide_write(ref, shared, extra, params, params + 3, rows, nullptr, false, hidden);
-  wide_write(x, shared, wire, params, params + 3, rows, nullptr, true, hidden);
-  add_columns(wire, shared, out, rows, nullptr, hidden);
+  wide_write(x, shared, wire, params, params + 3, rows, nullptr, true, hidden, world);
+  add_columns(wire, shared, out, rows, nullptr, hidden, world);
   sync();
   check(!std::memcmp(ref.ptr, x.ptr, 3 * n * sizeof(B)), "gathered expert residual");
   for (int i = 0; i < n; ++i) check(out[i] == bf(f(extra[i]) + f(shared[i])), "gathered draft residual");
@@ -758,6 +758,31 @@ void test_attention_groups() {
   }
 }
 
+void test_tp3_column_padding() {
+  // Prefix strides and widths from the last rank of each TP3 column split.
+  constexpr int n = 128;
+  for (auto [width, live] : {std::pair{896, 768}, {2432, 2304}, {7552, 7424}, {2816, 2560}}) {
+    Buffer<B> weight(n * width), x(32 * width);
+    Buffer<float> ref(32 * n), out(32 * n);
+    std::mt19937 rng(width);
+    for (int i = 0; i < n * width; ++i)
+      weight[i] = i % width < live ? bf(float(int(rng() % 512) - 256) / 512) : B{0};
+    for (int i = 0; i < 32 * width; ++i)
+      x[i] = bf(float(int(rng() % 2048) - 1024) / 1024);
+    Bf12Companions owner;
+    check(!owner.pack_single(weight, n, live, nullptr, live - 1).packed, "short source pitch declined");
+    const auto m = owner.pack_single(weight, n, live, nullptr, width);
+    check(m.packed && m.k == live, "TP3 column prefix packs without zero padding");
+    for (int rows : {1, 4, 16, 17, 32}) {
+      launch_mma_gemv_bf16_f32(x, width, weight, ref, rows, n, width, n, nullptr);
+      const MmaBf12Problem problem{x.ptr, m, out.ptr};
+      launch_mma_gemv_bf12_multi(&problem, 1, true, width, rows, live, nullptr);
+      sync();
+      check(!std::memcmp(out.ptr, ref.ptr, size_t(rows) * n * sizeof(float)), "TP3 padded BF16 dot product");
+    }
+  }
+}
+
 void test_tp3_companions() {
   constexpr auto cfg = Config::flash_config(3);
   const auto plan = [](Bf16Residency mode) {
@@ -771,11 +796,12 @@ void test_tp3_companions() {
   // Enumerate rank zero's packed products independently of the loader.
   // The GDP, dense and shared output matrices all have a half-step tail.
   const auto bytes = Bf12Companions::planned_bytes;
-  const auto gdp = bytes(1792, hidden) + bytes(5376, hidden) + bytes(2688, hidden) + bytes(952, hidden);
+  const auto gdp = bytes(1792, hidden) + bytes(5376, hidden) + bytes(2688, hidden) + bytes(952, hidden) + bytes(hidden, 896);
   const auto sparse = bytes(2816, hidden) + 2 * bytes(256, hidden) + bytes(hidden, 2816) +
                       bytes(1024, hidden) + bytes(128, hidden);
-  const auto moe = bytes(512, hidden) + bytes(latent, hidden) + bytes(hidden, latent) + bytes(2432, hidden);
-  const auto expected = 40 * gdp + 13 * sparse + 37 * moe + 4 * bytes(7552, hidden) +
+  const auto moe = bytes(512, hidden) + bytes(latent, hidden) + bytes(hidden, latent) + bytes(2432, hidden) +
+                   bytes(hidden, 2432);
+  const auto expected = 40 * gdp + 13 * sparse + 37 * moe + 4 * (bytes(7552, hidden) + bytes(hidden, 7552)) +
                         bytes(cfg.vocab_slice(0).size, hidden) + bytes(hidden, hidden);
   check(packed.device_bytes() == original.device_bytes() + expected, "TP3 packed projection budget");
 }
@@ -783,11 +809,14 @@ void test_tp3_companions() {
 void test_stage_bounds() {
   constexpr auto nano = Config::nano_config(4);
   constexpr auto tp3 = Config::flash_config(3);
-  constexpr size_t scratch = staged_prefill_floats(12288, 4096);
-  check(stage_visible_tokens(tp3, 8192, 4096, scratch) == 12288, "TP3 staging boundary");
-  check(!stage_visible_tokens(tp3, 8193, 4096, scratch + 256), "TP3 dispersed cache fallback");
-  check(!stage_visible_tokens(tp3, 8192, 4096, scratch - 1), "TP3 short staging buffer");
-  check(!stage_visible_tokens(flash, 0, 4096, scratch), "TP4 keeps direct FP8 attention");
+  for (auto [count, limit] : {std::pair{1024, 12288}, {2047, 12288}, {2048, 14336},
+                              {4095, 14336}, {4096, 16384}}) {
+    const size_t scratch = staged_prefill_floats(limit, count);
+    check(stage_visible_tokens(tp3, limit - count, count, scratch) == limit, "TP3 staging boundary");
+    check(!stage_visible_tokens(tp3, limit - count + 1, count, scratch + 256), "TP3 dispersed fallback");
+    check(!stage_visible_tokens(tp3, limit - count, count, scratch - 1), "TP3 short staging buffer");
+    check(!stage_visible_tokens(flash, 0, count, scratch), "TP4 keeps direct FP8 attention");
+  }
   constexpr int rows = 512, visible = 65536;
   constexpr size_t space = staged_prefill_floats(visible, rows);
   check(stage_visible_tokens(nano, visible - rows, rows, space) == visible, "64K prefill staging boundary");
@@ -915,6 +944,8 @@ int main() try {
   for (const int world : {1, 2, 4}) test_draft_selection(Config::nano_config(world));
   test_projection_groups();
   test_attention_groups();
+  test_tp3_column_padding();
+  for (int rows : {1, 4, 7, 8, 16, 17, 28, 32}) test_columns(5632, 1536, 3, rows);
   test_tp3_companions();
   test_stage_bounds();
   for (int local : {4, 8, 11, 16}) {

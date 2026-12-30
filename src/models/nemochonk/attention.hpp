@@ -80,7 +80,8 @@ inline int stage_visible_tokens(const Config& cfg, int64_t pos, int rows, size_t
   // queries to amortize converting the entire prefix.
   // On TP3, dispersed reads of the expanded cache lose their advantage
   // as the prefix outgrows L2. Keep the original TP4 path.
-  const int limit = cfg.nano ? (rows >= 4096 ? 131072 : 65536) : (cfg.ranks == 3 ? 12288 : 0);
+  const int tp3_limit = rows >= 4096 ? 16384 : rows >= 2048 ? 14336 : 12288;
+  const int limit = cfg.nano ? (rows >= 4096 ? 131072 : 65536) : (cfg.ranks == 3 ? tp3_limit : 0);
   if (pos < 0 || pos > limit - rows) return 0;
   const int visible = int(pos) + rows;
   if (visible > 128 * rows || staged_prefill_floats(visible, rows) > scratch_floats) return 0;

@@ -28,10 +28,17 @@ struct PrefillLatencyTuning {
   // floor-sized chunk of wait at extreme context (first_token_target_misses
   // counts it). Applied once a chunk cost is measured; 0: the alignment.
   int idle_floor_tokens = kDefaultPrefillIdleFloorTokens;
+  // Optional cold start for an idle reader. Zero inherits the busy start.
+  int idle_initial_tokens = 0;
+  int64_t initial_budget(int64_t busy_budget, bool idle) const {
+    if (idle && idle_initial_tokens) return idle_initial_tokens;
+    return std::min<int64_t>(busy_budget, initial_tokens);
+  }
   bool valid() const {
     return headroom_pct >= 0 && headroom_pct <= 50 && growth_factor >= 2 && growth_factor <= 4 &&
            recovery_pct >= 1 && recovery_pct <= 100 && initial_tokens >= 1 && initial_tokens <= (1 << 30) &&
-           idle_floor_tokens >= 0 && idle_floor_tokens <= (1 << 30);
+           idle_floor_tokens >= 0 && idle_floor_tokens <= (1 << 30) &&
+           idle_initial_tokens >= 0 && idle_initial_tokens <= (1 << 30);
   }
   bool operator==(const PrefillLatencyTuning&) const = default;
 };
@@ -117,7 +124,7 @@ class PrefillLatencyController {
     if (!(target_ms > 0)) return cap;
     const int64_t low = floor > 0 ? std::min(cap, std::max(alignment, floor / alignment * alignment)) : alignment;
     const Sample* sample = pick(bucket(decoders), context_bucket(context));
-    // The cold start keeps the cautious initial quantum (the busy budget):
+    // The caller selects the idle or busy cold start. In both cases
     // the floor applies once a chunk's cost has been measured.
     if (!sample) return waves(std::min(cap, std::max(alignment, initial / alignment * alignment)), cap, alignment, wave);
     // Leave room for cost variation and arrivals. Bound upward exploration;

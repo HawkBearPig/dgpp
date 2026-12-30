@@ -60,21 +60,28 @@ bool Bf12Companions::pack(const uint16_t* weight, int64_t n, int64_t k, CublasLt
   return true;
 }
 
-Bf12Matrix Bf12Companions::pack_single(const uint16_t* weight, int64_t n, int64_t k, cudaStream_t stream) {
-  const auto m = pack_matrix(weight, n, k, stream);
+Bf12Matrix Bf12Companions::pack_single(const uint16_t* weight, int64_t n, int64_t k, cudaStream_t stream,
+                                        int64_t source_stride) {
+  const auto m = pack_matrix(weight, n, k, stream, source_stride);
   std::vector<uint16_t>().swap(host_);
   return m;
 }
 
-Bf12Matrix Bf12Companions::pack_matrix(const uint16_t* weight, int64_t n, int64_t k, cudaStream_t stream) {
-  if (weight == nullptr || n <= 0 || k <= 0 || n > INT32_MAX ||
+Bf12Matrix Bf12Companions::pack_matrix(const uint16_t* weight, int64_t n, int64_t k, cudaStream_t stream,
+                                        int64_t source_stride) {
+  if (source_stride == 0) source_stride = k;
+  if (source_stride < k || source_stride > INT32_MAX || weight == nullptr || n <= 0 || k <= 0 || n > INT32_MAX ||
       !bf12_shape_ok(static_cast<int>(n), static_cast<int>(k))) {
     ++kept_;
     return {};
   }
   const size_t elems = static_cast<size_t>(n) * static_cast<size_t>(k);
   host_.resize(elems);
-  DGPP_CUDA_OK(cudaMemcpyAsync(host_.data(), weight, elems * 2, cudaMemcpyDeviceToHost, stream));
+  if (source_stride == k)
+    DGPP_CUDA_OK(cudaMemcpyAsync(host_.data(), weight, elems * 2, cudaMemcpyDeviceToHost, stream));
+  else
+    DGPP_CUDA_OK(cudaMemcpy2DAsync(host_.data(), k * 2, weight, source_stride * 2, k * 2, n,
+                                    cudaMemcpyDeviceToHost, stream));
   DGPP_CUDA_OK(cudaStreamSynchronize(stream));
   const Bf12Host h = bf12_encode(host_.data(), static_cast<int>(n), static_cast<int>(k));
   if (!h.ok) {

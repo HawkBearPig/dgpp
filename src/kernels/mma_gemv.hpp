@@ -150,7 +150,8 @@ bool launch_mma_gemv_bf12_bf16(const uint16_t* act, size_t act_stride, const Bf1
 // blocks [B_i, B_{i+1}) running product i. Every output is bitwise the BF16
 // tensor-core launch's without a workspace (and so launch_mma_gemv_bf12_*'s).
 // out is dense [m][n] (bf16 or f32 by out_f32). k: whole 1,024 super-blocks,
-// then zero to three complete 256-column steps (e.g. 1792, 2304, 3072, 4608).
+// then zero to three complete 256-column steps, or the 128-column
+// endings of K=896, 2432 and 7552. The latter keep the same MMA order.
 // _accepts is the contract; _pays is where the form is faster than the BF16
 // launch: 8 MB of packed bytes a launch (a launch of a few blocks is not: a
 // lone block needs about 2.2 us a window for its decode).
@@ -162,6 +163,10 @@ struct MmaBf12Problem {
 constexpr int kMmaBf12MaxProblems = 4;
 bool mma_gemv_bf12_multi_accepts(const Bf12Matrix& w, const void* act, size_t act_stride, int m);
 bool mma_gemv_bf12_multi_pays(size_t packed_bytes);
+// The 5632 by 896 projection fills the grid despite its short rows.
+inline bool mma_gemv_bf12_single_pays(int n, int k) {
+  return (n == 5632 && k == 896) || mma_gemv_bf12_multi_pays(bf12_packed_bytes(n, k));
+}
 void launch_mma_gemv_bf12_multi(const MmaBf12Problem* problems, int count, bool out_f32, size_t act_stride, int m,
                                 int k, cudaStream_t stream);
 // Vocabulary head with contiguous BF16 activations and F32 output. A

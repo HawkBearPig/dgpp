@@ -802,9 +802,11 @@ DGPP_TEST(mma_gemv_bf12_multi_is_bitwise_the_bf16_form) {
   DGPP_CUDA_OK(cudaMalloc(&ws, ws_bytes));
   struct Shape { int k; int n[3]; };
   // The second matrix of each k has raw rows. 2304: the three together are past the form's pay bound and
-  // none is alone. The other widths pay for the first product alone.
+  // none is alone. The 896-wide GDP output has its own single-product rule.
   for (const Shape sh : {Shape{2304, {1032, 1032, 520}}, Shape{3072, {2056, 520, 264}},
-                         Shape{1792, {5632, 520, 264}}, Shape{2816, {5632, 520, 264}}}) {
+                         Shape{1792, {5632, 520, 264}}, Shape{2816, {5632, 520, 264}},
+                         Shape{896, {5632, 520, 264}}, Shape{2432, {5632, 520, 264}},
+                         Shape{7552, {5632, 520, 264}}}) {
     const int k = sh.k;
     Matrix mx[3];
     for (int i = 0; i < 3; ++i) {
@@ -837,7 +839,7 @@ DGPP_TEST(mma_gemv_bf12_multi_is_bitwise_the_bf16_form) {
       DGPP_CUDA_OK(cudaMemcpy(hb.data(), b, bytes, cudaMemcpyDeviceToHost));
       return ha == hb;
     };
-    for (const int m : {9, 16, 17, 24, 32}) {
+    for (const int m : {1, 4, 9, 16, 17, 24, 32}) {
       for (const bool f32 : {false, true}) {
         const size_t es = f32 ? 4 : 2;
         const std::string at = " at m=" + std::to_string(m) + " k=" + std::to_string(k) + (f32 ? " f32" : " bf16");
@@ -864,7 +866,9 @@ DGPP_TEST(mma_gemv_bf12_multi_is_bitwise_the_bf16_form) {
         DGPP_CUDA_OK(cudaDeviceSynchronize());
         for (const Matrix& x : mx)
           require(same(x.want, x.got, size_t(m) * x.n * es), "bf12 multi: a product of three in one launch differs from the bf16 form, n=" + std::to_string(x.n) + at);
-        // Through the GEMM interface: the tensor-core form on from nine rows, the multi form off against on.
+        // The interface below switches to the tensor-core form at nine
+        // rows. The direct comparisons above also exercise narrow drafts.
+        if (m < 9) continue;
         const dgpp::GemmOut out_dtype = f32 ? dgpp::GemmOut::F32 : dgpp::GemmOut::BF16;
         for (int on = 0; on < 2; ++on) {
           dgpp::CublasLtGemm gemm;
@@ -879,7 +883,7 @@ DGPP_TEST(mma_gemv_bf12_multi_is_bitwise_the_bf16_form) {
             gemm.resident_view(x.w, bytes, m, &view, &size);
             const size_t packed = dgpp::bf12_packed_bytes(x.n, k);
             const bool uses_packed = dgpp::mma_gemv_bf12_accepts(x.m, m) ||
-                                     (on && dgpp::mma_gemv_bf12_multi_pays(packed));
+                                     (on && (packed >= (size_t{8} << 20) || (x.n == 5632 && k == 896)));
             require(uses_packed ? view == x.packed && size == packed : view == x.w && size == bytes,
                     "prefetch must match the single-product decode dispatch" + at);
             gemm.resident_view(x.w, bytes / 4, m, &view, &size);
@@ -909,11 +913,11 @@ DGPP_TEST(mma_gemv_bf12_multi_is_bitwise_the_bf16_form) {
                   "bf12 multi: the interface's outputs with the form on differ from those with it off" + at);
       }
     }
-    // All four groups meet the dispatch threshold.
+    // All groups meet the dispatch threshold.
     size_t group_bytes = 0;
     for (const Matrix& x : mx) group_bytes += dgpp::bf12_packed_bytes(x.n, k);
     require(dgpp::mma_gemv_bf12_multi_pays(group_bytes), "bf12 multi: the group's launch pays");
-    require(dgpp::mma_gemv_bf12_multi_pays(dgpp::bf12_packed_bytes(mx[0].n, k)) == (k != 2304),
+    require(dgpp::mma_gemv_bf12_multi_pays(dgpp::bf12_packed_bytes(mx[0].n, k)) == (k != 2304 && k != 896),
             "bf12 multi: first matrix dispatch threshold");
     require(!dgpp::mma_gemv_bf12_multi_accepts(mx[0].m, mx[0].act, k, 33), "bf12 multi: declines 33 rows");
     for (Matrix& x : mx) {
@@ -922,7 +926,7 @@ DGPP_TEST(mma_gemv_bf12_multi_is_bitwise_the_bf16_form) {
     }
   }
   {
-    // Only tails of complete 256-column steps can enter the form.
+    // Unrecognized partial steps must stay on the fallback.
     dgpp::Bf12Matrix pm;
     pm.n = 64;
     pm.packed = reinterpret_cast<const uint8_t*>(16); pm.rows = reinterpret_cast<const uint32_t*>(16);
@@ -930,6 +934,8 @@ DGPP_TEST(mma_gemv_bf12_multi_is_bitwise_the_bf16_form) {
     const void* act = reinterpret_cast<const void*>(16);
     pm.k = 1344;
     require(!dgpp::mma_gemv_bf12_multi_accepts(pm, act, 1344, 16), "bf12 multi: declines a partial step");
+    pm.k = 1408;
+    require(!dgpp::mma_gemv_bf12_multi_accepts(pm, act, 1408, 16), "untested half-step width stays on BF16");
     pm.k = 1792;
     require(dgpp::mma_gemv_bf12_multi_accepts(pm, act, 1792, 16), "bf12 multi: takes a tail of three steps");
     pm.k = 4608;

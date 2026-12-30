@@ -548,6 +548,12 @@ reduction against the canonical BF16 chain. The normal collective watchdogs
 remain enabled. Require every process to exit successfully and report zero
 sanitizer errors and leaks.
 
+On three ranks with both lanes, use `--paired` for the 24 MiB segments
+and separately `--write-gather` for the equal-run graph gather. The
+three-rank graph cases exercise the 864-word router and latent run
+and the 1,888-word output run through 32 rows. Non-owner data is
+poisoned on every replay.
+
 On four ranks with both lanes, add `--paired` to exercise Ergo's 32 MiB
 bulk segments and token-partitioned graph collectives. The bulk gate covers
 segment boundaries and twelve seeded random lengths. The graph gate changes

@@ -5127,7 +5127,8 @@ int main(int argc, char** argv) {
         if (flash)
           bus_options.write_two_stage = bus_options.write_trailer_wait && world == 4 &&
                                         flash->cfg.hidden_size == 5120 && flash->cfg.num_hidden_layers == 40;
-        bus_options.pair_bulk_segments = ((nemo || glimmer) && (partitioned_bus || bus_options.write_two_stage)) ||
+        bus_options.pair_bulk_segments = (nemo && world == 3 && bus_options.write_trailer_wait) ||
+            ((nemo || glimmer) && (partitioned_bus || bus_options.write_two_stage)) ||
             (collective_transport == "flag" && std::string_view(family->name()) == "ergo") ||
             (prefill_replicate_attention && std::string_view(family->name()) == "deepseek_v41" &&
              (collective_transport == "flag" || bus_options.write_two_stage));

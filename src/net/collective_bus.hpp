@@ -83,7 +83,7 @@ struct BusOptions {
   int lat_slots = 32;
   size_t lat_slot_bytes = 8192;  // 4096 hidden x BF16, the decode unit
   int bulk_slots = 16;
-  // Optional four-rank, two-lane operations. Select each independently.
+  // Pair bulk segments on TP3 or TP4 with two lanes. Token graphs require TP4.
   bool pair_bulk_segments = false;
   bool token_owned_graphs = false;
   size_t bulk_slot_bytes = 262144;
@@ -420,8 +420,12 @@ class CollectiveBus {
            (extra_graph_nodes == 0 ||
             extra_graph_nodes <= options_.graph_nodes_per_variant - kBusMaxGraphGens);
   }
-  // A compact all-gather uses only the second half of a four-rank
-  // two-stage reduction. It needs one node in the caller's graph budget.
+  // A compact gather takes one graph node. A three-rank write bus
+  // supports the equal-run gather independently of two-stage reductions.
+  bool supports_third_gather() const {
+    return options_.world_size == 3 && options_.lane_devices.size() == 2 &&
+           options_.latency_transport == BusLatencyTransport::kWrite && options_.write_trailer_wait;
+  }
   bool supports_quarter_gather() const {
     return supports_token_partition() ||
            (options_.latency_transport == BusLatencyTransport::kWrite && options_.write_trailer_wait &&
