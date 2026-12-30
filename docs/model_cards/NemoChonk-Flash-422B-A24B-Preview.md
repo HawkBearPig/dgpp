@@ -28,9 +28,13 @@ respectively. The 40 recurrent layers keep fixed-size state per active slot and
 verification row. Budget separately for prefix snapshots, workspaces,
 graph storage and staging. Check the memory plan on the intended nodes.
 
-Both templates set `engine.bulk_pace_gbps` to 28 Gb/s per queue pair
-for prefill on the two-rail GB10 cluster. On a different fabric, omit
-the override to derive the rate from the port speed and topology.
+The three-rank template derives bulk prefill pacing from the fabric.
+On the switched 200 Gb/s setup with two rails, each receiver has four
+incoming queue pairs. The bus budgets 85% of the port rate, or 42.5 Gb/s
+per pair. Check the resolved rate in the bus startup log. The four-rank
+template sets `engine.bulk_pace_gbps` to 28 Gb/s for six incoming pairs.
+Omit that override to derive the rate on another fabric.
+
 The initial prefill budget is 1,024 tokens. With no active decode both
 templates allow chunks of 4,096 tokens. Set `engine.prefill_chunk_tokens`
 and `engine.prefill_idle_floor_tokens` together to use a smaller chunk.
@@ -48,12 +52,15 @@ for each half of each key and value. BF16 attention products use the
 expanded values, with FP32 softmax and accumulation. The output projection
 produces FP32 logits. No additional quantization is required.
 
-The three-rank template uses `engine.bf16_weights=checkpoint` for both
-prefill and decode. The four-rank template keeps the original BF16
-matrices for prefill and enables `bf12+bf16` for decode. This is a
-second, lossless representation. Each row stores its sign and mantissa
-bits, an exponent window, and any outliers needed to recover the original
-BF16 bits. The routed experts stay in MXFP4. The draft uses the same FP8
+Both templates use `engine.bf16_weights=bf12+bf16`. Prefill keeps the
+checkpoint matrices. Eligible decode projections use a second, lossless
+representation. Each row stores its sign and mantissa bits, an exponent
+window, and any outliers needed to recover the original BF16 bits.
+
+On three ranks the copies and packing workspace add 8.88 GiB per rank
+plus about 0.12 GiB of driver page records. To save that memory, set
+`engine.bf16_weights` to `checkpoint`. Both settings use the same on-disk
+cache. The routed experts stay in MXFP4. The draft uses the same FP8
 cache as the target, following the reference server's global cache setting.
 
 ## Speculative decoding

@@ -15,6 +15,7 @@
 #include "common/cuda_check.hpp"
 #include "loaders/safetensors.hpp"
 #include "models/nemochonk/linear.hpp"
+#include "kernels/bf12_companions.hpp"
 #include "kernels/dsa.hpp"
 #include "kernels/mma_gemv.hpp"
 #include "kernels/moe_a8w4.hpp"
@@ -24,6 +25,7 @@
 #include "kernels/nemochonk.hpp"
 #include "kernels/qsa.hpp"
 #include "models/nemochonk/attention.hpp"
+#include "models/nemochonk/forward.hpp"
 #include "models/nemochonk/vision.hpp"
 
 namespace {
@@ -740,7 +742,7 @@ void test_attention_groups() {
   const RowRun grouped{.T = 521, .span_lens = lengths, .num_spans = 6, .decode_spans = 1};
   std::vector<int> modes;
   int launches = 0;
-  attention_groups(grouped, 0, [&](int first, int rows, bool warp, int) {
+  attention_groups(flash, grouped, 0, [&](int first, int rows, bool warp, int) {
     check(first == int(modes.size()), "noncontiguous attention groups");
     modes.insert(modes.end(), rows, warp);
     ++launches;
@@ -748,7 +750,7 @@ void test_attention_groups() {
   check(launches == 3 && modes.size() == 521, "attention groups failed to coalesce");
   int offset = 0;
   for (int n : lengths) {
-    attention_groups(RowRun{.T = n, .decode = offset == 0}, 0, [&](int first, int rows, bool warp, int) {
+    attention_groups(flash, RowRun{.T = n, .decode = offset == 0}, 0, [&](int first, int rows, bool warp, int) {
       check(first == 0 && rows == n && warp == (n >= 128), "solo attention path");
       for (int j = 0; j < rows; ++j) check(modes[offset + j] == warp, "batch changed attention path");
     });
@@ -756,32 +758,63 @@ void test_attention_groups() {
   }
 }
 
+void test_tp3_companions() {
+  constexpr auto cfg = Config::flash_config(3);
+  const auto plan = [](Bf16Residency mode) {
+    set_bf16_residency(mode);
+    return Model::plan_memory(4096, 262144, 8, 32, true, Config::flash_config(3));
+  };
+  const auto saved = bf16_residency();
+  const auto original = plan(Bf16Residency::Checkpoint);
+  const auto packed = plan(Bf16Residency::Bf12AndBf16);
+  set_bf16_residency(saved);
+  // Enumerate rank zero's packed products independently of the loader.
+  // The GDP, dense and shared output matrices all have a half-step tail.
+  const auto bytes = Bf12Companions::planned_bytes;
+  const auto gdp = bytes(1792, hidden) + bytes(5376, hidden) + bytes(2688, hidden) + bytes(952, hidden);
+  const auto sparse = bytes(2816, hidden) + 2 * bytes(256, hidden) + bytes(hidden, 2816) +
+                      bytes(1024, hidden) + bytes(128, hidden);
+  const auto moe = bytes(512, hidden) + bytes(latent, hidden) + bytes(hidden, latent) + bytes(2432, hidden);
+  const auto expected = 40 * gdp + 13 * sparse + 37 * moe + 4 * bytes(7552, hidden) +
+                        bytes(cfg.vocab_slice(0).size, hidden) + bytes(hidden, hidden);
+  check(packed.device_bytes() == original.device_bytes() + expected, "TP3 packed projection budget");
+}
+
 void test_stage_bounds() {
+  constexpr auto nano = Config::nano_config(4);
+  constexpr auto tp3 = Config::flash_config(3);
+  constexpr size_t scratch = staged_prefill_floats(12288, 4096);
+  check(stage_visible_tokens(tp3, 8192, 4096, scratch) == 12288, "TP3 staging boundary");
+  check(!stage_visible_tokens(tp3, 8193, 4096, scratch + 256), "TP3 dispersed cache fallback");
+  check(!stage_visible_tokens(tp3, 8192, 4096, scratch - 1), "TP3 short staging buffer");
+  check(!stage_visible_tokens(flash, 0, 4096, scratch), "TP4 keeps direct FP8 attention");
   constexpr int rows = 512, visible = 65536;
   constexpr size_t space = staged_prefill_floats(visible, rows);
-  check(stage_visible_tokens(visible - rows, rows, space) == visible, "64K prefill staging boundary");
-  check(!stage_visible_tokens(visible - rows, rows, space - 1), "insufficient split-attention storage");
-  check(!stage_visible_tokens(visible - rows + 1, rows, space + 256), "prefix outside staging budget");
-  check(!stage_visible_tokens(128 * 127 + 1, 128, space), "excess prefill conversion per query");
-  check(!stage_visible_tokens(-1, 128, space), "inactive prefill");
+  check(stage_visible_tokens(nano, visible - rows, rows, space) == visible, "64K prefill staging boundary");
+  check(!stage_visible_tokens(nano, visible - rows, rows, space - 1), "insufficient split-attention storage");
+  check(!stage_visible_tokens(nano, visible - rows + 1, rows, space + 256), "prefix outside staging budget");
+  check(!stage_visible_tokens(nano, 128 * 127 + 1, 128, space), "excess prefill conversion per query");
+  check(!stage_visible_tokens(nano, -1, 128, space), "inactive prefill");
   constexpr size_t full = staged_prefill_floats(131072, 4096);
-  check(stage_visible_tokens(131072 - 4096, 4096, full) == 131072, "128K prefill staging boundary");
-  check(!stage_visible_tokens(131073 - 4096, 4096, full + 256), "prefix exceeds 128K");
+  check(stage_visible_tokens(nano, 131072 - 4096, 4096, full) == 131072, "128K prefill staging boundary");
+  check(!stage_visible_tokens(nano, 131073 - 4096, 4096, full + 256), "prefix exceeds 128K");
   const int32_t lengths[] = {4, 128, 240, 17, 512};
   const int64_t positions[] = {41, topk - 1, 0, 0, visible};
   const RowRun run{.T = 901, .span_pos0 = positions, .span_lens = lengths, .num_spans = 5, .decode_spans = 1};
   const int expected[] = {0, topk - 1 + 128, 240, 0, 0};
-  int i = 0, offset = 0;
-  attention_groups(run, space, [&](int first, int count, bool warp, int staged) {
-    check(i < 5 && first == offset && count == lengths[i], "staged attention span boundaries");
-    check(warp == (count >= 128) && staged == expected[i], "mixed prefill staged prefix");
-    offset += count;
-    ++i;
-  });
-  check(i == 5 && offset == run.T, "missing staged span");
-  attention_groups(RowRun{.T = rows, .decode = true}, space, [](int, int, bool warp, int staged) {
-    check(!warp && !staged, "decode must skip prefill staging");
-  });
+  for (const auto& cfg : {nano, tp3}) {
+    int i = 0, offset = 0;
+    attention_groups(cfg, run, space, [&](int first, int count, bool warp, int staged) {
+      check(i < 5 && first == offset && count == lengths[i], "staged attention span boundaries");
+      check(warp == (count >= 128) && staged == expected[i], "mixed prefill staged prefix");
+      offset += count;
+      ++i;
+    });
+    check(i == 5 && offset == run.T, "missing staged span");
+    attention_groups(cfg, RowRun{.T = rows, .decode = true}, space, [](int, int, bool warp, int staged) {
+      check(!warp && !staged, "decode must skip prefill staging");
+    });
+  }
 }
 
 void test_staged_attention(int local_heads) {
@@ -882,6 +915,7 @@ int main() try {
   for (const int world : {1, 2, 4}) test_draft_selection(Config::nano_config(world));
   test_projection_groups();
   test_attention_groups();
+  test_tp3_companions();
   test_stage_bounds();
   for (int local : {4, 8, 11, 16}) {
     test_attention(local);

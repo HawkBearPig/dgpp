@@ -54,6 +54,27 @@ void check_target(Model& model, const char* dump) {
   model.session_close(2);
 }
 
+// Reproduce the stream-ordered fabric contract without relying on timing.
+// A device sync can complete while the host still sees a pending fold.
+void check_draft_settle(Model& model) {
+  struct PendingFold final : dgpp::BoundaryReducer {
+    bool pending = false;
+    bool stream_ordered() const override { return true; }
+    void reduce(uint16_t*, int, int) override { pending = true; }
+    void settle() override { pending = false; }
+  } boundary;
+  auto* saved = model.set_boundary(&boundary);
+  const auto prompt = model.session_prefill(0, {1, 36, 3745, 69242});
+  const bool prefill_pending = boundary.pending;
+  boundary.pending = false;
+  const auto draft = model.session_draft(0, {pick(prompt)});
+  model.set_boundary(saved);
+  model.session_close(0);
+  check(!prefill_pending, "draft cache fill returned before the fusion fold settled");
+  check(!boundary.pending, "eager draft returned before its last fold settled");
+  pick(draft);
+}
+
 void check_sessions(Model& model, int chunk, int cut) {
   const int reserve = cut + chunk + 64;
   std::vector<int64_t> prompt(cut + chunk + 1);
@@ -130,6 +151,7 @@ int main(int argc, char** argv) try {
   dgpp::configure_resident_image_cache(0);
   Model model(path, 0, nullptr, 1024, 4096, 3, 8, true, dgpp::nemo::validate(path, 1));
   check_target(model, argc == 3 ? argv[2] : nullptr);
+  check_draft_settle(model);
   check_sessions(model, 16, 64);
   // The first full span shares a walk with verification. The next
   // stages both the attached prefix and newly appended K/V rows.

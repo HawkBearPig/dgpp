@@ -655,7 +655,8 @@ class PortabilityTest(unittest.TestCase):
                     self.assertIn(cfg["world_size"], (3, 4))
                     self.assertEqual((engine["activations"], engine["kv_dtype"]), ("native", "fp8"))
                     if cfg["world_size"] == 3:
-                        self.assertEqual(engine["bf16_weights"], "checkpoint")
+                        self.assertEqual(engine["bf16_weights"], "bf12+bf16")
+                        self.assertNotIn("bulk_pace_gbps", engine)
                         self.assertEqual(engine["kv_capacity"], 262144)
                         self.assertEqual(engine["mtp_depth"], 3)
                         self.assertEqual(engine["max_concurrency"], 8)

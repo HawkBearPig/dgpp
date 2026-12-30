@@ -595,14 +595,19 @@ checks Tekken prompt formatting.
 
 On CUDA, `nemochonk_kernel_test` exercises both Flash placements, including
 the 14 recurrent heads, 11 sparse heads and unequal draft vocabulary
-widths on three ranks. For Nano it loads a miniature consolidated FFN
-and compares its intermediate activations and outputs with a scalar
-reference for every rank at one, two and four nodes.
+widths on three ranks. It checks the TP3 packed memory budget, mixed
+prefill and decode spans, and the cutoff for staging K/V. Staged attention
+must match direct FP8 reads bit for bit. For Nano the kernel test loads
+a miniature consolidated FFN and compares its intermediate activations
+and outputs with a scalar reference for every rank at one, two and four
+nodes.
 
 With the Nano snapshot available, `nemochonk_nano_test` checks the
 architecture and Tekken prompt format. `nemochonk_nano_forward_test`
 loads the one-node weights and checks prediction, scalar and speculative
 steps, mixed prefill, cancellation, rollback and cross-slot snapshot reuse.
+It also uses a stream-ordered reducer to check that the draft cache fill
+and eager draft both settle their pending folds before a host pick.
 For an independent check of every logit at the first four positions, set
 `snapshot` to the directory containing `params.json` and run the optional
 CPU reference with PyTorch and safetensors installed.

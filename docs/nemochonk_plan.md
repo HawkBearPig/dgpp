@@ -35,10 +35,12 @@ for row staging, prefix ownership, positions and graph capture.
 The [three-Spark template](../deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w3.example.json)
 keeps the checkpoint's BF16 matrices, three-token MTP and Pixtral.
 Eight slots share a 262,144-token pool. The memory plan uses the largest
-weight and vocabulary slices, both on rank zero. It budgets 92.59 GiB of
-device memory, 7.62 GiB of pinned host memory and 1.35 GiB for driver
-page records on GB10. Each rank needs about 87 GiB of local disk for its
-resident images. The three- and four-rank images have separate cache keys.
+weight and vocabulary slices, both on rank zero. With `bf12+bf16`, it
+budgets 99.63 GiB of device memory, 9.46 GiB of pinned host memory and
+1.47 GiB for driver page records on GB10. The `checkpoint` setting uses
+92.59 GiB, 7.62 GiB and 1.35 GiB respectively. Each rank needs about
+87 GiB of local disk for its resident images. The three- and four-rank
+images have separate cache keys.
 
 | Partition | Rank 0 | Rank 1 | Rank 2 | Allocated per rank |
 |---|---:|---:|---:|---:|
@@ -55,6 +57,18 @@ split on the same 32-weight groups. The recurrent state and rollback slots
 use 14 heads on every rank. All ranks keep Flash's 40-layer stride and
 log-decay floor. Split attention uses one block of 11 query heads per
 split during decode.
+
+The packed decode kernels handle complete 256-column steps. The GDP,
+shared and dense output projections have 896, 2,432 and 7,552 input
+columns respectively. Their last step has only 128 columns. The plan
+and loader skip the unused BF12 copies of those matrices together.
+
+For a prefill span of at least 128 queries with up to 12,288 visible
+tokens, the three-rank path expands the FP8 keys and values to BF16
+once in split-attention scratch. Each request uses its own page table.
+The warp kernel then reads the same BF16 values in the same order.
+Beyond the cutoff, dispersed selections can make the expanded cache
+more expensive to read. Those spans retain direct FP8 reads.
 
 The vocabulary slices end on 128-row screen blocks. Both the draft and
 target score exactly the local rows, including the shorter last rank.
@@ -401,7 +415,8 @@ rows and columns without a checkpoint. The CUDA test covers the
 14-head recurrence, 11-head attention, 2,432-channel expert kernels and
 both sizes of draft vocabulary slice.
 
-On 2026-12-30 the three-Spark template served eight concurrent requests
+On 2026-12-30 the three-Spark configuration with checkpoint-only weights
+and 28 Gb/s bulk pacing served eight concurrent requests
 covering both vocabulary boundaries and token 262,143. It also handled
 streaming, sampling, a named tool call and seven new prompts while an
 eighth request decoded. A 262,104-token uncached prompt occupied all

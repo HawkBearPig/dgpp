@@ -74,11 +74,13 @@ constexpr size_t staged_prefill_floats(int visible, int rows) {
   return size_t(visible) * 256 + 1 + rows;
 }
 
-inline int stage_visible_tokens(int64_t pos, int rows, size_t scratch_floats) {
+inline int stage_visible_tokens(const Config& cfg, int64_t pos, int rows, size_t scratch_floats) {
   // A sparse walk over a large BF16 prefix eventually costs more than
   // decoding selected FP8 rows in the warp. Short tails also need enough
   // queries to amortize converting the entire prefix.
-  const int limit = rows >= 4096 ? 131072 : 65536;
+  // On TP3, dispersed reads of the expanded cache lose their advantage
+  // as the prefix outgrows L2. Keep the original TP4 path.
+  const int limit = cfg.nano ? (rows >= 4096 ? 131072 : 65536) : (cfg.ranks == 3 ? 12288 : 0);
   if (pos < 0 || pos > limit - rows) return 0;
   const int visible = int(pos) + rows;
   if (visible > 128 * rows || staged_prefill_floats(visible, rows) > scratch_floats) return 0;
@@ -89,11 +91,11 @@ inline int stage_visible_tokens(int64_t pos, int rows, size_t scratch_floats) {
 // Choose once per request span before coalescing adjacent compatible spans.
 // A staged prefix belongs to a single request and uses its own page table.
 template <class Visit>
-void attention_groups(const RowRun& run, size_t scratch_floats, Visit&& visit) {
+void attention_groups(const Config& cfg, const RowRun& run, size_t scratch_floats, Visit&& visit) {
   constexpr int warp_rows = 128;
   if (!run.num_spans) {
     const bool warp = !run.decode && run.T >= warp_rows;
-    visit(0, run.T, warp, warp ? stage_visible_tokens(run.pos0, run.T, scratch_floats) : 0);
+    visit(0, run.T, warp, warp ? stage_visible_tokens(cfg, run.pos0, run.T, scratch_floats) : 0);
     return;
   }
   int first = 0, rows = 0;
@@ -102,7 +104,7 @@ void attention_groups(const RowRun& run, size_t scratch_floats, Visit&& visit) {
     const int count = run.span_lens[i];
     const bool next = i >= run.decode_spans && count >= warp_rows;
     const int visible = next && scratch_floats && !run.decode
-        ? stage_visible_tokens(run.span_pos0[i], count, scratch_floats) : 0;
+        ? stage_visible_tokens(cfg, run.span_pos0[i], count, scratch_floats) : 0;
     if (rows && (visible || warp != next)) {
       visit(first, rows, warp, 0);
       first += rows;

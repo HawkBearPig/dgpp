@@ -47,6 +47,10 @@ void dense_matrices(const Layout& l, const Config& cfg, const Fn& fn) {
   for (const auto& b : l.tensors) {
     if (b.mxfp8 || b.dtype != DType::BF16 || b.cols < 64 || b.name == "tok_embeddings.weight") continue;
     const int n = b.local_rows(), k = b.local_cols();
+    // The TP3 output projections with K = 896, 2432 or 7552 end
+    // halfway through a 256-column step. Both packed MMA forms decline
+    // them, so omit their unused copies from the plan and the upload.
+    if (cfg.ranks == 3 && k % 256 != 0) continue;
     // Decode folds the two adjacent GDP coefficient matrices into
     // the gate. The same extent sizes the plan and the packed copy.
     if (n >= 128) fn(b.name, b.name == "attention.wo_gate.weight" ? cfg.heads * 68 : n, k);
@@ -597,7 +601,7 @@ void sparse(const Weights& r, const Work& w, Batch b, const SparseCache& p, IGem
   } else {
     causal_list(b, w.selected, w.counts, s);
   }
-  attention_groups(run, w.cfg.nano ? w.c_floats : 0, [&](int first, int rows, bool warp, int visible) {
+  attention_groups(w.cfg, run, w.c_floats, [&](int first, int rows, bool warp, int visible) {
     const int width = sparse_heads * 256;
     const auto* q = w.q + first * width;
     const auto* k = reinterpret_cast<const B*>(p.k);
@@ -970,7 +974,12 @@ void Model::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, int 
   const bool compact = capture && decode && !decode_tail_mirrors_ && head_rows == n && groups < n && n % groups == 0;
   sparse(r, w, b, pool_.view(cfg_.sparse_layers), impl_->gemm, matmul, decode || first_pos + n > nemo::topk,
          !head_rows, RowRun{.T = n, .pos0 = first_pos, .decode = decode}, s, compact ? groups : 0);
-  if (!head_rows) return;
+  // A host pick can follow the cache fill immediately. Synchronizing the
+  // CUDA stream alone does not retire the fusion fold on the bus worker.
+  if (!head_rows) {
+    if (!capture && boundary_) boundary_->settle();
+    return;
+  }
   const int stride = compact ? n / groups : 1;
   B* residual = w.shortcut;
   B* normalized = w.residual;
@@ -1001,6 +1010,7 @@ void Model::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, int 
     impl_->gemm.matmul(source, globals["output.weight"], logits, head_rows, lm_vocab_count_, hidden,
                        DType::BF16, GemmOut::F32, hidden, w.gemm, gemm_bytes, s);
   if (capture) impl_->reads.join(s);
+  else if (boundary_) boundary_->settle();
   if (compact) scatter_draft_outputs(d_step_pos_, normalized, logits, w.residual, logits_, groups, stride, s, hidden, lm_vocab_count_);
   if (decode && (!capture || decode_tail_mirrors_) && head_rows <= max_decode_rows_)
     DGPP_CUDA_OK(cudaMemcpyAsync(h_tail_logits_, logits_, size_t(head_rows) * lm_vocab_count_ * sizeof(float),
