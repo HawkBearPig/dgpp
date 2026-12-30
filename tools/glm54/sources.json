@@ -1,0 +1,57 @@
+{
+    "tool": {
+        "repo": "nvidia/Nemotron-SFT-Agentic-v2",
+        "rev": "7c804833427f633ccd53b582dbf02525fd680f78",
+        "file": "data/tool_calling.jsonl"
+    },
+    "service": {
+        "repo": "nvidia/Nemotron-SFT-Agentic-v2",
+        "rev": "7c804833427f633ccd53b582dbf02525fd680f78",
+        "file": "data/interactive_agent.jsonl"
+    },
+    "search": {
+        "repo": "nvidia/Nemotron-SFT-Agentic-v2",
+        "rev": "7c804833427f633ccd53b582dbf02525fd680f78",
+        "file": "data/search.jsonl"
+    },
+    "swe": {
+        "repo": "nvidia/Nemotron-SFT-SWE-v2",
+        "rev": "08eb2b01dfd2960907268b46934828ab4137b4be",
+        "file": "data/swe.jsonl"
+    },
+    "python": {
+        "repo": "nvidia/Nemotron-SFT-Competitive-Programming-v2",
+        "rev": "ac78e380564369023cecdbdee77d54bdeb561f70",
+        "file": "data/competitive_programming_python_00.jsonl"
+    },
+    "math": {
+        "repo": "nvidia/Nemotron-SFT-Math-v3",
+        "rev": "ff4439c1073c87e006ab7ee5f1e5e28c4790dab3",
+        "file": "data/train.jsonl"
+    },
+    "science": {
+        "repo": "nvidia/Nemotron-SFT-Science-v2",
+        "rev": "4fc66ae8ebca85ae373c2cea343afa7108085e18",
+        "file": "rqa.jsonl"
+    },
+    "chat": {
+        "repo": "nvidia/Nemotron-SFT-Instruction-Following-Chat-v3",
+        "rev": "e75cb65e447778d136d0a64ecc08f33b200e5b4c",
+        "file": "data/chat.jsonl"
+    },
+    "instruction": {
+        "repo": "nvidia/Nemotron-SFT-Instruction-Following-Chat-v3",
+        "rev": "e75cb65e447778d136d0a64ecc08f33b200e5b4c",
+        "file": "data/instruction_following.jsonl"
+    },
+    "agentless": {
+        "repo": "nvidia/Nemotron-SFT-SWE-v2",
+        "rev": "08eb2b01dfd2960907268b46934828ab4137b4be",
+        "file": "data/agentless.jsonl"
+    },
+    "cpp": {
+        "repo": "nvidia/Nemotron-SFT-Competitive-Programming-v2",
+        "rev": "ac78e380564369023cecdbdee77d54bdeb561f70",
+        "file": "data/competitive_programming_cpp_00.jsonl"
+    }
+}
