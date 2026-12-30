@@ -513,6 +513,19 @@ including OpenCode, compact their conversation after a 413. The
 apply separately, after tokenization. There is no fixed conversion between
 serialized bytes and model tokens.
 
+### HTTP connection reuse
+
+The server keeps an HTTP/1.1 connection open between requests. When a
+request's `Connection` field lists the `close` option, as in `Connection: close`
+or `Connection: TE, close`, the server sends the complete reply, which carries
+`Connection: close`, and then closes the socket. One-shot replies and streams
+behave the same: a stream closes after its terminal chunk has been sent. The
+whole request, including its body, is read before the reply starts.
+
+A request sent behind a closing one on the same connection is discarded without
+being parsed or counted. A client that sends `Connection: close` should open a
+new connection for its next request.
+
 ### GLM-5.3-Flash image requests
 
 GLM-5.3-Flash checkpoints with compatible vision tensors enable image inputs

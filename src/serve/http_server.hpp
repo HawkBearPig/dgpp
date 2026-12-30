@@ -16,10 +16,12 @@
 //     — the service maps that onto scheduler cancellation.
 //
 // SUPPORTED (deliberately small, refused loudly everywhere else):
-// HTTP/1.1 keep-alive; request bodies by Content-Length only (chunked
-// REQUEST bodies → 501; curl and every OpenAI client send lengths); SSE
-// responses via chunked transfer encoding. Limits: 16 KiB of headers,
-// a configurable body cap (default 256 MiB) and connection cap — beyond them,
+// HTTP/1.1 keep-alive, which ends after a request whose Connection field
+// lists the `close` option (the reply is sent, then the socket closes);
+// request bodies by Content-Length only (chunked REQUEST bodies → 501; curl
+// and every OpenAI client send lengths); SSE responses via chunked transfer
+// encoding. Limits: 16 KiB of headers, a configurable body cap (default
+// 256 MiB) and connection cap — beyond them,
 // 431/413/503 with the connection closed. Malformed input → 400 close.
 // Fuzzing hardening is M9; the parser is defensive anyway (it runs in
 // the same process as the engine).
@@ -59,7 +61,8 @@ class HttpResponseWriter {
  public:
   HttpResponseWriter() = default;  // detached; the server attaches per-conn
 
-  // One-shot response. The connection stays open when keep-alive is on.
+  // One-shot response. The connection stays open when keep-alive is on and
+  // closes once this reply has been sent when it is not.
   void respond(int status, std::string_view content_type, std::string body);
 
   // --- SSE streaming ---------------------------------------------------
@@ -76,8 +79,8 @@ class HttpResponseWriter {
   // A non-positive interval disables pings; pending output suppresses them.
   bool stream_idle(int interval_s) const;
   void ping_if_idle(int interval_s);
-  // Ends the stream (the terminal chunk) and keeps the connection open
-  // under keep-alive.
+  // Ends the stream (the terminal chunk). The connection stays open under
+  // keep-alive and closes once the terminal chunk has been sent otherwise.
   void end_stream();
 
   // Stable correlation for on_disconnect: the handler sets this when it
