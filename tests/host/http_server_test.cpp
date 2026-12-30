@@ -401,6 +401,69 @@ DGPP_TEST(http_connectionClose_waitsForFragmentedBodyAndDrainsLargeReply) {
           "the complete echo precedes EOF under backpressure");
 }
 
+DGPP_TEST(http_connectionClose_deferredReply_notifiesDisconnectOnceAfterTheReply) {
+  // GIVEN a handler that, like the generation service, keeps the writer after
+  // handle() returns and answers later from idle() under a disconnect tag:
+  struct DeferredHandler : HttpHandler {
+    std::atomic<int> requests{0};
+    std::atomic<int> disconnects{0};
+    std::atomic<uint64_t> last_tag{0};
+    HttpResponseWriter* pending = nullptr;  // epoll thread only
+    std::string body;
+    bool responded = false;
+    bool noticed_after_reply = false;
+
+    void handle(const HttpRequest& req, HttpResponseWriter& w) override {
+      ++requests;
+      body = req.body;
+      pending = &w;
+      w.set_stream_tag(7);
+    }
+    void idle() override {
+      if (pending == nullptr) return;
+      responded = true;
+      pending->respond(200, "text/plain", std::move(body));
+      // The server may close the connection once this pass flushes the reply.
+      pending = nullptr;
+    }
+    void on_disconnect(uint64_t tag) override {
+      ++disconnects;
+      last_tag = tag;
+      noticed_after_reply = responded;
+      pending = nullptr;
+    }
+  } handler;
+  HttpServer server(0, &handler, 1);
+  Client client(server.port());
+  // WHEN the client asks to close, then pipelines one more request anyway:
+  client.send_all(std::string("POST /deferred HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n"
+                             "Connection: close\r\n\r\nhello") +
+                  kGetHello);
+  std::thread loop([&] { server.serve(); });
+  struct Join {
+    HttpServer& server;
+    std::thread& loop;
+    ~Join() {
+      server.stop();
+      loop.join();
+    }
+  } join{server, loop};
+  const std::string reply = client.read_available(1000);
+
+  // THEN the deferred reply arrives whole before EOF, the server's own close
+  // notifies the handler exactly once and only after the reply was written,
+  // and the pipelined request behind it is never dispatched.
+  require(reply == "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n"
+                   "Connection: close\r\n\r\nhello" &&
+              client.closed(),
+          "the deferred reply precedes EOF: " + reply);
+  require(handler.requests == 1, "a request after the closing one is not read");
+  require(handler.disconnects == 1 && handler.last_tag == 7,
+          "the server's close notifies the tagged handler exactly once");
+  require(handler.noticed_after_reply && handler.pending == nullptr,
+          "the notice follows the reply and releases the writer");
+}
+
 DGPP_TEST(http_postBody_contentLengthDeliveredVerbatim) {
   // GIVEN a running server,
   ServerHandle sh;

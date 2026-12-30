@@ -592,6 +592,9 @@ bool HttpServer::process_requests(Conn& c) {
     if (c.in.size() < head_len + content_length) return true;  // need more
 
     req.body.assign(c.in, head_len, content_length);
+    // The policy is committed only with a complete request: on_readable stops
+    // buffering input once keep-alive is off, so deciding at header time
+    // would leave a fragmented body forever short of its final bytes.
     c.keep_alive = !close_requested;
     if (c.keep_alive)
       c.in.erase(0, head_len + content_length);
