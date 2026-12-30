@@ -8,7 +8,7 @@ is the Mistral Large 5 implementation in Mistral’s vLLM fork.
 
 The index records 258,257,436,246 payload bytes in 13 shards. The 240.5 GiB
 image already includes packed routed experts. Keep the original codes and
-one E8M0 scale per 32 weights. Four GB10 ranks leave room for the model,
+one E8M0 scale per 32 weights. Three or four GB10 ranks leave room for the model,
 recurrent state, a paged attention cache, and the engine. Two ranks would
 start at 120.3 GiB each before any replicated tensors or workspaces.
 
@@ -26,11 +26,45 @@ The 92 positions in `hybrid_layer_pattern` are individual sublayers.
 An E uses the preceding attention position's shortcut weights. Keep the
 shortcut input alive across that attention update. The normal FFN read
 and shortcut read have independent weights. Partition GDP heads, sparse
-queries, FFN intermediate channels and output vocabulary over four ranks.
+queries, FFN intermediate channels and output vocabulary across ranks.
 Keep single-head K/V and the indexer on each rank. Use the session engine
 for row staging, prefix ownership, positions and graph capture.
 
-## Implementation
+## Three-rank placement
+
+The [three-Spark template](../deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w3.example.json)
+keeps the checkpoint's BF16 matrices, three-token MTP and Pixtral.
+Eight slots share a 262,144-token pool. The memory plan uses the largest
+weight and vocabulary slices, both on rank zero. It budgets 92.59 GiB of
+device memory, 7.62 GiB of pinned host memory and 1.35 GiB for driver
+page records on GB10. Each rank needs about 87 GiB of local disk for its
+resident images. The three- and four-rank images have separate cache keys.
+
+| Partition | Rank 0 | Rank 1 | Rank 2 | Allocated per rank |
+|---|---:|---:|---:|---:|
+| Recurrent heads | 14 | 14 | 12 | 14 |
+| Sparse query heads | 11 | 11 | 10 | 11 |
+| Routed and shared intermediate channels | 2,432 | 2,432 | 2,304 | 2,432 |
+| Dense intermediate channels | 7,552 | 7,552 | 7,424 | 7,552 |
+| Output vocabulary rows | 87,424 | 87,424 | 87,296 | As listed |
+| Draft fusion input columns | 5,632 | 2,816 | 2,816 | As listed |
+
+The loader validates the original shapes and zero-fills the last rank's
+unused heads and channels in both projections. Packed codes and scales
+split on the same 32-weight groups. The recurrent state and rollback slots
+use 14 heads on every rank. All ranks keep Flash's 40-layer stride and
+log-decay floor. Split attention uses one block of 11 query heads per
+split during decode.
+
+The vocabulary slices end on 128-row screen blocks. Both the draft and
+target score exactly the local rows, including the shorter last rank.
+The draft fusion multiplies the normalized embedding on rank zero and
+half of the normalized previous hidden state on each peer. An all-reduce
+combines the three products. For the shortcut MoE each rank computes
+the small router and latent projections locally. Only the four-rank
+path uses the quarter gathers described below.
+
+## Four-rank placement
 
 Each rank owns ten recurrent heads, eight sparse query heads, one quarter
 of each expert's intermediate width and one quarter of the output
@@ -241,7 +275,7 @@ covers the cost and correctness checks for branching beyond one chain.
 ## Draft vocabulary search
 
 With `engine.draft_head` set to `screen`, each rank builds an auxiliary
-2-bit index of its 65,536 vocabulary rows. A fixed sign pattern and a
+2-bit index of its local vocabulary rows. A fixed sign pattern and a
 128-element Walsh-Hadamard transform rotate each weight row at load
 time. At runtime the same rotation uses FP32 arithmetic and stores the
 result in BF16 in the draft FFN's input buffer. Eight warps each score
@@ -302,10 +336,9 @@ each prefill span and keep the decoder prefix local.
 ### Attention and state
 
 Decode uses split attention. A prefill span of at least 128 rows uses
-a warp per query to share K/V reads among its eight local heads. Select
-this path for each
-request before coalescing neighbors so the batch's total length cannot
-change the softmax reduction order for a short prompt. Keep projection
+a warp per query to share K/V reads among its local heads. Select this
+path per request before coalescing neighbors so the batch's total length
+cannot change the softmax reduction order for a short prompt. Keep projection
 groups of 32 rows or fewer separate as well. Their tensor-core dispatch
 threshold stays fixed when the draft depth changes.
 
@@ -361,6 +394,31 @@ Use `read_fraction` to compare the estimated read time with the mean
 graph span. Hardware counters are needed to measure DRAM utilization.
 
 ## Validation
+
+`nemochonk_layout_test` checks the Flash weight census, coverage of
+every split tensor across three ranks, and bytewise copies of padded
+rows and columns without a checkpoint. The CUDA test covers the
+14-head recurrence, 11-head attention, 2,432-channel expert kernels and
+both sizes of draft vocabulary slice.
+
+On 2026-12-30 the three-Spark template served eight concurrent requests
+covering both vocabulary boundaries and token 262,143. It also handled
+streaming, sampling, a named tool call and seven new prompts while an
+eighth request decoded. A 262,104-token uncached prompt occupied all
+4,096 blocks with its output reservation. The completion recalled the
+word at the start of the prompt and generated 20 tokens.
+
+After restarting from the resident images with `--no-mtp`, the four
+96-token greedy replies from `scripts/serve_greedy_transcript.py` matched
+the MTP run exactly. All three ranks ran the same binary with zero swap.
+The operation streams matched across ranks in each run.
+
+The standard `vision_api_check.py` failed on a single 112 × 112 color
+swatch at each world size. The [model card](model_cards/NemoChonk-Flash-422B-A24B-Preview.md#requests)
+records the answers. With 224 × 224 swatches and the 4,096-token chunk
+checks used for Nano, both Flash deployments passed single and paired
+images, streaming, multiple choices, concurrent requests and images
+straddling a chunk boundary.
 
 The prompt fixtures use mistral-common 2.0.0rc1 with the revision above.
 Run the `nemochonk_test` and `nemochonk_kernel_test` CTest cases for

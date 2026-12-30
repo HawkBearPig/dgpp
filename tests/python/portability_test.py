@@ -651,6 +651,14 @@ class PortabilityTest(unittest.TestCase):
             with self.subTest(path=path.name):
                 cfg = json.loads(path.read_text())
                 engine = cfg["engine"]
+                if cfg["model"] == "mistralai/NemoChonk-Flash-422B-A24B-Preview":
+                    self.assertIn(cfg["world_size"], (3, 4))
+                    self.assertEqual((engine["activations"], engine["kv_dtype"]), ("native", "fp8"))
+                    if cfg["world_size"] == 3:
+                        self.assertEqual(engine["bf16_weights"], "checkpoint")
+                        self.assertEqual(engine["kv_capacity"], 262144)
+                        self.assertEqual(engine["mtp_depth"], 3)
+                        self.assertEqual(engine["max_concurrency"], 8)
                 if cfg["model"] in ("tencent/Hy4.1-flash", "RadixArk/Hy4.1-flash-NVFP4"):
                     if cfg["model"] == "tencent/Hy4.1-flash":
                         self.assertEqual(cfg["world_size"], 4)
@@ -712,6 +720,7 @@ class PortabilityTest(unittest.TestCase):
                 self.assertEqual(len(resolved["nodes"]), cfg["world_size"])
                 self.assertEqual(resolved["engine"], engine)
         self.assertIn("cluster_ling-3.3-flash_nvfp4_w4_dspark", seen)
+        self.assertIn("cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w3", seen)
 
     def cluster(self):
         module = runpy.run_path(str(ROOT / "scripts/dgpp-cluster"))

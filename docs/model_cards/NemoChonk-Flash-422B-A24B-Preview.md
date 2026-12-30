@@ -1,33 +1,38 @@
-# NemoChonk Flash Preview on four GB10 nodes
+# NemoChonk Flash Preview on three or four GB10 nodes
 
-The [four-rank template](../../deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json)
-serves text and images from [Mistral's consolidated checkpoint](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview).
-It reads the 13 shards, `tekken.json` and `params.json` directly. Use a
-local NVMe resident cache on each node. The target, Pixtral encoder
-and draft have independent caches so a plain launch can reuse the target
-and encoder.
+Both templates serve text, tools and images from [Mistral's consolidated checkpoint](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview).
+Each Spark reads the 13 shards, `tekken.json` and `params.json` directly.
+The checkpoint contains 240.52 GiB of weights. Allow additional space on
+local NVMe for each deployment's resident cache. A launch with `--no-mtp`
+can reuse the target and Pixtral images for the same world size.
+
+| Template | Target per rank | MTP per rank | Pixtral per rank | Resident cache per rank | FP8 pool shared by eight slots |
+|---|---:|---:|---:|---:|---:|
+| [Three Sparks](../../deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w3.example.json) | 81.46 GiB | 2.09–2.12 GiB | 3.16 GiB | 87 GiB | 262,144 tokens |
+| [Four Sparks](../../deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json) | 61.06 GiB | 1.56 GiB | 3.16 GiB | 66 GiB | 1,048,576 tokens |
+
+To launch on three Sparks, run the commands below. For four Sparks,
+replace `w3` with `w4` in the filename.
 
 ```sh
-cfg=deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json
+cfg=deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w3.example.json
 scripts/dgpp-cluster doctor --config "$cfg"
 scripts/dgpp-cluster up --config "$cfg"
 ```
 
-The checkpoint takes 240.5 GiB across the cluster. Replication and
-partitioning give each rank 61.06 GiB of target weights and 1.56 GiB for
-the optional draft, plus 3.16 GiB for Pixtral. Allow 66 GiB per rank on
-local disk. The 1,048,576-token pool is shared by eight slots.
 Each cached token occupies 528 bytes of K/V and 132 bytes of index data
 per sparse layer, with 12 target layers and one additional draft layer.
-The 40 recurrent layers also keep fixed-size state per active slot and
+With MTP enabled the pools cost 2.09 GiB per rank on three Sparks and
+8.38 GiB on four. The default output limits are 32,768 and 131,072 tokens
+respectively. The 40 recurrent layers keep fixed-size state per active slot and
 verification row. Budget separately for prefix snapshots, workspaces,
 graph storage and staging. Check the memory plan on the intended nodes.
 
-The four-rank template sets `engine.bulk_pace_gbps` to 28 Gb/s per queue pair
+Both templates set `engine.bulk_pace_gbps` to 28 Gb/s per queue pair
 for prefill on the two-rail GB10 cluster. On a different fabric, omit
 the override to derive the rate from the port speed and topology.
-The initial prefill budget is 1,024 tokens. With no active decode the
-template allows chunks of 4,096 tokens. Set `engine.prefill_chunk_tokens`
+The initial prefill budget is 1,024 tokens. With no active decode both
+templates allow chunks of 4,096 tokens. Set `engine.prefill_chunk_tokens`
 and `engine.prefill_idle_floor_tokens` together to use a smaller chunk.
 The supported sizes are 1,024, 2,048, 3,072 and 4,096.
 
@@ -43,16 +48,17 @@ for each half of each key and value. BF16 attention products use the
 expanded values, with FP32 softmax and accumulation. The output projection
 produces FP32 logits. No additional quantization is required.
 
-The template keeps the original BF16 matrices for prefill and enables
-`bf12+bf16` for decode. This is a second, lossless representation. Each
-row stores its sign and mantissa bits, an exponent window, and any
-outliers needed to recover the original BF16 bits. The routed experts
-stay in MXFP4. The draft uses the same FP8 cache as the target, following
-the reference server's global cache setting.
+The three-rank template uses `engine.bf16_weights=checkpoint` for both
+prefill and decode. The four-rank template keeps the original BF16
+matrices for prefill and enables `bf12+bf16` for decode. This is a
+second, lossless representation. Each row stores its sign and mantissa
+bits, an exponent window, and any outliers needed to recover the original
+BF16 bits. The routed experts stay in MXFP4. The draft uses the same FP8
+cache as the target, following the reference server's global cache setting.
 
 ## Speculative decoding
 
-The template proposes up to three tokens in sequence. The first uses
+Both templates propose up to three tokens in sequence. The first uses
 the target's normalized hidden state and the next token's embedding.
 Each later proposal uses the preceding draft's normalized hidden state.
 The target checks the proposals in one pass. With greedy sampling the
@@ -64,7 +70,7 @@ for each request. It uses the draft probabilities, recent throughput and
 remaining token budgets. Weak prefixes can also shorten the next chain
 to two proposals. A stronger prefix can restore the third.
 
-For sampled requests, the template sets `engine.mtp_draft` to `sampled`
+For sampled requests, both templates set `engine.mtp_draft` to `sampled`
 and `engine.mtp_draft_temperature` to `0.85`. The draft draws at 85% of
 the request temperature. The target uses the requested temperature and
 the verifier corrects for the difference between the two distributions.
@@ -74,7 +80,7 @@ can benefit from setting the multiplier to `1.0`.
 With `engine.mtp_verify` set to `block`, the verifier decides the accepted
 prefix jointly. Set it to `token` for sequential probability ratio tests.
 
-The template enables `engine.mtp_schedule_drawn`. The scheduler uses
+Both templates enable `engine.mtp_schedule_drawn`. The scheduler uses
 acceptance counts from the request's completed passes to choose how many
 sampled proposals to verify. Using the current draw's probability to
 decide whether to check it would bias the result. Set the option to
@@ -84,11 +90,11 @@ To use a fixed depth, set `engine.mtp_schedule` and
 `engine.mtp_schedule_per_request` to `false` and choose the depth with
 `engine.mtp_depth`.
 
-The template sets `engine.draft_head` to `screen`. Each rank builds a
-2-bit search index of its output weights at load time, adding about
-0.09 GiB per rank. The search uses BF16 activations and FP32 accumulation.
+Both templates set `engine.draft_head` to `screen`. Each rank builds a
+2-bit search index of its output weights at load time. The search uses
+BF16 activations and FP32 accumulation.
 With `engine.draft_head_blocks` set to 16, the draft rescores at most
-2,048 of the rank's 65,536 tokens with the original BF16 weights. Set
+2,048 tokens per rank with the original BF16 weights. Set
 `engine.draft_head` to `exact` for full draft scoring.
 
 The shortlist can change proposals and acceptance. Target verification
@@ -115,6 +121,12 @@ one result for each call in the order the calls appeared. A user message
 can interleave text with inline PNG, JPEG or WebP images. Follow the
 [image API](../vision.md) for the data URI format. Pixtral supports up to
 3,025 visual tokens per image plus one delimiter per row.
+
+Small color swatches can give unreliable answers. For a single 112 × 112
+image, the three-rank deployment reported a blue square as white and the
+four-rank deployment reported a red square as white. Both identified
+the two colors in order when shown together, and both identified red,
+green and blue individually at 224 × 224.
 
 For how the projections, residuals and reductions fit together, see the
 [implementation notes](https://github.com/HawkBearPig/dgpp/blob/3a83eef83a0f864a5964c8e30afaa26c7e334944/docs/nemochonk_plan.md).
@@ -214,9 +226,10 @@ idle chunks and exact draft vocabulary scoring.
 ### Reproduction
 
 From the source checkout at the measured revision, build the release
-preset and use the four-rank `cfg` from the launch example above.
+preset and run the four-rank template.
 
 ```sh
+cfg=deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json
 CUDA_DEVICE_MAX_CONNECTIONS=32 python3 scripts/serve_campaign.py run \
   --config "$cfg" --phases serving,prefill \
   --probe-tag cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4-2026-12-18T23:58:54 \

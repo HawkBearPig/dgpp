@@ -54,7 +54,7 @@ rank and give the reason for each rejected or untested world.
 Two examples show why dividing the download by the node count can mislead.
 [NemoChonk](nemochonk_plan.md#checkpoint-census-and-placement) has 240.5 GiB
 of payload. Even a perfect two-way split consumes 120.3 GiB per node before
-replication and runtime allocations. It ships on four. Conversely,
+replication and runtime allocations. It ships on three and four nodes. Conversely,
 [DeepSeek 1214](model_cards/DeepSeek-V4.1-Flash-1214.md#prepare-the-checkpoint)
 has about 475 GiB on disk. It serves text on four nodes with file-backed
 Engram tables and omits the vision tower. Include the live page cache

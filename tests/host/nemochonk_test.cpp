@@ -7,8 +7,10 @@
 #include <fstream>
 #include <stdexcept>
 
+#include "../common/temp_dir.hpp"
 #include "loaders/architecture.hpp"
 #include "loaders/hf_cache.hpp"
+#include "loaders/safetensors.hpp"
 #include "models/nemochonk/attention.hpp"
 #include "models/nemochonk/forward.hpp"
 #include "models/nemochonk/loader.hpp"
@@ -99,6 +101,77 @@ void check_nano_layout() {
     check(tensors == 60861, "incomplete Nano binding table");
   }
   check_mxfp8();
+}
+
+void check_flash_layout() {
+  using namespace dgpp::nemo;
+  constexpr auto cfg = Config::flash_config(3);
+  // Independently sized from the 13 shard headers with 16-byte alignment.
+  constexpr size_t target[] = {87466576272ull, 87466576272ull, 87465134480ull};
+  constexpr size_t draft[] = {2273094144ull, 2241374720ull, 2241374720ull};
+  for (int r = 0; r < 3; ++r) {
+    check(resident_bytes(cfg, r) == target[r] && layout(cfg.draft, cfg, r).bytes == draft[r] &&
+              vision_bytes(cfg) == 3394281472ull, "TP3 weight placement");
+    const auto fusion = cfg.fusion_slice(r);
+    check(fusion.begin / cfg.hidden == (fusion.begin + fusion.size - 1) / cfg.hidden,
+          "TP3 fusion crosses normalization boundary");
+    check(cfg.vocab_slice(r).size % 128 == 0, "partial vocabulary screen block");
+  }
+  // Every tensor must reconstruct exactly, with only a final padded tail.
+  size_t payload = 0;
+  for (int i = 0; i <= cfg.vision_global; ++i) {
+    const Layout parts[] = {layout(i, cfg, 0), layout(i, cfg, 1), layout(i, cfg, 2)};
+    for (size_t j = 0; j < parts[0].tensors.size(); ++j) {
+      const auto& b = parts[0].tensors[j];
+      payload += size_t(b.rows) * std::max(1, b.cols) * dgpp::dtype_size(b.dtype);
+      if (b.placement == Split::Replicate) continue;
+      const int extent = b.placement == Split::Rows ? b.rows : b.cols;
+      int end = 0;
+      for (const auto& l : parts) {
+        const auto& t = l.tensors.at(j);
+        check(t.name == b.name && t.slice.begin == end && end < extent, "noncontiguous Flash slice");
+        end += t.slice.size;
+      }
+      check(end >= extent, "missing Flash tensor tail");
+      if (b.name == "output.weight" || b.name == "mtp_linear.weight")
+        check(end == extent, "unexpected padding in vocabulary or MTP fusion");
+    }
+  }
+  check(payload == 258257436246ull, "Flash checkpoint size changed");
+  check(resident_bytes() == 65560902032ull, "unexpected TP4 placement");
+}
+
+void check_padded_slices() {
+  using namespace dgpp;
+  using namespace dgpp::nemo;
+  // The final rank owns two of its four rows/columns. Give each row a
+  // distinct pattern so an incorrect source pitch cannot pass this test.
+  test::TempDir root("nemochonk-tp3");
+  const auto path = root.path() / "shard.safetensors";
+  const std::string header = R"({"up":{"dtype":"BF16","shape":[10,2],"data_offsets":[0,40]},)"
+                             R"("down":{"dtype":"U8","shape":[4,10],"data_offsets":[40,80]}})";
+  const uint64_t size = header.size();
+  {
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(&size), sizeof(size));
+    out << header;
+    for (int i = 1; i <= 80; ++i) out.put(char(i));
+  }
+  const auto shard = SafetensorsFile::open(path.string());
+  TensorTable tensors;
+  shard->for_each([&](const TensorInfo& t) { tensors.emplace(t.name, &t); });
+  for (int r = 0; r < 3; ++r) {
+    Layout part(3, r);
+    part.add("up", 10, 2, Split::Rows, DType::BF16, false, {4 * r, 4});
+    part.add("down", 4, 10, Split::Columns, DType::U8, false, {4 * r, 4});
+    std::vector<uint8_t> data(part.bytes, 255);
+    part.materialize(tensors, "", data.data());
+    for (int j = 0; j < 16; ++j) {
+      const int row = 4 * r + j / 4, col = 4 * r + j % 4;
+      check(data[j] == (row < 10 ? 1 + 16 * r + j : 0), "padded TP3 rows");
+      check(data[16 + j] == (col < 10 ? 41 + 10 * (j / 4) + col : 0), "padded TP3 columns");
+    }
+  }
 }
 
 void check_index_plan(int world) {
@@ -252,10 +325,13 @@ void check_tools(const dgpp::text::Tokenizer& tok) {
 
 int main(int argc, char** argv) try {
   if (argc == 2 && std::string_view(argv[1]) == "--layout") {
+    check_flash_layout();
+    check_padded_slices();
     check_nano_layout();
     return 0;
   }
   check_index_plan(2);
+  check_index_plan(3);
   check_index_plan(4);
   using Flash = dgpp::nemo::Model;
   static_assert(Flash::graph_node_bound(32, 3) == 240);
@@ -299,8 +375,10 @@ int main(int argc, char** argv) try {
       check(cfg.nano && cfg.ranks == world && cfg.inner * world == 4096, "Nano placement");
     }
   } else {
-    check(!nemo::validate(path, 4).nano, "Flash placement");
-    check(nemo::resident_bytes() == 65560902032ull, "unexpected Flash placement");
+    for (int world : {3, 4}) {
+      const auto cfg = nemo::validate(path, world);
+      check(!cfg.nano && cfg.ranks == world, "Flash placement");
+    }
   }
   bool rejected = false;
   try {

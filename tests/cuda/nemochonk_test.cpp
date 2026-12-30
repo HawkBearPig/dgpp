@@ -52,10 +52,10 @@ B bf(float x) { return float_to_bf16_bits(x); }
 // checked against a scalar forward on the original, unsplit matrices.
 void test_serialized_ffn() {
   constexpr int width = 128, channels = 4 * width, rows = 17;
-  const auto fixture_layout = [](int world) {
+  const auto fixture_layout = [](int world, int rank = 0) {
     auto cfg = Config::nano_config(world);
     cfg.hidden = width;
-    return layout(1, cfg);
+    return layout(1, cfg, rank);
   };
   const auto scale = [](int block) { return std::ldexp(1.f, block % 3 - 9); };
   const auto column = [](int row, int k) { return (row * 37 + 5) % k; };
@@ -136,7 +136,7 @@ void test_serialized_ffn() {
       throw std::runtime_error("missing serialized projection");
     };
     for (int rank = 0; rank < world; ++rank) {
-      l.materialize(tensors, "layers.1.", rank, image);
+      fixture_layout(world, rank).materialize(tensors, "layers.1.", image);
       for (int n : {1, rows}) {
         mx.ffn(x, projection("ffn.ffn.w1.weight"), projection("ffn.ffn.w2.weight"), mid, out,
                n, width, local, nullptr);
@@ -380,7 +380,7 @@ void test_transition(int rows, int hidden) {
 
 template <int heads>
 void test_gdp() {
-  constexpr auto cfg = heads == flash.heads ? flash : Config::nano_config(24 / heads);
+  constexpr auto cfg = heads == 14 ? Config::flash_config(3) : heads == flash.heads ? flash : Config::nano_config(24 / heads);
   using GdpState = GdpStateOf<heads>;
   struct State {
     GdpState layer[cfg.recurrent_layers];
@@ -644,9 +644,9 @@ void test_draft_input() {
   check(!std::memcmp(scales, ref_scales, size / 32), "MTP input scale layout");
 }
 
-void test_draft_selection(const Config& cfg) {
+void test_draft_selection(const Config& cfg, int rank = 0) {
   constexpr int requests = 5, stride = 4;
-  const int hidden = cfg.hidden, width = vocab / cfg.ranks, heads = cfg.index_heads, query_dim = heads * 128;
+  const int hidden = cfg.hidden, width = cfg.vocab_slice(rank).size, heads = cfg.index_heads, query_dim = heads * 128;
   constexpr int accepted[requests] = {4, 1, 0, 3, 2};
   const int cols = hidden, rows = requests * stride;
   Buffer<int64_t> pos(rows), chosen(requests);
@@ -666,7 +666,7 @@ void test_draft_selection(const Config& cfg) {
   }
   const Batch b{ids, pos, nullptr, 0, rows, 0};
   gather_draft_inputs(b, states, normalized, chosen_ids, chosen, compact, context, requests, nullptr, hidden);
-  scatter_draft_outputs(pos, compact, logits, hidden_out, out, requests, stride, nullptr, hidden, cfg.ranks);
+  scatter_draft_outputs(pos, compact, logits, hidden_out, out, requests, stride, nullptr, hidden, width);
   // Compare the compact index queries with the full append. Every
   // accepted key must still be written even when its query is skipped.
   constexpr int pages = topk / block + 1;
@@ -834,7 +834,7 @@ void test_attention(int sparse_heads) {
   causal_list(b, selected, counts, nullptr);
   qsa_attn_partial_gather(q, width, reinterpret_cast<B*>(kc.ptr), reinterpret_cast<B*>(vc.ptr),
                           ids, selected, topk, counts, n, splits, sparse_heads, 1, 256, block, table, 1, 1.f / 16.f,
-                          m, l, c, nullptr, 0, std::min(8, sparse_heads), 1, ks, vs, true);
+                          m, l, c, nullptr, 0, gather_heads_per_block(sparse_heads), 1, ks, vs, true);
   dsa_attn_combine(m, l, c, n, splits, sparse_heads, 256, output, nullptr);
   Buffer<float> warp_out(n * width);
   qsa_attn_prefill_warp(q, width, reinterpret_cast<B*>(kc.ptr), reinterpret_cast<B*>(vc.ptr), ids,
@@ -863,10 +863,12 @@ int main() try {
   test_relu2_mxfp8();
   test_wide();
   test_gdp<10>();
+  test_gdp<14>();
   test_gdp<24>();
   test_gdp<12>();
   test_gdp<6>();
   test_experts(latent, inner);
+  test_experts(latent, Config::flash_config(3).inner);
   for (int world : {1, 2, 4}) test_experts(768, 4096 / world);
   test_index_gate();
   test_index_exchange();
@@ -875,11 +877,13 @@ int main() try {
   test_index_selection(96, 1025, true);
   test_draft_input();
   test_draft_selection(flash);
+  test_draft_selection(Config::flash_config(3));
+  test_draft_selection(Config::flash_config(3), 2);
   for (const int world : {1, 2, 4}) test_draft_selection(Config::nano_config(world));
   test_projection_groups();
   test_attention_groups();
   test_stage_bounds();
-  for (int local : {4, 8, 16}) {
+  for (int local : {4, 8, 11, 16}) {
     test_attention(local);
     test_staged_attention(local);
   }

@@ -25,8 +25,7 @@ Config validate(const std::string& checkpoint, int world) {
   const auto doc = minijson::parse_document(json);
   const auto& p = doc.root;
   const bool nano = p.at("dim").as_int() == nano_hidden;
-  const Config cfg = nano ? Config::nano_config(world) : flash;
-  if (world != cfg.ranks) throw std::invalid_argument("NemoChonk Flash requires four ranks");
+  const Config cfg = nano ? Config::nano_config(world) : Config::flash_config(world);
   const auto& m = p.at("moe");
   const auto& g = p.at("gdp");
   const auto& d = p.at("dsa");
@@ -34,7 +33,7 @@ Config validate(const std::string& checkpoint, int world) {
   if (p.at("hybrid_layer_pattern").as_string() != cfg.pattern || p.at("dim").as_int() != cfg.hidden ||
       p.at("vocab_size").as_int() != vocab || p.at("n_layers").as_int() != cfg.layers ||
       p.at("hidden_dim").as_int() != 4 * cfg.hidden || p.at("max_position_embeddings").as_int() != context ||
-      p.at("n_heads").as_int() != cfg.sparse_heads * cfg.ranks || p.at("n_kv_heads").as_int() != 1 ||
+      p.at("n_heads").as_int() != cfg.total_sparse_heads() || p.at("n_kv_heads").as_int() != 1 ||
       p.at("head_dim").as_int() != 256 || p.at("nope").as_string() != "nope" ||
       p.at("norm_eps").as_double() != 1e-5 || p.at("ffn_type").as_string() != "squared_relu" ||
       p.at("squared_relu_tanh_clamp_scale").as_double() != 16 ||
@@ -43,7 +42,7 @@ Config validate(const std::string& checkpoint, int world) {
       r.at("wide_embedding").as_bool(true) || !p.at("unemb_logits_in_fp32").as_bool() ||
       p.at("tied_embeddings").as_bool(true))
     throw std::invalid_argument("NemoChonk: unsupported layout or residuals");
-  if (g.at("n_qk_heads").as_int() != cfg.heads * cfg.ranks || g.at("n_v_heads").as_int() != cfg.heads * cfg.ranks ||
+  if (g.at("n_qk_heads").as_int() != cfg.total_heads() || g.at("n_v_heads").as_int() != cfg.total_heads() ||
       g.at("qk_head_dim").as_int() != 128 || g.at("v_head_dim").as_int() != 64 ||
       g.at("conv_kernel_size").as_int() != 4 || g.at("num_householder").as_int() != 3 ||
       g.at("decay").at("activation").as_string() != "softplus" ||
@@ -55,7 +54,7 @@ Config validate(const std::string& checkpoint, int world) {
       !d.at("fp8_kv_cache").as_bool() || d.at("ssmax_scaling").as_bool() || p.at("ssmax_scaling").as_bool())
     throw std::invalid_argument("NemoChonk: unsupported GDP or sparse MQA");
   if (m.at("num_experts").as_int() != experts || m.at("num_experts_per_tok").as_int() != routes ||
-      m.at("expert_hidden_dim").as_int() != cfg.inner * cfg.ranks || m.at("expert_latent_dim").as_int() != cfg.latent ||
+      m.at("expert_hidden_dim").as_int() != cfg.total_inner() || m.at("expert_latent_dim").as_int() != cfg.latent ||
       m.at("num_shared_experts").as_int() != 1 || !m.at("shortcut_moe_pos1").as_bool() ||
       !m.at("expert_latent_rms_norm").as_bool() || !m.at("use_load_balancing_bias").as_bool() ||
       m.at("router_bias_space").as_string() != (nano ? "score" : "logit") || m.at("routed_scale").as_double() != 3.16 ||
@@ -106,21 +105,33 @@ size_t Binding::bytes() const {
   return size_t(local_rows()) * std::max(1, local_cols()) * (mxfp8 ? 1 : dtype_size(dtype));
 }
 
-void Layout::add(std::string name, int rows, int cols, Split placement, DType dtype, bool mxfp8) {
-  if ((placement == Split::Rows && rows % world) || (placement == Split::Columns && (!cols || cols % world)))
-    throw std::logic_error("NemoChonk: uneven tensor slice");
-  tensors.push_back({std::move(name), dtype, rows, cols, placement, bytes, world, mxfp8});
+void Layout::add(std::string name, int rows, int cols, Split placement, DType dtype, bool mxfp8, Slice slice) {
+  if (placement != Split::Replicate) {
+    const int extent = placement == Split::Rows ? rows : cols;
+    if (!slice.size) {
+      if (extent % world) throw std::logic_error("NemoChonk: uneven tensor slice");
+      slice = {rank * (extent / world), extent / world};
+    }
+    if (slice.size <= 0 || slice.begin < 0 || slice.begin >= extent ||
+        ((mxfp8 || rank != world - 1) && slice.begin + slice.size > extent))
+      throw std::logic_error("NemoChonk: invalid tensor slice");
+  }
+  tensors.push_back({std::move(name), dtype, rows, cols, placement, bytes, slice, mxfp8});
   bytes = (bytes + tensors.back().bytes() + 15) & ~size_t(15);
 }
 
-Layout layout(int layer, const Config& cfg) {
-  Layout l(cfg.ranks);
+Layout layout(int layer, const Config& cfg, int rank) {
+  Layout l(cfg.ranks, rank);
   using enum Split;
+  const auto part = [rank](int width) { return Slice{rank * width, width}; };
   // Only these projections have scales in Nano. Their scales follow
   // the codes directly in memory and partition along the same axis.
-  const auto dense = [&](const std::string& name, int rows, int cols, Split split = Replicate) {
-    l.add(name + ".weight", rows, cols, split, DType::BF16, cfg.nano);
-    if (cfg.nano) l.add(name + ".qscale_weight", rows, cols / 32, split, DType::F32, true);
+  const auto dense = [&](const std::string& name, int rows, int cols, Split split = Replicate, Slice slice = {}) {
+    l.add(name + ".weight", rows, cols, split, DType::BF16, cfg.nano, slice);
+    if (cfg.nano) {
+      if (split == Columns) slice = {slice.begin / 32, slice.size / 32};
+      l.add(name + ".qscale_weight", rows, cols / 32, split, DType::F32, true, slice);
+    }
   };
   if (layer == cfg.vision_global) {
     l.add("vision_encoder.patch_conv.weight", 2048, 3 * 14 * 14);
@@ -143,7 +154,7 @@ Layout layout(int layer, const Config& cfg) {
   }
   if (layer == cfg.layers) {
     l.add("tok_embeddings.weight", vocab, cfg.hidden);
-    l.add("output.weight", vocab, cfg.hidden, Rows);
+    l.add("output.weight", vocab, cfg.hidden, Rows, DType::BF16, false, cfg.vocab_slice(rank));
     l.add("wide_residual_readout.read_logit", 3);
     l.add("norm.weight", cfg.hidden);
     return l;
@@ -151,16 +162,16 @@ Layout layout(int layer, const Config& cfg) {
   if (layer == cfg.draft) {
     l.add("mtp_norm_e.weight", cfg.hidden);
     l.add("mtp_norm_h.weight", cfg.hidden);
-    dense("mtp_linear", cfg.hidden, 2 * cfg.hidden, Columns);
+    dense("mtp_linear", cfg.hidden, 2 * cfg.hidden, Columns, cfg.fusion_slice(rank));
     l.add("mtp_norm.weight", cfg.hidden);
     // The draft has a single residual stream. Nano still normalizes a
     // separate routed input before the mixer, without a learned reader.
     static_assert(pattern[5] == '*' && pattern[6] == 'E' && nano_pattern[5] == '*' && nano_pattern[6] == 'E');
     for (int target : {5, 6}) {
-      for (const auto& b : layout(target, cfg).tensors) {
+      for (const auto& b : layout(target, cfg, rank).tensors) {
         if (b.name.find("_connection.") != std::string::npos || b.name.starts_with("shortcut_moe_reader")) continue;
         if (b.name.starts_with("shortcut_moe_pre_norm") && !cfg.nano) continue;
-        l.add(b.name, b.rows, b.cols, b.placement, b.dtype, b.mxfp8);
+        l.add(b.name, b.rows, b.cols, b.placement, b.dtype, b.mxfp8, b.slice);
       }
     }
     return l;
@@ -174,26 +185,30 @@ Layout layout(int layer, const Config& cfg) {
   l.add(branch + "_connection.writer.write_logit", 3);
   l.add(branch + "_connection.writer.discount.retention_logit", 3);
   if (kind == 'M') {
-    const int total = cfg.heads * cfg.ranks;
+    // Keep complete heads and the three consecutive K/V updates of each
+    // head together, including the matching rows of the convolution.
+    const auto per_head = [&](const std::string& name, int width, int cols = 0) {
+      l.add("attention." + name, cfg.total_heads() * width, cols, Rows, DType::BF16, false, part(cfg.heads * width));
+    };
     for (const std::string s : {"q", "k", "v"}) {
-      const int n = total * (s == "q" ? 128 : s == "k" ? 384 : 192);
-      l.add("attention.w" + s + ".weight", n, cfg.hidden, Rows);
-      l.add("attention." + s + "_conv1d.weight", n, 4, Rows);
+      const int width = s == "q" ? 128 : s == "k" ? 384 : 192;
+      per_head("w" + s + ".weight", width, cfg.hidden);
+      per_head(s + "_conv1d.weight", width, 4);
     }
-    l.add("attention.wo_gate.weight", total * 64, cfg.hidden, Rows);
     // The GDP coefficient projection reads these two row slices as one matrix.
-    l.add("attention.w_beta.weight", total * 3, cfg.hidden, Rows);
-    l.add("attention.w_decay.weight", total, cfg.hidden, Rows);
-    l.add("attention.decay.A_log", total, 0, Rows);
-    l.add("attention.decay.dt_bias", total, 0, Rows);
-    l.add("attention.o_norm.weight", total * 64, 0, Rows);
-    l.add("attention.wo.weight", cfg.hidden, total * 64, Columns);
+    per_head("wo_gate.weight", 64, cfg.hidden);
+    per_head("w_beta.weight", 3, cfg.hidden);
+    per_head("w_decay.weight", 1, cfg.hidden);
+    per_head("decay.A_log", 1);
+    per_head("decay.dt_bias", 1);
+    per_head("o_norm.weight", 64);
+    l.add("attention.wo.weight", cfg.hidden, cfg.total_heads() * 64, Columns, DType::BF16, false, part(cfg.heads * 64));
   } else if (kind == '*') {
-    const int width = cfg.sparse_heads * cfg.ranks * 256;
-    dense("attention.wq", width, cfg.hidden, Rows);
+    const int width = cfg.total_sparse_heads() * 256;
+    dense("attention.wq", width, cfg.hidden, Rows, part(cfg.sparse_heads * 256));
     dense("attention.wk", 256, cfg.hidden);
     dense("attention.wv", 256, cfg.hidden);
-    dense("attention.wo", cfg.hidden, width, Columns);
+    dense("attention.wo", cfg.hidden, width, Columns, part(cfg.sparse_heads * 256));
     dense("attention.indexer.wq_b", cfg.index_heads * 128, cfg.hidden);
     l.add("attention.indexer.wk.weight", 128, cfg.hidden);
     l.add("attention.indexer.weights_proj.weight", cfg.index_heads, cfg.hidden);
@@ -202,8 +217,8 @@ Layout layout(int layer, const Config& cfg) {
       l.add("attention.indexer.q_input_norm" + suffix, cfg.hidden);
     }
   } else if (kind == '-') {
-    dense("ffn.ffn.w1", 4 * cfg.hidden, cfg.hidden, Rows);
-    dense("ffn.ffn.w2", cfg.hidden, 4 * cfg.hidden, Columns);
+    dense("ffn.ffn.w1", 4 * cfg.hidden, cfg.hidden, Rows, part(cfg.dense_width()));
+    dense("ffn.ffn.w2", cfg.hidden, 4 * cfg.hidden, Columns, part(cfg.dense_width()));
   } else {
     l.add("shortcut_moe_reader.read_logit", 3);
     l.add("shortcut_moe_pre_norm.weight", cfg.hidden);
@@ -212,24 +227,24 @@ Layout layout(int layer, const Config& cfg) {
     l.add("routed_expert_down_proj.weight", cfg.latent, cfg.hidden);
     l.add("routed_expert_norm.weight", cfg.latent);
     l.add("routed_expert_up_proj.weight", cfg.hidden, cfg.latent);
-    dense("shared_experts.w1", cfg.inner * cfg.ranks, cfg.hidden, Rows);
-    dense("shared_experts.w2", cfg.hidden, cfg.inner * cfg.ranks, Columns);
+    dense("shared_experts.w1", cfg.total_inner(), cfg.hidden, Rows, part(cfg.inner));
+    dense("shared_experts.w2", cfg.hidden, cfg.total_inner(), Columns, part(cfg.inner));
     // Each projection has a dense expert axis for the device route table.
     for (int w : {1, 2})
       for (int pack : {2, 32})
         for (int e = 0; e < experts; ++e) {
           const std::string name = "experts." + std::to_string(e) + ".w" + std::to_string(w) +
                                    (pack == 2 ? ".weight" : ".weight_scale");
-          if (w == 1) l.add(name, cfg.inner * cfg.ranks, cfg.latent / pack, Rows, DType::U8);
-          else l.add(name, cfg.latent, cfg.inner * cfg.ranks / pack, Columns, DType::U8);
+          if (w == 1) l.add(name, cfg.total_inner(), cfg.latent / pack, Rows, DType::U8, false, part(cfg.inner));
+          else l.add(name, cfg.latent, cfg.total_inner() / pack, Columns, DType::U8, false, part(cfg.inner / pack));
         }
   }
   return l;
 }
 
-size_t resident_bytes(const Config& cfg) {
+size_t resident_bytes(const Config& cfg, int rank) {
   size_t total = 0;
-  for (int i = 0; i <= cfg.layers; ++i) total += layout(i, cfg).bytes;
+  for (int i = 0; i <= cfg.layers; ++i) total += layout(i, cfg, rank).bytes;
   return total;
 }
 
@@ -237,9 +252,9 @@ size_t vision_bytes(const Config& cfg) {
   return 30 * layout(cfg.vision_first, cfg).bytes + layout(cfg.vision_global, cfg).bytes;
 }
 
-size_t staging_bytes(const Config& cfg) {
+size_t staging_bytes(const Config& cfg, int rank) {
   size_t largest = 0;
-  for (int i = 0; i <= cfg.vision_global; ++i) largest = std::max(largest, layout(i, cfg).bytes);
+  for (int i = 0; i <= cfg.vision_global; ++i) largest = std::max(largest, layout(i, cfg, rank).bytes);
   return largest;
 }
 
@@ -279,8 +294,7 @@ void pack_mxfp8(const void* weight, const void* scales, int stride, int rows, in
   }
 }
 
-void Layout::materialize(const TensorTable& source, const std::string& prefix, int rank, uint8_t* base) const {
-  if (rank < 0 || rank >= world) throw std::invalid_argument("NemoChonk: invalid rank");
+void Layout::materialize(const TensorTable& source, const std::string& prefix, uint8_t* base) const {
   std::memset(base, 0, bytes);
   const auto tensor = [&](const Binding& b) -> const TensorInfo& {
     const std::string name = b.name.starts_with("mtp_") ? b.name : prefix + b.name;
@@ -306,17 +320,23 @@ void Layout::materialize(const TensorTable& source, const std::string& prefix, i
       const auto& st = tensor(scale);
       if (scale.offset != b.offset + b.bytes() || scale.bytes() * 32 != b.bytes())
         throw std::logic_error("NemoChonk: noncontiguous MXFP8 pair");
-      const size_t start = b.placement == Split::Columns ? rank * b.local_cols() :
-                           b.placement == Split::Rows ? rank * b.bytes() : 0;
+      const size_t start = b.placement == Split::Rows ? size_t(b.slice.begin) * b.cols : b.slice.begin;
       pack_mxfp8(src + start * 2, static_cast<const uint8_t*>(st.data) + start / 32 * 4,
                  b.cols, b.local_rows(), b.local_cols(), dst);
       st.owner->discard(st);
     } else if (b.placement == Split::Columns) {
-      const size_t row = b.bytes() / b.rows;
+      // Both the U8 expert codes and their E8M0 scales use the original
+      // source pitch. The initial memset zeros only the uncopied tail.
+      const size_t elem = dtype_size(b.dtype);
+      const size_t count = std::min(b.slice.size, b.cols - b.slice.begin) * elem;
       for (int r = 0; r < b.rows; ++r)
-        std::memcpy(dst + r * row, src + (r * world + rank) * row, row);
+        std::memcpy(dst + size_t(r) * b.local_cols() * elem,
+                    src + (size_t(r) * b.cols + b.slice.begin) * elem, count);
+    } else if (b.placement == Split::Rows) {
+      const size_t pitch = size_t(std::max(1, b.cols)) * dtype_size(b.dtype);
+      std::memcpy(dst, src + b.slice.begin * pitch, std::min(b.slice.size, b.rows - b.slice.begin) * pitch);
     } else {
-      std::memcpy(dst, src + (b.placement == Split::Rows ? rank * b.bytes() : 0), b.bytes());
+      std::memcpy(dst, src, b.bytes());
     }
     t.owner->discard(t);
   }
@@ -330,6 +350,9 @@ void load(const std::string& checkpoint, int rank, const std::string& cache, con
   TensorTable tensors;
   uint64_t key = 0x4e454d4f00000100ull + rank, payload = 0;
   if (cfg.nano) key ^= 0x4e414e4f00000000ull | (uint64_t(cfg.ranks) << 8);
+  // Preserve existing TP4 cache identities. TP3 has different shard
+  // boundaries even on ranks shared with a four-node deployment.
+  if (cfg.ranks == 3) key ^= 0x464c415348330000ull;
   const int shards = cfg.nano ? 4 : 13;
   for (int i = 1; i <= shards; ++i) {
     char shard[80];
@@ -346,10 +369,12 @@ void load(const std::string& checkpoint, int rank, const std::string& cache, con
   if (!cache.empty()) {
     bool replaced = false;
     image = ResidentImage::open_for(cache, key, cfg.layers + 1, payload, &replaced);
-    DGPP_LOG_INFO("NemoChonk rank {}: resident image {}/{} layers", rank, image->present(), cfg.layers + 1);
+    // The launcher extends its cold-start timeout while the image is incomplete.
+    DGPP_LOG_INFO("NemoChonk rank {}: resident image {} — {}/{} layers present", rank,
+                  image->path(), image->present(), image->layers());
   }
   std::unique_ptr<void, decltype(&std::free)> staging(
-      std::aligned_alloc(4096, (staging_bytes(cfg) + 4095) & ~size_t(4095)), &std::free);
+      std::aligned_alloc(4096, (staging_bytes(cfg, rank) + 4095) & ~size_t(4095)), &std::free);
   if (!staging) throw std::bad_alloc();
   auto* base = static_cast<uint8_t*>(staging.get());
   for (int i = 0; i <= (vision ? cfg.vision_global : cfg.layers + int(mtp)); ++i) {
@@ -364,14 +389,14 @@ void load(const std::string& checkpoint, int rank, const std::string& cache, con
       image = ResidentImage::open_for(cache, key ^ 0x5649540000000001ull, 31, payload, &replaced);
     }
     const int entry = i >= cfg.vision_first ? i - cfg.vision_first : i == cfg.draft ? 0 : i;
-    const auto l = layout(i, cfg);
+    const auto l = layout(i, cfg, rank);
     std::string prefix;
     if (i < cfg.layers) prefix = "layers." + std::to_string(i - (cfg.pattern[i] == 'E')) + ".";
     else if (i == cfg.draft) prefix = "mtp_layers.0.";
     else if (i < cfg.vision_global && i >= cfg.vision_first)
       prefix = "vision_encoder.transformer.layers." + std::to_string(entry) + ".";
     if (!image || !image->try_read_layer(entry, base, l.bytes)) {
-      l.materialize(tensors, prefix, rank, base);
+      l.materialize(tensors, prefix, base);
       if (image) image->write_layer(entry, base, l.bytes);
     }
     upload(i, l, base);

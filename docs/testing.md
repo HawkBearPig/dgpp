@@ -583,13 +583,21 @@ class) compare a group's rows to the prefills alone under the row compare's
 l2 and near-tie rule and audit a decode off the group's cache against the
 re-forward (the Flash gate: against the solo decode, token by token).
 
-## NemoChonk Nano
+## NemoChonk Flash and Nano
 
 `nemochonk_layout_test` covers the weight census, projection scales and
-tensor partitions without a checkpoint. On CUDA, `nemochonk_kernel_test`
-loads a miniature consolidated FFN and compares its intermediate activations
-and outputs with a scalar reference for every rank at one, two and four
-nodes. It also exercises Flash's original geometry.
+tensor partitions without a checkpoint. For Flash on three ranks it
+checks that every source tensor is covered, that copies zero-fill unused
+rows and columns, and that the local vocabulary slices contain exactly
+the checkpoint's 262,144 tokens. With the Flash snapshot available,
+`nemochonk_test` validates both three- and four-rank configurations and
+checks Tekken prompt formatting.
+
+On CUDA, `nemochonk_kernel_test` exercises both Flash placements, including
+the 14 recurrent heads, 11 sparse heads and unequal draft vocabulary
+widths on three ranks. For Nano it loads a miniature consolidated FFN
+and compares its intermediate activations and outputs with a scalar
+reference for every rank at one, two and four nodes.
 
 With the Nano snapshot available, `nemochonk_nano_test` checks the
 architecture and Tekken prompt format. `nemochonk_nano_forward_test`

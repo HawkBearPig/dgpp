@@ -98,5 +98,5 @@ void quantize_draft_inputs(const B* embedding, const B* previous, uint8_t* codes
 void gather_draft_inputs(const Batch&, const B* residual, const B* normalized, int32_t* ids, int64_t* last,
                          B* x, B* y, int requests, cudaStream_t, int width = hidden);
 void scatter_draft_outputs(const int64_t* pos, const B* x, const float* logits, B* states, float* out,
-                           int requests, int stride, cudaStream_t, int width = hidden, int world = ranks);
+                           int requests, int stride, cudaStream_t, int width = hidden, int vocab_count = vocab / ranks);
 }  // namespace dgpp::nemo

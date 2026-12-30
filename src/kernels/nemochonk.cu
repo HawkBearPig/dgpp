@@ -288,10 +288,13 @@ __global__ void combine_kernel(const float* x, const float* weights, const int32
 // Each span owns its convolution history. K and V store the three
 // Householder vectors consecutively within each head.
 constexpr int tile_tokens = 8;
-// The number of heads per rank identifies the four supported placements.
+// Both Flash placements use the same slot stride in layers and the
+// same lower bound on log decay. Nano has neither Flash head count.
+template <int Heads>
+constexpr bool flash_gdp = Heads == flash.heads || Heads == Config::flash_config(3).heads;
 template <int Heads>
 __device__ __forceinline__ auto& gdp_state(void* base, int slot) {
-  constexpr int layers_per_slot = Heads == flash.heads ? flash.recurrent_layers : Config::nano_config(1).recurrent_layers;
+  constexpr int layers_per_slot = flash_gdp<Heads> ? flash.recurrent_layers : Config::nano_config(1).recurrent_layers;
   return static_cast<GdpStateOf<Heads>*>(base)[slot * layers_per_slot];
 }
 
@@ -373,7 +376,7 @@ __global__ void coefficient_kernel(Gdp g, int count) {
                               : g.gate + (i / heads) * 68 * heads + heads * 64;
   const float z = f(g.beta_decay ? g.beta_decay[3 * count + i] : row[3 * heads + h]) + f(g.bias[h]);
   const float log_decay = -expf(f(g.a_log[h])) * (z > 20.f ? z : log1pf(expf(z)));
-  const float decay = expf(heads == flash.heads ? fmaxf(-20.f, log_decay) : log_decay);
+  const float decay = expf(flash_gdp<heads> ? fmaxf(-20.f, log_decay) : log_decay);
   g.coefficients[i] = make_float4(decay, sigmoid(f(row[h * 3])), sigmoid(f(row[h * 3 + 1])),
                                   sigmoid(f(row[h * 3 + 2])));
 }
@@ -493,7 +496,7 @@ void gdp_impl(const Batch& b, const Gdp& g, B* out, cudaStream_t s) {
   }
   coefficient_kernel<heads><<<(b.rows * heads + 127) / 128, 128, 0, s>>>(g, b.rows * heads);
   if (b.rows >= 64 && !b.save) {
-    // The 12- and 24-head prefills have enough blocks to halve the number of
+    // Prefills with at least 12 heads have enough blocks to halve the number of
     // warps. Smaller partitions need the parallelism across columns.
     constexpr int columns = heads >= Config::nano_config(2).heads ? 2 : 1;
     recur_kernel<true, heads, columns><<<dim3(heads * 8 / columns, b.count), 256, 0, s>>>(b, g, out);
@@ -506,6 +509,7 @@ void gdp_impl(const Batch& b, const Gdp& g, B* out, cudaStream_t s) {
 void gdp(const Batch& b, const Gdp& g, B* out, cudaStream_t s, int local_heads) {
   switch (local_heads) {
     case flash.heads: return gdp_impl<flash.heads>(b, g, out, s);
+    case 14: return gdp_impl<14>(b, g, out, s);
     case 24: return gdp_impl<24>(b, g, out, s);
     case 12: return gdp_impl<12>(b, g, out, s);
     case 6: return gdp_impl<6>(b, g, out, s);
@@ -785,8 +789,8 @@ void gather_draft_inputs(const Batch& b, const B* residual, const B* normalized,
 }
 
 void scatter_draft_outputs(const int64_t* pos, const B* x, const float* logits, B* states, float* out,
-                           int requests, int stride, cudaStream_t s, int hidden_size, int world) {
-  const int width = vocab / world / 4;
+                           int requests, int stride, cudaStream_t s, int hidden_size, int vocab_count) {
+  const int width = vocab_count / 4;
   scatter_draft_outputs_kernel<<<dim3((width + 255) / 256, requests), 256, 0, s>>>(
       pos, reinterpret_cast<const uint4*>(x), reinterpret_cast<const float4*>(logits),
       reinterpret_cast<uint4*>(states), reinterpret_cast<float4*>(out), stride, hidden_size / 8, width);

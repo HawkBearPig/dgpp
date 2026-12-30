@@ -521,7 +521,8 @@ class LauncherScanTest(unittest.TestCase):
         # Without the allowance the wait is the one that was asked for.
         self.assertEqual(wait(building)[0], 600)
         # The loaders write the line this reads.
-        for source in ("src/loaders/resident_stream.hpp", "src/models/glm/loader.cpp"):
+        for source in ("src/loaders/resident_stream.hpp", "src/models/glm/loader.cpp",
+                       "src/models/nemochonk/loader.cpp"):
             with self.subTest(source=source):
                 self.assertIn("resident image {} — {}/{} layers present", (ROOT / source).read_text())
 

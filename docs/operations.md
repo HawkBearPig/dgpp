@@ -27,9 +27,9 @@ The two-bit screen selects proposals for target verification.
 Use `reasoning_effort` on chat requests. The template rejects
 `enable_thinking`.
 
-The [NemoChonk Flash template](model_cards/NemoChonk-Flash-422B-A24B-Preview.md)
-uses Mistral's consolidated shards and Tekken tokenizer. Allow room for
-a local resident image of about 66 GiB per rank during initial staging.
+The [NemoChonk Flash templates](model_cards/NemoChonk-Flash-422B-A24B-Preview.md)
+use Mistral's consolidated shards and Tekken tokenizer. Allow 87 GiB per
+rank on three Sparks or 66 GiB per rank on four for local resident images.
 The [NemoChonk Nano templates](model_cards/NemoChonk-Nano-95B-A7B-Preview.md)
 use the same file format. Allow 58, 32 or 19 GiB per rank for resident
 images on one, two or four nodes, respectively. Each world size uses a

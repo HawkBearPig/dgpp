@@ -119,7 +119,7 @@ struct Work {
   Work(uint8_t* data, size_t n, int64_t tokens, int slots, int decode, const Config& config)
       : base(data), cfg(config) {
     const int hidden = cfg.hidden, heads = cfg.heads, sparse_heads = cfg.sparse_heads;
-    const int latent = cfg.latent, inner = cfg.inner, dense = 4 * hidden / cfg.ranks;
+    const int latent = cfg.latent, inner = cfg.inner, dense = cfg.dense_width();
     const size_t max_decode = std::max({kDecodeRows, slots, decode});
     state = take<uint8_t>(slots * cfg.state_bytes());
     draft_pos = take<int64_t>(slots);
@@ -142,7 +142,7 @@ struct Work {
     qk = take<float>(n * heads * 512);
     m = take<float>(n * splits * sparse_heads);
     l = take<float>(n * splits * sparse_heads);
-    c_floats = std::max(n * splits * sparse_heads * 256, max_decode * (vocab / cfg.ranks));
+    c_floats = std::max(n * splits * sparse_heads * 256, max_decode * cfg.vocab_slice(0).size);
     c = take<float>(c_floats);
     context_out = take<float>(n * sparse_heads * 256);
     q8 = take<uint8_t>(n * 8 * 128);
@@ -241,9 +241,9 @@ struct Model::Impl {
     reads.open_window(s, budget, boundary ? reads.boundary_rate() : reads.layer_rate());
     reads.add_view(weight, ptr, std::min(size, bytes));
   }
-  HeadMatrix head() const {
+  HeadMatrix head(int vocab_count) const {
     const B* weight = weights[w.cfg.layers]["output.weight"];
-    return {.bf16 = weight, .bf12 = gemm.bf12_lookup(weight), .n = vocab / w.cfg.ranks, .k = w.cfg.hidden};
+    return {.bf16 = weight, .bf12 = gemm.bf12_lookup(weight), .n = vocab_count, .k = w.cfg.hidden};
   }
   cudaEvent_t mixer_ready = nullptr, experts_ready = nullptr;
   cudaStream_t experts_stream = nullptr;
@@ -289,7 +289,7 @@ struct Model::Impl {
 };
 
 MemoryPlan Model::plan_memory(int rows, int64_t tokens, int slots, int decode, bool mtp, const Config& cfg) {
-  const int hidden = cfg.hidden, ranks = cfg.ranks;
+  const int hidden = cfg.hidden, vocab_count = cfg.vocab_slice(0).size;
   if (tokens < rows || tokens % block || rows <= 0 || slots <= 0)
     throw std::invalid_argument("NemoChonk: invalid workspace or pool size");
   MemoryPlan p;
@@ -298,7 +298,7 @@ MemoryPlan Model::plan_memory(int rows, int64_t tokens, int slots, int decode, b
         resident_bytes(cfg) + cfg.moe_layers * view_count * sizeof(MoeExpertView));
   if (mtp) p.add("MTP", layout(cfg.draft, cfg).bytes + view_count * sizeof(MoeExpertView));
   if (mtp && draft_head_settings().blocks)
-    p.add("MTP draft head screen", DraftHead::plan_bytes(vocab / ranks, hidden, std::max({kDecodeRows, slots, decode})));
+    p.add("MTP draft head screen", DraftHead::plan_bytes(vocab_count, hidden, std::max({kDecodeRows, slots, decode})));
   p.add("Pixtral encoder and adapter", vision_bytes(cfg));
   p.add("Pixtral tiled attention and projection buffers", Vision::scratch_bytes(cfg));
   if (Bf12Companions::packed_only())
@@ -307,13 +307,13 @@ MemoryPlan Model::plan_memory(int rows, int64_t tokens, int slots, int decode, b
     size_t bytes = 0;
     for (int i = 0; i <= cfg.layers + mtp; ++i)
       dense_matrices(layout(i, cfg), cfg, [&](const auto&, int n, int k) { bytes += Bf12Companions::planned_bytes(n, k); });
-    p.add("lossless BF16 decode copies", bytes, size_t(vocab / ranks) * hidden * 4);
+    p.add("lossless BF16 decode copies", bytes, size_t(vocab_count) * hidden * 4);
   }
   p.add("checkpoint staging", 0, staging_bytes(cfg));
   p.add("FP8 K/V and index", size_t(tokens) * (cfg.sparse_layers + mtp) * cache_bytes + Pool::table_bytes(slots, tokens / block));
   p.add("GDP states, rollback and scratch", Work(nullptr, rows, tokens, slots, decode, cfg).bytes);
   size_t dev, pin;
-  session_core_plan_bytes(rows, slots, hidden, vocab / ranks, mtp, mtp ? hidden : 0, &dev, &pin, decode, true);
+  session_core_plan_bytes(rows, slots, hidden, vocab_count, mtp, mtp ? hidden : 0, &dev, &pin, decode, true);
   p.add("session core", dev, pin);
   return p;
 }
@@ -333,8 +333,9 @@ Model::Model(const std::string& checkpoint, int rank, BoundaryReducer* reducer, 
   sp.boundary = reducer;
   sp.vocab_size = vocab;
   sp.hidden = hidden;
-  sp.lm_vocab_count = vocab / ranks;
-  sp.lm_vocab_begin = rank * sp.lm_vocab_count;
+  const auto slice = cfg.vocab_slice(rank);
+  sp.lm_vocab_count = slice.size;
+  sp.lm_vocab_begin = slice.begin;
   sp.max_position_embeddings = context;
   sp.block_tokens = block;
   sp.mtp = mtp;
@@ -366,7 +367,7 @@ Model::Model(const std::string& checkpoint, int rank, BoundaryReducer* reducer, 
   }
   // The FFN input is dead at the draft head. Borrow it to keep even the
   // auxiliary vocabulary search in BF16 without another allocation.
-  if (mtp) impl_->draft_head.init(impl_->head(), max_decode_rows_, rank, stream_, false, impl_->w.x);
+  if (mtp) impl_->draft_head.init(impl_->head(lm_vocab_count_), max_decode_rows_, rank, stream_, false, impl_->w.x);
   DGPP_CUDA_OK(cudaDeviceSynchronize());
 }
 Model::~Model() = default;
@@ -614,7 +615,7 @@ void sparse(const Weights& r, const Work& w, Batch b, const SparseCache& p, IGem
     } else {
       qsa_attn_partial_gather(q, width, k, v, b.ids + first, selected, topk, counts, rows, splits,
                               sparse_heads, 1, 256, block, p.table, p.blocks, 1.f / 16.f, w.m, w.l, w.c,
-                              s, 0, std::min(8, sparse_heads), 1, p.ks, p.vs, true);
+                              s, 0, gather_heads_per_block(sparse_heads), 1, p.ks, p.vs, true);
       dsa_attn_combine(w.m, w.l, w.c, rows, splits, sparse_heads, 256, output, s);
     }
   });
@@ -692,7 +693,7 @@ B* ffn(const Weights& r, auto& model, const Batch& batch, const B* routed_input,
   const auto stream = split ? model.experts_stream : s;
   B* mid = split ? w.k : w.a;
   const std::string prefix = routed_input ? "shared_experts." : "ffn.ffn.";
-  const int width = routed_input ? w.cfg.inner : 4 * hidden / w.cfg.ranks;
+  const int width = routed_input ? w.cfg.inner : w.cfg.dense_width();
   if (w.cfg.nano) {
     w.mx.ffn(w.x, r[prefix + "w1.weight"], r[prefix + "w2.weight"], mid, update,
              batch.rows, hidden, width, stream);
@@ -936,9 +937,8 @@ void Model::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, int 
 
   // The input to the row-parallel projection is [norm(embedding),
   // norm(previous hidden)]. TP1 needs both, TP2 takes one per rank,
-  // TP4 takes one half of either vector per rank.
-  const int fusion_width = 2 * hidden / cfg_.ranks;
-  const int begin = rank_ * fusion_width;
+  // TP3 splits the previous hidden across two ranks and TP4 splits both.
+  const auto [begin, fusion_width] = cfg_.fusion_slice(rank_);
   if (begin < hidden) {
     embed_gather_bf16(globals["tok_embeddings.weight"], tokens, w.x, n, hidden, s);
     if (!decode) apply_images(w.x, first_pos + 1, n);
@@ -997,11 +997,11 @@ void Model::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, int 
   add_rmsnorm_bf16_one(residual, w.extra, r["mtp_norm.weight"], normalized, n, hidden, 1e-5f, s);
   const B* source = normalized + (n - head_rows) * hidden;
   if (!decode || !impl_->draft_head.enabled() ||
-      !impl_->draft_head.logits(impl_->head(), source, hidden, head_rows, logits, lm_vocab_count_, s))
+      !impl_->draft_head.logits(impl_->head(lm_vocab_count_), source, hidden, head_rows, logits, lm_vocab_count_, s))
     impl_->gemm.matmul(source, globals["output.weight"], logits, head_rows, lm_vocab_count_, hidden,
                        DType::BF16, GemmOut::F32, hidden, w.gemm, gemm_bytes, s);
   if (capture) impl_->reads.join(s);
-  if (compact) scatter_draft_outputs(d_step_pos_, normalized, logits, w.residual, logits_, groups, stride, s, hidden, cfg_.ranks);
+  if (compact) scatter_draft_outputs(d_step_pos_, normalized, logits, w.residual, logits_, groups, stride, s, hidden, lm_vocab_count_);
   if (decode && (!capture || decode_tail_mirrors_) && head_rows <= max_decode_rows_)
     DGPP_CUDA_OK(cudaMemcpyAsync(h_tail_logits_, logits_, size_t(head_rows) * lm_vocab_count_ * sizeof(float),
                                  cudaMemcpyDeviceToHost, s));

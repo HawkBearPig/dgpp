@@ -67,7 +67,8 @@ is Ubuntu 24.04; older distributions may not provide compatible glibc/libstdc++.
 
    For NemoChonk Flash Preview on four Sparks, set
    `CONFIG=deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.json`
-   before copying. See `docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md`
+   before copying. Use `w3` for three Sparks instead. See
+   `docs/model_cards/NemoChonk-Flash-422B-A24B-Preview.md`
    in the extracted package for memory requirements and sampling defaults.
 
    For RadixArk Hy4.1-flash NVFP4 on one Spark, set

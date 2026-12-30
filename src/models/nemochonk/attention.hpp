@@ -9,6 +9,12 @@
 
 namespace dgpp::nemo {
 
+// A gather block must tile the local heads exactly. Flash TP3 needs
+// all eleven in one block, including the zero head on the last rank.
+inline constexpr int gather_heads_per_block(int local_heads) {
+  return local_heads == 11 ? 11 : std::min(8, local_heads);
+}
+
 // Match the tensor-core projection dispatch even when fewer decode
 // rows are allocated. Otherwise two short prompts can cross into a
 // cuBLASLt reduction just because the draft depth changed.
