@@ -1316,6 +1316,7 @@ void check_ordered_fold(int H, int K, bool shared) {
 
 DGPP_TEST(moe_ordered_fold_preserves_order_padding_and_row_stride) {
   check_ordered_fold<uint16_t>(5120, 6, true);
+  check_ordered_fold<float>(5120, 6, true);
   for (int h : {2048, 2560, 4096, 6144}) {
     const int k = h == 2560 ? 10 : 8;
     check_ordered_fold<uint16_t>(h, k, false);

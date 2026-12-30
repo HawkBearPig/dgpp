@@ -871,6 +871,16 @@ int MoeLayer::tile_list_for(MoeExpertKernel kernel, int n_segs, int routed_rows,
   return cap;
 }
 
+// At 8K tokens the mixed TP2 pack averages 128 routed rows per expert.
+// A wide tile saves a second weight pass over full segments. Shorter
+// chunks benefit from the smaller tile. Storage covers the 64-row case.
+static int exl3_group_rows(const MoeConfig& cfg, const MoeWeights& w, int tokens) {
+  if (tokens >= 8192 && cfg.hidden == 5120 && cfg.inter == 1152 && cfg.n_experts == 384 &&
+      cfg.top_k == 6 && w.shared_exl3_set() && w.shared_exl3[0].bits == 5)
+    return kExl3MoeWideGroupRows;
+  return kExl3MoeGroupRows;
+}
+
 // Both the shared and routed-only EXL3 paths allocate room after the
 // original E+1 entries. Preserve the slot map and split only the routed
 // segments, so one hot expert cannot size every other expert's grid.
@@ -879,11 +889,12 @@ MoeLayer::RoutedGrid MoeLayer::routed_grid(int tokens, int tile_cap, cudaStream_
   const int E = cfg_.n_experts;
   if (w_.exl3() && g_expert_tile_list) {
     const int routes = tokens * cfg_.top_k;
-    const int cap = std::min(routes, moe_tile_list_capacity(E, routes, kExl3MoeGroupRows));
+    const int rows = exl3_group_rows(cfg_, w_, tokens);
+    const int cap = std::min(routes, moe_tile_list_capacity(E, routes, rows));
     if (cap > 0 && cap <= 65535) {
       auto* pieces = d_segs_ + E + 1;
-      tile_moe_segments(d_segs_, E, kExl3MoeGroupRows, pieces, cap, stream);
-      return {pieces, cap, std::min(tokens, kExl3MoeGroupRows)};
+      tile_moe_segments(d_segs_, E, rows, pieces, cap, stream);
+      return {pieces, cap, std::min(tokens, rows)};
     }
   }
   // The packed kernel has its own tile list and ignores the row bound.
@@ -1620,6 +1631,13 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
   // view-table entry E) takes the fp4 kernels like the routed segments.
   // Gather in the EXL3 input rotation. Every routed row and every shared
   // row has its original token in d_rows_, even after splitting segments.
+  // Only the device segmenter produces the complete inverse slot map.
+  // A phased prefill can start at a nonzero route offset. The rows in
+  // the projection buffers still start at zero.
+  const bool flash_exl3 = exl3 && shared_seg && device_routes && !d_debug_gather_ && !act_qdq_ &&
+                          H == 5120 && I_max == 1152 && cfg_.top_k == 6 && cfg_.n_experts == 384 &&
+                          shared_bits == 5 && tokens >= 128;
+  const int group_rows = exl3 ? exl3_group_rows(cfg_, w_, tokens) : 0;
   const bool tied_rotation = exl3 && !has_shared() && w_.experts_exl3[0].suh == w_.experts_exl3[1].suh;
   // The unmasked routed-only chain has a complete inverse map from
   // each token's top-k slots to the grouped rows. The fused path skips
@@ -1635,8 +1653,12 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
     return;
   }
   if (exl3) {
-    launch_exl3_moe_rotate_segments(hidden, static_cast<size_t>(H), segs, n_segs, max_rows, d_views_prefill_, 0, H,
-                                    d_xh_g_, tied_rotation ? nullptr : d_xh_u_, static_cast<size_t>(H), stream, d_rows_);
+    if (flash_exl3)
+      launch_exl3_flash_rotate_routes(hidden, d_ids_ + chain_route_offset_, d_slot_row_ + chain_route_offset_,
+                                      d_views_prefill_, tokens, d_xh_g_, d_xh_u_, stream);
+    else
+      launch_exl3_moe_rotate_segments(hidden, static_cast<size_t>(H), segs, n_segs, max_rows, d_views_prefill_, 0, H,
+                                      d_xh_g_, tied_rotation ? nullptr : d_xh_u_, static_cast<size_t>(H), stream, d_rows_);
     if (shared_seg)
       launch_exl3_moe_rotate_segments(hidden, static_cast<size_t>(H), shared_seg, 1, tokens, d_views_prefill_, 0, H,
                                       d_xh_g_, d_xh_u_, static_cast<size_t>(H), stream, d_rows_);
@@ -1653,7 +1675,7 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
     if (exl3)
       launch_exl3_moe_grouped_bf16(which == 0 || tied_rotation ? d_xh_g_ : d_xh_u_, static_cast<size_t>(H), sg, ns, mr,
                                    d_views_prefill_, which, routed_arg ? routed_bits : shared_bits, out, I_max, n, H,
-                                   stream);
+                                   stream, nullptr, group_rows);
     else if (packq && mma && a8 && routed_arg)
       launch_moe_grouped_mma_packq_bf16(hidden, H, sg, ns, mr, d_views_prefill_, which, out, I_max, n, H, 0, stream,
                                         d_rows_, kPackedScaleBf16G128Mixed346, packq_variant, tiles, tile_count,
@@ -1715,10 +1737,14 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
                       bool routed_arg) {
     const bool fp4_w = routed_arg ? w_.fp4_of(2) : shared_fp4;
     if (exl3) {
-      launch_exl3_moe_rotate_segments(d_act_, I_max, sg, ns, mr, d_views_prefill_, 2, k, d_xh_d_, nullptr, I_max,
-                                      stream);
+      if (flash_exl3)
+        launch_exl3_flash_swiglu_rotate(d_gate_, d_up_, sg, ns, mr, d_views_prefill_, cfg_.swiglu_limit,
+                                        d_xh_d_, stream);
+      else
+        launch_exl3_moe_rotate_segments(d_act_, I_max, sg, ns, mr, d_views_prefill_, 2, k, d_xh_d_, nullptr, I_max,
+                                        stream);
       launch_exl3_moe_grouped_f32(d_xh_d_, I_max, sg, ns, mr, d_views_prefill_, 2,
-                                  routed_arg ? down_bits : shared_bits, d_down_, H, H, k, stream);
+                                  routed_arg ? down_bits : shared_bits, d_down_, H, H, k, stream, group_rows);
     } else if (packq && mma && a8 && routed_arg && down_bf16_)
       launch_moe_grouped_mma_packq_bf16(d_act_, I_max, sg, ns, mr, d_views_prefill_, 2,
                                         reinterpret_cast<uint16_t*>(d_down_), H, H, k, 0, stream, nullptr,
@@ -1870,7 +1896,7 @@ void MoeLayer::grouped_expert_chain(MoeExpertKernel kernel,
       launch_swiglu_weight_act_qdq_fp8_block(d_gate_, d_up_, I_max, d_act_, static_cast<int>(rows_total), I_r,
                                              cfg_.swiglu_limit, d_act_row_w_, stream);
     }
-  } else {
+  } else if (!flash_exl3) {
     launch_moe_swiglu_clamp(d_gate_, d_up_, d_act_,
                             static_cast<int64_t>(rows_total) * I_max,
                             cfg_.swiglu_limit, stream);

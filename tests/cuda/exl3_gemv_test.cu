@@ -150,9 +150,10 @@ void test_fractional_slots() {
 
 // The reference walks the expert segments to find each input. The
 // candidate walks the tokens and scatters to the same two destinations.
-void test_rotate_routes() {
+template <int h, int k>
+void check_rotate_routes() {
   using namespace dgpp;
-  constexpr int h = 6144, k = 8, experts = 13, tokens = 65;
+  constexpr int experts = 13, tokens = 65;
   Rng rng(2026);
   Device input, scales, outputs;
   input.act = upload(make_act(rng, tokens, h, h, 1.f));
@@ -185,7 +186,10 @@ void test_rotate_routes() {
     launch_exl3_moe_rotate_segments(input.act, h, segs, experts, n, views, 0, h, outputs.act, up, h, nullptr, rows);
     DGPP_CUDA_OK(cudaMemcpy(expected.data(), outputs.act, bytes, cudaMemcpyDeviceToHost));
     DGPP_CUDA_OK(cudaMemset(outputs.act, 0x55, bytes));
-    launch_exl3_rotate_routes(input.act, ids, slot_row, views, n, outputs.act, up, nullptr);
+    if constexpr (h == 5120)
+      launch_exl3_flash_rotate_routes(input.act, ids, slot_row, views, n, outputs.act, up, nullptr);
+    else
+      launch_exl3_rotate_routes(input.act, ids, slot_row, views, n, outputs.act, up, nullptr);
     DGPP_CUDA_OK(cudaMemcpy(actual.data(), outputs.act, bytes, cudaMemcpyDeviceToHost));
     require(expected == actual, "EXL3 route rotation differs from segment order");
   }
@@ -194,6 +198,46 @@ void test_rotate_routes() {
   cudaFree(rows);
   cudaFree(ids);
   cudaFree(views);
+}
+
+void test_rotate_routes() {
+  check_rotate_routes<6144, 8>();
+  check_rotate_routes<5120, 6>();
+}
+
+void test_flash_down_input() {
+  using namespace dgpp;
+  constexpr int n = 1152, rows = 200;
+  Rng rng(0x1214);
+  Device gate, up, tmp, result;
+  gate.act = upload(make_act(rng, rows, n, n, 3.f));
+  up.act = upload(make_act(rng, rows, n, n, 3.f));
+  std::vector<uint16_t> factors(2 * n);
+  for (auto& v : factors) v = (rng.next() & 0x83ff) | 0x3800;
+  tmp.suh = upload(factors);
+  std::vector<MoeExpertView> table(6);
+  for (int e = 0; e < 2; ++e) {
+    table[3 * e + 2].exl3_suh = tmp.suh + e * n;
+    table[3 * e + 2].exl3_cols = e == 0 ? n : n - 128;
+  }
+  auto* views = upload(table);
+  auto* segments = upload(std::vector<MoeSegment>{{0, 0, 0}, {0, 1, 1}, {1, 64, 0}, {65, 128, 1}, {193, 5, 0}});
+  std::vector<uint16_t> expected(rows * n), actual(rows * n);
+  tmp.act = upload(expected);
+  result.act = upload(expected);
+  const size_t bytes = expected.size() * sizeof(uint16_t);
+  for (float limit : {0.5f, 10.f}) {
+    DGPP_CUDA_OK(cudaMemset(result.act, 0x55, bytes));
+    launch_moe_swiglu_clamp(gate.act, up.act, tmp.act, rows * n, limit, nullptr);
+    launch_exl3_moe_rotate_segments(tmp.act, n, segments, 5, 128, views, 2, n, result.act, nullptr, n, nullptr);
+    DGPP_CUDA_OK(cudaMemcpy(expected.data(), result.act, bytes, cudaMemcpyDeviceToHost));
+    DGPP_CUDA_OK(cudaMemset(result.act, 0x55, bytes));
+    launch_exl3_flash_swiglu_rotate(gate.act, up.act, segments, 5, 128, views, limit, result.act, nullptr);
+    DGPP_CUDA_OK(cudaMemcpy(actual.data(), result.act, bytes, cudaMemcpyDeviceToHost));
+    require(expected == actual, "Flash EXL3 fused SwiGLU rotation differs from two passes");
+  }
+  DGPP_CUDA_OK(cudaFree(segments));
+  DGPP_CUDA_OK(cudaFree(views));
 }
 
 // Compare the rotated down input byte for byte with the original chain.
@@ -282,7 +326,54 @@ void test_draft_expansion() {
     }
 }
 
-// Compare grouped prefill with the 128-row decode launches.
+// The same padded mixed segments must agree for both tile widths.
+void test_mixed_tiles() {
+  using namespace dgpp;
+  Rng rng(0x1214);
+  constexpr int k = 512, n = 256, stride = n + 8;
+  Device weights[4], a;
+  std::vector<MoeExpertView> table;
+  std::vector<MoeSegment> segments;
+  int rows = 0;
+  for (int e = 0; e < 4; ++e) {
+    auto& d = weights[e];
+    const auto h = exl3_random_matrix(rng, n, k, e + 2, 0.03f, 1.f);
+    d.tiles = upload(h.tiles);
+    d.suh = upload(h.suh);
+    d.svh = upload(h.svh);
+    table.insert(table.end(), 3, MoeExpertView::of(view_of(h, d)));
+    for (int len : {0, 1, 63, 64, 65, 127, 128, 129}) {
+      segments.push_back({rows, len, e});
+      rows += len;
+    }
+  }
+  auto* views = upload(table);
+  auto* segs = upload(segments);
+  std::vector<uint16_t> xh(rows * k);
+  for (auto& x : xh) x = dgpp::float_to_fp16_bits(rng.unit());
+  a.act = upload(xh);
+  const size_t count = rows * stride;
+  a.out_bf16 = upload(std::vector<uint16_t>(count));
+  a.out_f32 = upload(std::vector<float>(count));
+  auto run = [&](int tile) {
+    std::vector<uint8_t> bytes(count * 6);
+    DGPP_CUDA_OK(cudaMemset(a.out_bf16, 0xa5, count * 2));
+    DGPP_CUDA_OK(cudaMemset(a.out_f32, 0xa5, count * 4));
+    launch_exl3_moe_grouped_bf16(a.act, k, segs, segments.size(), 129, views, 0, 0, a.out_bf16,
+                                 stride, n, k, nullptr, nullptr, tile);
+    launch_exl3_moe_grouped_f32(a.act, k, segs, segments.size(), 129, views, 2, 0, a.out_f32,
+                                stride, n, k, nullptr, tile);
+    DGPP_CUDA_OK(cudaMemcpy(bytes.data(), a.out_bf16, count * 2, cudaMemcpyDeviceToHost));
+    DGPP_CUDA_OK(cudaMemcpy(bytes.data() + count * 2, a.out_f32, count * 4, cudaMemcpyDeviceToHost));
+    return bytes;
+  };
+  const auto ref = run(kExl3MoeGroupRows);
+  const auto got = run(kExl3MoeWideGroupRows);
+  cudaFree(segs);
+  cudaFree(views);
+  if (ref != got) throw std::runtime_error("mixed EXL3 tile width changed projection results");
+}
+
 void test_four_groups() {
   Rng rng(0xd352);
   constexpr int n = 1024, k = 4096, stride = 4 * n + 32, as = 4 * k + 8;
@@ -296,11 +387,11 @@ void test_four_groups() {
     w[g] = view_of(h, d[g]);
   }
   Device a;
-  a.act = upload(make_act(rng, 16, 4 * k, as, 1.f));
+  a.act = upload(make_act(rng, 33, 4 * k, as, 1.f));
   a.ws_bytes = dgpp::exl3_gemm_ws_bytes_for(n, k);
   DGPP_CUDA_OK(cudaMalloc(&a.ws, a.ws_bytes));
   DGPP_CUDA_OK(cudaMemset(a.ws, 0, a.ws_bytes));
-  std::vector<uint16_t> ref(16 * stride), got(16 * stride);
+  std::vector<uint16_t> ref(33 * stride), got(33 * stride);
   a.out_bf16 = upload(ref);
   for (int rows : {1, 3, 6, 8, 16}) {
     for (int g = 0; g < 2; ++g)
@@ -344,6 +435,10 @@ void test_four_groups() {
     DGPP_CUDA_OK(cudaGraphDestroy(graph));
     DGPP_CUDA_OK(cudaStreamDestroy(stream));
     DGPP_CUDA_OK(cudaFree(pos));
+  }
+  if (dgpp::launch_exl3_four_groups_bf16(a.act, as, w, a.out_bf16, 33, stride, nullptr, a.ws, a.ws_bytes))
+    throw std::runtime_error("four groups exceeded the split workspace");
+  for (int rows : {1, 3, 6, 8, 16, 17, 21, 28, 32}) {
     const auto bytes = ref.size() * sizeof(uint16_t);
     DGPP_CUDA_OK(cudaMemset(a.out_bf16, 0xa5, bytes));
     for (int g = 0; g < 4; ++g)
@@ -385,6 +480,10 @@ void test_prefill() {
       DGPP_CUDA_OK(cudaMemcpy(values.data(), d.out_bf16, values.size() * 2, cudaMemcpyDeviceToHost));
     };
     evaluate(128, ref);
+    for (int rows : {16, 32}) {
+      evaluate(rows, got);
+      if (ref != got) throw std::runtime_error(std::string("short decode disagrees with 128 rows: ") + s.what);
+    }
     evaluate(m, got);
     if (ref != got) throw std::runtime_error(std::string("prefill disagrees with split decode: ") + s.what);
   }
@@ -530,9 +629,11 @@ int main() {
     const char* name;
     void (*fn)();
   };
-  const Case cases[] = {{"route rotation", test_rotate_routes}, {"fused experts", test_fused_experts},
-                        {"draft head", test_draft_expansion}, {"fractional slots", test_fractional_slots}, {"contract", test_contract}, {"dense prefill", test_prefill},
-                        {"four groups", test_four_groups}, {"parity + row invariance", test_parity}};
+  const Case cases[] = {
+      {"route rotation", test_rotate_routes}, {"Flash down input", test_flash_down_input},
+      {"fused experts", test_fused_experts}, {"draft head", test_draft_expansion},
+      {"fractional slots", test_fractional_slots}, {"contract", test_contract}, {"dense prefill", test_prefill},
+      {"mixed tiles", test_mixed_tiles}, {"four groups", test_four_groups}, {"parity + row invariance", test_parity}};
   int failed = 0;
   for (const Case& c : cases) {
     try {

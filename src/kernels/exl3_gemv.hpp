@@ -167,7 +167,7 @@ void launch_exl3_moe_slot_down(const uint16_t* xh_d, size_t xh_stride, const int
 // more rows than this launches no block without work.
 constexpr int kExl3MoeGroupRows = 64;
 // The wide block: twice the rows against one pass over the matrix, for the
-// chunks whose segments hold them (block_rows of the bf16 launch). relu2
+// chunks whose segments hold them (block_rows on either launch). relu2
 // (with out_rows): the rows' squared ReLU is stored, bitwise what a pass
 // over the stored rows writes.
 constexpr int kExl3MoeWideGroupRows = 128;
@@ -191,8 +191,11 @@ void launch_exl3_moe_grouped_bf16(const uint16_t* xh, size_t xh_stride, const Mo
 // (64- and 128-row forms) up front so lazy kernel init never runs alongside
 // a spinning collective kernel.
 void exl3_preload_grouped_bf16_kernels();
+// Opt in the wide TP2 Flash kernels before serving the first full chunk.
+void exl3_preload_flash_wide_kernels();
 void launch_exl3_moe_grouped_f32(const uint16_t* xh, size_t xh_stride, const MoeSegment* segs, int n_segs,
                                  int max_rows, const MoeExpertView* views, int which, int bits, float* out,
-                                 size_t out_stride, int n, int k, cudaStream_t stream);
+                                 size_t out_stride, int n, int k, cudaStream_t stream,
+                                 int block_rows = kExl3MoeGroupRows);
 
 }  // namespace dgpp

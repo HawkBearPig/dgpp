@@ -2226,7 +2226,7 @@ void launch_accum_ordered_t(OutT* out, const DownT* down, size_t down_stride,
           out, down, down_stride, slot_row, slot_ids, slot_w, shared_row0, hidden, positions);
       DGPP_CUDA_OK(cudaGetLastError());
     };
-    if constexpr (std::is_same_v<OutT, uint16_t> && std::is_same_v<DownT, uint16_t>)
+    if constexpr (std::is_same_v<OutT, uint16_t>)
       if (top_k == 6 && shared_row0 >= 0 && hidden == 5120) return launch.template operator()<6>();
     if constexpr (std::is_same_v<OutT, uint16_t> && std::is_same_v<DownT, float>)
       if (top_k == 16 && hidden == 1536 && shared_row0 < 0) return launch.template operator()<16>();

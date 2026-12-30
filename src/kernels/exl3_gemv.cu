@@ -65,12 +65,12 @@ __global__ void exl3_rotate_rows_kernel(const uint16_t* __restrict__ act, size_t
 // stores — the reduce launch folded into the GEMV (2026-10-23: the
 // three-kernel chain cost 1.3 ms of launches a decode pass). The
 // workspace owner zeroes the counters once at allocation (the hpp).
-template <int kBits, int kMT, typename OutT>
+template <int kBits, int kMT, typename OutT, int kCap = 4>
 __device__ __forceinline__ void gemv_block(const uint16_t* __restrict__ xh, const uint8_t* __restrict__ tiles,
                                             const uint16_t* __restrict__ svh, OutT* __restrict__ out,
                                             size_t out_stride, int m, int n, int k, float* __restrict__ part,
                                             unsigned* __restrict__ counters) {
-  using C = Core<kBits, kMT, 4>;
+  using C = Core<kBits, kMT, kCap>;
   extern __shared__ __align__(16) uint8_t smem[];
   const int n0 = static_cast<int>(blockIdx.x) * kExl3Block;
   const size_t n_tile_bytes = static_cast<size_t>(k / kExl3Tile) * C::kTileBytes;
@@ -151,7 +151,7 @@ __device__ __forceinline__ void gemv_block(const uint16_t* __restrict__ xh, cons
   C::rotate_store(sC, m, svh + n0, out + n0, out_stride);
 }
 
-template <int kBits, int kMT, typename OutT>
+template <int kBits, int kMT, typename OutT, int kCap>
 __global__ __launch_bounds__(kThreads) void exl3_gemv_kernel(const uint16_t* __restrict__ xh,
                                                              const uint8_t* __restrict__ tiles,
                                                              const uint16_t* __restrict__ svh, OutT* __restrict__ out,
@@ -159,12 +159,15 @@ __global__ __launch_bounds__(kThreads) void exl3_gemv_kernel(const uint16_t* __r
                                                              float* __restrict__ part,
                                                              unsigned* __restrict__ counters) {
   dgpp_pdl_wait();
-  gemv_block<kBits, kMT>(xh, tiles, svh, out, out_stride, m, n, k, part, counters);
+  gemv_block<kBits, kMT, OutT, kCap>(xh, tiles, svh, out, out_stride, m, n, k, part, counters);
 }
 
 // A block-diagonal wo_a with four independent sets of EXL3 rotations.
 // Pass the four views in the launch parameters so a graph needs no
 // separate device table or pointer upload. The K split is unchanged.
+// Three stages hold a full TP2 split and allow two blocks per GB10 SM.
+template <int MT>
+constexpr int kFourGroupStages = MT == 1 ? 3 : 2;
 struct Exl3FourGroups {
   Exl3Matrix w[4];
 };
@@ -180,14 +183,16 @@ __global__ void exl3_rotate_groups_kernel(const uint16_t* __restrict__ act, size
                        xh + (g * rows + r) * K + base, threadIdx.x % 32);
 }
 
+template <int MT>
 __global__ __launch_bounds__(kThreads) void exl3_group_gemv_kernel(
     const uint16_t* __restrict__ xh, const __grid_constant__ Exl3FourGroups q, uint16_t* __restrict__ out,
     size_t stride, int rows, float* __restrict__ part, unsigned* __restrict__ counters) {
   dgpp_pdl_wait();
   constexpr int K = 4096, N = 1024;
   const int g = blockIdx.z;
-  gemv_block<6, 1>(xh + g * rows * K, q.w[g].tiles, q.w[g].svh, out + g * N, stride, rows, N, K,
-                   part + g * gridDim.y * rows * N, counters + g * (N / kExl3Block));
+  gemv_block<6, MT, uint16_t, kFourGroupStages<MT>>(
+      xh + g * rows * K, q.w[g].tiles, q.w[g].svh, out + g * N, stride, rows, N, K,
+      part + g * gridDim.y * rows * N, counters + g * (N / kExl3Block));
 }
 
 // A common input with independent learned rotations. Keep each branch's
@@ -248,28 +253,29 @@ size_t parts_bytes(int n, int splits) {
   return splits > 1 ? static_cast<size_t>(splits) * kExl3GemvSplitRows * static_cast<size_t>(n) * 4 : 0;
 }
 
-template <int kBits, int kMT, typename OutT>
+template <int kBits, int kMT, typename OutT, int kCap = 4>
 void launch_form(const uint16_t* xh, const Exl3Matrix& w, OutT* out, int rows, int n, int k, size_t out_stride,
                  int splits, float* part, unsigned* counters, cudaStream_t stream) {
-  using C = Core<kBits, kMT, 4>;
+  using C = Core<kBits, kMT, kCap>;
   static bool opted_in = false;  // the attribute set before this instantiation's first launch
   if (!opted_in) {
-    DGPP_CUDA_OK(cudaFuncSetAttribute(exl3_gemv_kernel<kBits, kMT, OutT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+    DGPP_CUDA_OK(cudaFuncSetAttribute(exl3_gemv_kernel<kBits, kMT, OutT, kCap>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                       static_cast<int>(C::kSmemBytes)));
     opted_in = true;
   }
   const dim3 grid(n / kExl3Block, splits);
-  exl3_gemv_kernel<kBits, kMT, OutT><<<grid, kThreads, C::kSmemBytes, stream>>>(
+  exl3_gemv_kernel<kBits, kMT, OutT, kCap><<<grid, kThreads, C::kSmemBytes, stream>>>(
       xh, w.tiles, w.svh, out, out_stride, rows, n, k, splits > 1 ? part : nullptr, counters);
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
+template <int MT>
 void launch_four_groups(const uint16_t* act, size_t stride, const Exl3Matrix* w, uint16_t* out, size_t out_stride,
                         int rows, int splits, void* ws, cudaStream_t stream) {
-  using C = Core<6, 1, 4>;
+  using C = Core<6, MT, kFourGroupStages<MT>>;
   static std::once_flag once;
   std::call_once(once, [] {
-    DGPP_CUDA_OK(cudaFuncSetAttribute(exl3_group_gemv_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+    DGPP_CUDA_OK(cudaFuncSetAttribute(exl3_group_gemv_kernel<MT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                      static_cast<int>(C::kSmemBytes)));
   });
   const Exl3FourGroups q = {{w[0], w[1], w[2], w[3]}};
@@ -277,7 +283,7 @@ void launch_four_groups(const uint16_t* act, size_t stride, const Exl3Matrix* w,
   auto* part = reinterpret_cast<float*>(xh + 4 * rows * 4096);
   exl3_rotate_groups_kernel<<<dim3(rows * (4096 / (8 * kWindowK)), 4), 256, 0, stream>>>(act, stride, q, xh, rows);
   DGPP_CUDA_OK(cudaGetLastError());
-  exl3_group_gemv_kernel<<<dim3(8, splits, 4), kThreads, C::kSmemBytes, stream>>>(
+  exl3_group_gemv_kernel<MT><<<dim3(8, splits, 4), kThreads, C::kSmemBytes, stream>>>(
       xh, q, out, out_stride, rows, part, static_cast<unsigned*>(ws));
   DGPP_CUDA_OK(cudaGetLastError());
 }
@@ -338,6 +344,18 @@ void launch_bits(const uint16_t* act, size_t act_stride, const Exl3Matrix& w, Ou
     const int rwarps = rows * (k / kWindowK);
     exl3_rotate_rows_kernel<<<(rwarps + 7) / 8, 256, 0, stream>>>(a, act_stride, w.suh, xh, rows, k);
     DGPP_CUDA_OK(cudaGetLastError());
+    // The 5-bit Flash attention projections fit two blocks per GB10 SM
+    // with a shorter staging ring. The split boundaries and fold stay fixed.
+    if constexpr (kBits == 5 && std::is_same_v<OutT, uint16_t>) {
+      if (rows <= 32 && ((k == 5120 && (n == 512 || n == 1280)) ||
+                         (k == 1280 && n == 16384) || (k == 4096 && n == 5120))) {
+        if (rows <= 16)
+          launch_form<5, 1, OutT, 3>(xh, w, o, rows, n, k, out_stride, splits, part, counters, stream);
+        else
+          launch_form<5, 2, OutT, 2>(xh, w, o, rows, n, k, out_stride, splits, part, counters, stream);
+        continue;
+      }
+    }
     if (rows <= 16)
       launch_form<kBits, 1, OutT>(xh, w, o, rows, n, k, out_stride, splits, part, counters, stream);
     else if (rows <= 32)
@@ -965,15 +983,18 @@ bool launch_exl3_pair_bf16(const uint16_t* act, const Exl3Matrix& a, const Exl3M
 bool launch_exl3_four_groups_bf16(const uint16_t* act, size_t act_stride, const Exl3Matrix* w, uint16_t* out,
                                   int rows, size_t out_stride, cudaStream_t stream, void* ws, size_t ws_bytes) {
   constexpr int n = 1024, k = 4096;
-  if (!w || !out || rows < 1 || rows > 16 || act_stride < 4 * k || out_stride < 4 * n ||
+  if (!w || !out || rows < 1 || rows > 32 || act_stride < 4 * k || out_stride < 4 * n ||
       !ws || (reinterpret_cast<uintptr_t>(ws) & 15u)) return false;
   for (int g = 0; g < 4; ++g)
     if (w[g].bits != 6 || !exl3_gemm_shape_ok(w[g], act, act_stride, rows, n, k)) return false;
   const int splits = exl3_gemm_splits(n, k, ws, ws_bytes);
-  // With four groups of <= 16 rows the normal 128-row scratch covers
+  // With four groups of <= 32 rows the normal 128-row scratch covers
   // every group's rotated rows and partials without moving the counters.
   if (splits < 2) return false;
-  launch_four_groups(act, act_stride, w, out, out_stride, rows, splits, ws, stream);
+  if (rows <= 16)
+    launch_four_groups<1>(act, act_stride, w, out, out_stride, rows, splits, ws, stream);
+  else
+    launch_four_groups<2>(act, act_stride, w, out, out_stride, rows, splits, ws, stream);
   return true;
 }
 
@@ -1102,6 +1123,15 @@ void launch_exl3_moe_grouped_bf16(const uint16_t* xh, size_t xh_stride, const Mo
   launch_grouped_bits<uint16_t>(bits, xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream,
                                 out_rows, block_rows, relu2);
 }
+void exl3_preload_flash_wide_kernels() {
+  // Loading new functions in a live prefill can synchronize both
+  // streams. The mixed routed experts use tag 0, the shared expert 5.
+  opt_in_grouped<0, uint16_t, 8>();
+  opt_in_grouped<0, float, 8>();
+  opt_in_grouped<5, uint16_t, 8>();
+  opt_in_grouped<5, float, 8>();
+}
+
 void exl3_preload_grouped_bf16_kernels() {
   opt_in_grouped<0, uint16_t, 4>();
   opt_in_grouped<0, uint16_t, 8>();
@@ -1121,8 +1151,9 @@ void exl3_preload_grouped_bf16_kernels() {
 }
 void launch_exl3_moe_grouped_f32(const uint16_t* xh, size_t xh_stride, const MoeSegment* segs, int n_segs,
                                  int max_rows, const MoeExpertView* views, int which, int bits, float* out,
-                                 size_t out_stride, int n, int k, cudaStream_t stream) {
-  launch_grouped_bits<float>(bits, xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream);
+                                 size_t out_stride, int n, int k, cudaStream_t stream, int block_rows) {
+  launch_grouped_bits<float>(bits, xh, xh_stride, segs, n_segs, max_rows, views, which, out, out_stride, n, k, stream,
+                             nullptr, block_rows);
 }
 
 }  // namespace dgpp

@@ -219,6 +219,8 @@ Dsv41Model::Dsv41Model(const Dsv41TextConfig& cfg, const std::string& checkpoint
                               exl3_gemm_ws_bytes_for(H, std::max(1, targets_) * H));
     exl3_ws_ = dev_alloc<char>(exl3_ws_bytes_);
     DGPP_CUDA_OK(cudaMemset(exl3_ws_, 0, exl3_ws_bytes_));
+    if (cfg_.rank_blocked_exl3() && world_ == 2 && H == 5120 && max_tokens_ >= 8192)
+      exl3_preload_flash_wide_kernels();
   }
   gemm_.set_decode_rows(max_decode_rows_);
   const Dsv41LocalGeometry& geo = loader_.geometry();

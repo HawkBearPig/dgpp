@@ -99,9 +99,23 @@ only for runs that meet the [benchmark protocol](benchmarks.md#workload-and-timi
 All six routed experts and the shared expert contribute to each token.
 A heavily used expert can receive nearly the entire prompt. Sizing every
 expert's work by that maximum wastes most of the GPU launches. During
-prefill the GPU now divides nonempty segments into tiles of at most 64
-rows. The input rotations gather token rows directly. Output rows retain
-the original expert and slot indices for ordered accumulation.
+prefill the GPU divides nonempty segments into tiles of at most 64 rows.
+For the TP2 mixed pack at 8,192 tokens or more per chunk, the mean
+number of routed rows per expert reaches 128. The segmenter and all
+three grouped projections then use 128-row tiles. The dispatch uses the
+current chunk size, including for the short tail of a long request.
+On a TP2 rank-blocked model with an 8K prefill buffer the constructor
+sets the shared-memory attributes for the wide mixed and shared kernels
+before the first request.
+
+For TP2 device batches of at least 128 tokens the input rotation reads
+tokens in order and uses the inverse slot map to write each expert's
+gate and up inputs. The shared expert has its own contiguous rows.
+Each warp applies clamped SwiGLU and the down input rotation to 128
+columns, retaining both BF16 roundings in registers. The down output
+stays FP32. The final vectorized sum folds six routes in expert order
+with stable ties, then adds the shared contribution and rounds to BF16.
+The debug dump path still materializes the intermediate activation.
 
 The dense projections keep the same FP32 split sums during prefill.
 When there are enough output tiles, a block can compute and combine
@@ -111,11 +125,42 @@ and writes the BF16 result directly for the EXL3 projections.
 The live window holds the aligned prefix and its final short suffix
 together. The serialized prefix format is unchanged.
 
-For short decode batches the four independent `wo_a` projections share
+For up to 32 decode rows the four independent `wo_a` projections share
 a launch. Each keeps its own rotations, scales and reduction order.
+The four-group kernel and the TP2 5-bit attention projections stage
+three windows at up to 16 rows and two windows at 17–32 rows.
+Four groups of 32 rows exactly fill the existing 128-row split scratch.
+Larger inputs use separate projections. These choices reduce the shared memory per block on GB10
+while preserving the split boundaries and the FP32 accumulation order.
 Grouped attention handles two sets of 16 heads per rank and retains
 the original group order. The CUDA tests compare both paths byte for
 byte with the separate projections and general attention implementation.
+
+## Precision of the expert sum on two Sparks
+
+A diagnostic build of `6cb484e0` (server SHA-256
+`1b2b743e4a9e7e53c9ca9a57182db0de07356d53dca4fcae36f9e2b9c7ad0ec9`)
+tested rounding the routed and shared down outputs before their
+ordered FP32 sum. On 21,299,200 sampled rank-local values, recomputing
+the original sum reproduced every BF16 result. Rounding the inputs to
+BF16 changed 8,003,813 results. Rounding them to FP16 changed 1,735,888.
+
+For a separate check with prefix reuse disabled, each precision ran
+through the remaining layers with fresh routing decisions. The inputs
+were 12 GSM8K excerpts and 12 HumanEval excerpts, each in a single
+prefill. For each of the last 32 positions the two ranks supplied
+all 129,280 logits before sampling. Repeating four FP32 inputs
+reproduced every logit byte for all 128 control positions.
+
+| Down output before the sum | Changed argmax out of 768 | Mean KL from FP32 (nats) | 99th percentile KL | Changed one-token replies out of 24 |
+|---|---:|---:|---:|---:|
+| BF16 | 25 | 0.015783 | 0.300656 | 3 |
+| FP16 | 24 | 0.014122 | 0.227193 | 2 |
+
+The reference is the same EXL3 checkpoint with FP32 down outputs.
+These counts measure changes in predictions. They do not estimate
+task accuracy or differences from the original unquantized model.
+Both alternatives affected replies, so the served path keeps FP32.
 
 ## Host checks, 2026-12-20
 
