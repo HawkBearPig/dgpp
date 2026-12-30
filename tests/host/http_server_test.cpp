@@ -201,6 +201,8 @@ class TestHandler : public HttpHandler {
         }
       }
     }
+    // An ended stream's connection may close with this pass.
+    std::erase_if(drip_, [](const HttpResponseWriter* w) { return !w->stream_open(); });
   }
 
   void on_disconnect(uint64_t tag) override {
@@ -287,6 +289,179 @@ DGPP_TEST(http_oneShot_keepAliveSecondRequestSameConnection) {
   require(second.find("200 OK") != std::string::npos &&
               second.find("{\"ok\":true}") != std::string::npos,
           "second response (keep-alive): " + second);
+}
+
+DGPP_TEST(http_connectionClose_closesOnceTheReplyIsSent) {
+  ServerHandle sh(/*max_connections=*/1);
+  // A one-shot reply, a stream answered at once, and one written by idle().
+  for (const auto& [path, end] :
+       {std::pair{"/hello", "{\"ok\":true}"}, std::pair{"/stream", "\r\n0\r\n\r\n"},
+        std::pair{"/drip", "\r\n0\r\n\r\n"}}) {
+    const std::string get = std::string("GET ") + path + " HTTP/1.1\r\nHost: t\r\n";
+    Client c(sh.port());  // the only place: the last client's must be free again
+    c.send_all(get + "\r\n");
+    const std::string kept = c.read_available(300);
+    require(kept.ends_with(end) && !c.closed(), "the connection stays open by default: " + kept);
+    const int before = sh.handler.requests;
+    c.send_all(get + "Connection: close\r\n\r\n" + kGetHello);
+    const std::string last = c.read_available(1000);
+    require(last.find("Connection: close\r\n") != std::string::npos && last.ends_with(end),
+            "the whole reply arrives: " + last);
+    require(c.closed(), std::string("the server closes after ") + path);
+    require(sh.handler.requests == before + 1, "a request after the last one is not read");
+  }
+}
+
+DGPP_TEST(http_connectionClose_matchesWholeOptionsAcrossRepeatedFields) {
+  ServerHandle sh;
+  const std::string get = "GET /hello HTTP/1.1\r\nHost: t\r\n";
+  const std::string last = get + "Connection: close\r\n\r\n";
+  for (const char* fields : {
+           "Connection:\tClOsE \t\r\n",
+           "connection: TE, close\r\n",
+           "Connection: , \tCLOSE\t, Upgrade,\r\n",
+           "Connection: close\r\nConnection: keep-alive\r\n",
+           "Connection: TE\r\nConnection: Upgrade, Close\r\n",
+       }) {
+    Client c(sh.port());
+    c.send_all(get + fields + "\r\n");
+    const auto reply = c.read_available(1000);
+    require(c.closed() && reply.find("Connection: close\r\n") != std::string::npos &&
+                reply.ends_with("{\"ok\":true}"),
+            std::string("close option ignored in ") + fields);
+  }
+
+  // A substring of another option must not end the first request's connection.
+  Client c(sh.port());
+  c.send_all(get + "Connection: disclose, closed, x-close\r\nConnection: keep-alive\r\n\r\n" + last);
+  const auto replies = c.read_available(1000);
+  const auto second = replies.find("HTTP/1.1 200 OK", 1);
+  require(c.closed() && second != std::string::npos &&
+              replies.find("Connection: keep-alive\r\n") < second &&
+              replies.find("Connection: close\r\n", second) != std::string::npos,
+          "only the second request closes the connection");
+}
+
+DGPP_TEST(http_connectionClose_discardsInputBeyondTheFirstRead) {
+  // Queue more than a read buffer after the final request. Closing with unread
+  // bytes can reset the connection while the reply is still in the send queue.
+  const std::string extra = "POST /echo HTTP/1.1\r\nHost: t\r\nContent-Length: 32768\r\n\r\n" +
+                            std::string(32768, 'x');
+  const std::string body(48 * 1024, 'z');
+  for (const std::string path : {"/echo", "/stream", "/drip"}) {
+    TestHandler handler;
+    const bool echo = path == "/echo";
+    HttpServer server(0, &handler, 1, "127.0.0.1", echo ? body.size() : 1024);
+    Client client(server.port(), 8 * 1024);
+    std::string request = (echo ? "POST " : "GET ") + path +
+                          " HTTP/1.1\r\nHost: t\r\nConnection: TE, close\r\n";
+    if (echo) request += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+    request += "\r\n";
+    if (echo) request += body;
+    client.send_all(request + extra);
+    std::thread loop([&] { server.serve(); });
+    const auto reply = client.read_available(2000);
+    server.stop();
+    loop.join();
+
+    require(handler.requests == 1 && client.closed(), path + " must end in EOF after one dispatch");
+    require(reply.starts_with("HTTP/1.1 200 OK\r\n") &&
+                reply.find("Connection: close\r\n\r\n") != std::string::npos &&
+                reply.find("HTTP/1.1", 1) == std::string::npos,
+            path + " must send only the requested reply");
+    require(echo ? reply.substr(reply.find("\r\n\r\n") + 4) == body
+                 : reply.ends_with("\r\n0\r\n\r\n"),
+            path + " must drain the entire reply");
+  }
+}
+
+DGPP_TEST(http_connectionClose_waitsForFragmentedBodyAndDrainsLargeReply) {
+  // Hold the final byte back, then leave the echo blocked on a small receive
+  // window while the server handles another connection.
+  const std::string body(8 * 1024 * 1024, 'z');
+  ServerHandle sh(2, body.size());
+  Client slow(sh.port(), 64 * 1024);
+  slow.send_all("POST /echo HTTP/1.1\r\nHost: t\r\nConnection: close\r\nContent-Length: " +
+                std::to_string(body.size()) + "\r\n\r\n");
+  slow.send_all(std::string_view(body).substr(0, body.size() - 1));
+  require(slow.read_available(50).empty() && !slow.closed() && sh.handler.requests == 0,
+          "close must wait for the complete request body");
+  slow.send_all("z");
+  for (int i = 0; i < 1000 && sh.handler.requests == 0; ++i)
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  require(sh.handler.requests == 1, "fragmented request dispatched");
+
+  Client other(sh.port());
+  other.send_all("GET /hello HTTP/1.1\r\nHost: t\r\nConnection: close\r\n\r\n");
+  require(other.read_available(1000).ends_with("{\"ok\":true}") && other.closed(),
+          "another connection can finish while the echo is draining");
+  const auto reply = slow.read_available(2000);
+  require(slow.closed() && reply.starts_with("HTTP/1.1 200 OK\r\n") &&
+              reply.substr(reply.find("\r\n\r\n") + 4) == body,
+          "the complete echo precedes EOF under backpressure");
+}
+
+DGPP_TEST(http_connectionClose_deferredReply_notifiesDisconnectOnceAfterTheReply) {
+  // GIVEN a handler that, like the generation service, keeps the writer after
+  // handle() returns and answers later from idle() under a disconnect tag:
+  struct DeferredHandler : HttpHandler {
+    std::atomic<int> requests{0};
+    std::atomic<int> disconnects{0};
+    std::atomic<uint64_t> last_tag{0};
+    HttpResponseWriter* pending = nullptr;  // epoll thread only
+    std::string body;
+    bool responded = false;
+    bool noticed_after_reply = false;
+
+    void handle(const HttpRequest& req, HttpResponseWriter& w) override {
+      ++requests;
+      body = req.body;
+      pending = &w;
+      w.set_stream_tag(7);
+    }
+    void idle() override {
+      if (pending == nullptr) return;
+      responded = true;
+      pending->respond(200, "text/plain", std::move(body));
+      // The server may close the connection once this pass flushes the reply.
+      pending = nullptr;
+    }
+    void on_disconnect(uint64_t tag) override {
+      ++disconnects;
+      last_tag = tag;
+      noticed_after_reply = responded;
+      pending = nullptr;
+    }
+  } handler;
+  HttpServer server(0, &handler, 1);
+  Client client(server.port());
+  // WHEN the client asks to close, then pipelines one more request anyway:
+  client.send_all(std::string("POST /deferred HTTP/1.1\r\nHost: t\r\nContent-Length: 5\r\n"
+                             "Connection: close\r\n\r\nhello") +
+                  kGetHello);
+  std::thread loop([&] { server.serve(); });
+  struct Join {
+    HttpServer& server;
+    std::thread& loop;
+    ~Join() {
+      server.stop();
+      loop.join();
+    }
+  } join{server, loop};
+  const std::string reply = client.read_available(1000);
+
+  // THEN the deferred reply arrives whole before EOF, the server's own close
+  // notifies the handler exactly once and only after the reply was written,
+  // and the pipelined request behind it is never dispatched.
+  require(reply == "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n"
+                   "Connection: close\r\n\r\nhello" &&
+              client.closed(),
+          "the deferred reply precedes EOF: " + reply);
+  require(handler.requests == 1, "a request after the closing one is not read");
+  require(handler.disconnects == 1 && handler.last_tag == 7,
+          "the server's close notifies the tagged handler exactly once");
+  require(handler.noticed_after_reply && handler.pending == nullptr,
+          "the notice follows the reply and releases the writer");
 }
 
 DGPP_TEST(http_postBody_contentLengthDeliveredVerbatim) {
