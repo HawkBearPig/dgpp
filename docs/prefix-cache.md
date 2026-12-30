@@ -290,7 +290,7 @@ value and is written as the client sent it.
 
 The memory lives on rank 0, holds up to 8 MiB of calls and forgets the least
 recently used first. A restart empties it. It applies to models whose
-template writes argument text as given, which is Amazon Ergo today.
+template writes argument text as given, which is Amazon Ergo and NemoChonk today.
 
 ## Hits inside an entry
 

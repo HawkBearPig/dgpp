@@ -191,11 +191,10 @@ class ModelFrontend {
   // template writes the generation prompt and the markers are the cuts.
   virtual int64_t self_opened_turn_marker() const { return -1; }
   // Whether the template writes a tool call's `arguments` into the prompt
-  // as they are when they arrive as a string (Ergo's does, between
-  // {"name":NAME,"arguments": and }). The service hands such a frontend
-  // the model's own text of a call it wrote earlier in place of the
-  // client's spelling of the same value (ServiceConfig::model_call_text),
-  // and a mapping otherwise.
+  // as they are when they arrive as a string (Ergo and NemoChonk do).
+  // The service hands such a frontend the model's own text of a call it
+  // wrote earlier in place of the client's spelling of the same value
+  // (ServiceConfig::model_call_text), and a mapping otherwise.
   virtual bool writes_call_arguments_as_given() const { return false; }
 };
 

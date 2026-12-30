@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -17,6 +18,7 @@
 #include "serve/checkpoint_asset.hpp"
 #include "serve/nemochonk_frontend.hpp"
 #include "serve/prompt_opening.hpp"
+#include "text/call_text.hpp"
 #include "text/tool_grammar.hpp"
 
 namespace {
@@ -285,6 +287,137 @@ void check_message_order(const dgpp::serve::NemoChonkFrontend& frontend) {
   reject({user, reply}, "final user message or tool result");
 }
 
+// Mirror GenerationService::parse_chat(): parse raw OpenAI string arguments
+// into JSON objects before handing them to prepare_chat().
+dgpp::minijson::Value parse_openai_arguments(
+    const dgpp::minijson::Value& root,
+    std::deque<dgpp::minijson::ParseResult>* parsed_args) {
+  std::vector<dgpp::minijson::Member> root_members;
+  for (const auto& m : root.members()) {
+    if (m.key != "messages") {
+      root_members.push_back(m);
+      continue;
+    }
+    std::vector<dgpp::minijson::Value> msgs;
+    for (const auto& msg : m.value.items()) {
+      const auto* tcs = msg.find("tool_calls");
+      if (!tcs || !tcs->is_array()) {
+        msgs.push_back(msg);
+        continue;
+      }
+      std::vector<dgpp::minijson::Value> calls;
+      for (const auto& tc : tcs->items()) {
+        const auto* fn = tc.find("function");
+        const auto* args = fn ? fn->find("arguments") : nullptr;
+        if (!fn || !args || !args->is_string()) {
+          calls.push_back(tc);
+          continue;
+        }
+        parsed_args->push_back(dgpp::minijson::parse(args->as_string()));
+        std::vector<dgpp::minijson::Member> fn_m;
+        for (const auto& fm : fn->members())
+          fn_m.push_back(fm.key == "arguments"
+                             ? dgpp::minijson::Member{"arguments", parsed_args->back().root}
+                             : fm);
+        std::vector<dgpp::minijson::Member> tc_m;
+        for (const auto& tm : tc.members())
+          tc_m.push_back(tm.key == "function"
+                             ? dgpp::minijson::Member{"function", dgpp::minijson::Value::make_object(std::move(fn_m))}
+                             : tm);
+        calls.push_back(dgpp::minijson::Value::make_object(std::move(tc_m)));
+      }
+      std::vector<dgpp::minijson::Member> msg_m;
+      for (const auto& mm : msg.members())
+        msg_m.push_back(mm.key == "tool_calls"
+                            ? dgpp::minijson::Member{"tool_calls", dgpp::minijson::Value::make_array(std::move(calls))}
+                            : mm);
+      msgs.push_back(dgpp::minijson::Value::make_object(std::move(msg_m)));
+    }
+    root_members.push_back({"messages", dgpp::minijson::Value::make_array(std::move(msgs))});
+  }
+  return dgpp::minijson::Value::make_object(std::move(root_members));
+}
+
+void check_call_text(const dgpp::serve::NemoChonkFrontend& frontend, const dgpp::text::Tokenizer& tok) {
+  using dgpp::minijson::parse;
+  check(frontend.writes_call_arguments_as_given(),
+        "NemoChonk must enable CallTextMemory for recalled tool arguments");
+  const auto as_object = frontend.render_chat(parse(
+      R"({"messages":[{"role":"user","content":"Go"},{"role":"assistant","content":"",)"
+      R"("tool_calls":[{"id":"c1","type":"function","function":{"name":"edit","arguments":{"b":2,"a":1}}}]},)"
+      R"({"role":"tool","tool_call_id":"c1","content":"ok"}]})").root);
+  check(as_object.find(R"([ARGS]{"b": 2, "a": 1})") != std::string::npos,
+        "object arguments serialize in mistral-common format");
+  const auto as_string = frontend.render_chat(parse(
+      R"({"messages":[{"role":"user","content":"Go"},{"role":"assistant","content":"",)"
+      R"("tool_calls":[{"id":"c1","type":"function","function":{"name":"edit","arguments":"{\"a\":1,\"b\":2}"}}]},)"
+      R"({"role":"tool","tool_call_id":"c1","content":"ok"}]})").root);
+  check(as_string.find(R"([ARGS]{"a":1,"b":2})") != std::string::npos,
+        "recalled string arguments are emitted verbatim");
+  // Full roundtrip: ToolCallParser captures raw model_arguments -> CallTextMemory
+  // recalls it when the client returns reordered keys -> prepare_chat repeats the
+  // exact token sequence the model originally generated.
+  {
+    using namespace dgpp::text;
+    const std::string model_args = R"({"b":2,"a":1})";
+    std::vector<int64_t> emitted = {9};
+    for (int64_t id : tok.encode_content("edit")) emitted.push_back(id);
+    emitted.push_back(32);
+    for (int64_t id : tok.encode_content(model_args)) emitted.push_back(id);
+    ToolCallParser::Options options;
+    options.start_in_reasoning = false;
+    ToolCallParser parser(dgpp::serve::NemoChonkFrontend::controls(),
+                          [&](const auto& ids) { return tok.decode(ids); }, {}, options);
+    std::vector<ToolCallParser::Event> events;
+    for (int64_t id : emitted) parser.feed(id, &events);
+    parser.finish(&events);
+    check(events.size() == 1 && events[0].kind == ToolCallParser::Event::Kind::kToolCall &&
+              events[0].call.model_arguments == model_args,
+          "NemoChonk ToolCallParser must capture raw model_arguments");
+    CallTextMemory mem;
+    mem.remember(events[0].call.name, events[0].call.model_arguments);
+    const auto client_args = parse(R"({"a": 1, "b": 2})");
+    const auto recalled = mem.recall("edit", client_args.root);
+    check(recalled.has_value() && *recalled == model_args,
+          "CallTextMemory must recall model spelling for reordered keys");
+    const auto build_turn = [&](const dgpp::minijson::Value& arg_val) {
+      using dgpp::minijson::Member;
+      using dgpp::minijson::Value;
+      Value fn = Value::make_object({Member{"name", Value::make_string("edit")}, Member{"arguments", arg_val}});
+      Value tc = Value::make_object({Member{"id", Value::make_string("c1")},
+                                     Member{"type", Value::make_string("function")},
+                                     Member{"function", std::move(fn)}});
+      Value user = Value::make_object({Member{"role", Value::make_string("user")},
+                                       Member{"content", Value::make_string("Go")}});
+      Value assistant = Value::make_object({Member{"role", Value::make_string("assistant")},
+                                            Member{"content", Value::make_string("")},
+                                            Member{"tool_calls", Value::make_array({std::move(tc)})}});
+      Value tool = Value::make_object({Member{"role", Value::make_string("tool")},
+                                       Member{"tool_call_id", Value::make_string("c1")},
+                                       Member{"content", Value::make_string("ok")}});
+      return Value::make_object({Member{"messages", Value::make_array({std::move(user), std::move(assistant), std::move(tool)})}});
+    };
+    const auto unrecalled_tokens = frontend.prepare_chat(build_turn(client_args.root)).tokens;
+    check(std::search(unrecalled_tokens.begin(), unrecalled_tokens.end(), emitted.begin(), emitted.end()) ==
+              unrecalled_tokens.end(),
+          "without recall, reordered client arguments diverge from emitted tokens");
+    const auto recalled_tokens = frontend.prepare_chat(build_turn(dgpp::minijson::Value::make_string(*recalled))).tokens;
+    check(std::search(recalled_tokens.begin(), recalled_tokens.end(), emitted.begin(), emitted.end()) !=
+              recalled_tokens.end(),
+          "recalled NemoChonk tool call must repeat the model's exact token IDs");
+  }
+  bool rejected = false;
+  try {
+    (void)frontend.prepare_chat(parse(
+        R"({"messages":[{"role":"user","content":"Go"},{"role":"assistant","content":"",)"
+        R"("tool_calls":[{"id":"c1","type":"function","function":{"name":"edit","arguments":"[1,2]"}}]},)"
+        R"({"role":"tool","tool_call_id":"c1","content":"ok"}]})").root);
+  } catch (const std::invalid_argument&) {
+    rejected = true;
+  }
+  check(rejected, "non-object string arguments must be refused");
+}
+
 void check_tools(const dgpp::text::Tokenizer& tok) {
   using namespace dgpp::text;
   const auto markers = dgpp::serve::NemoChonkFrontend::controls();
@@ -319,6 +452,7 @@ void check_tools(const dgpp::text::Tokenizer& tok) {
   for (const auto& e : events) {
     check(e.kind == ToolCallParser::Event::Kind::kToolCall && e.call.name == "weather", "wrong function");
     check(dgpp::minijson::parse(e.call.arguments).root.at("city").as_string() == "a}b", "truncated arguments");
+    check(e.call.model_arguments == R"({"city":"a}b"})", "model_arguments must preserve raw call text");
   }
 }
 }  // namespace
@@ -396,7 +530,8 @@ int main(int argc, char** argv) try {
   while (std::getline(file, line)) {
     const auto doc = dgpp::minijson::parse(line);
     const auto& ref = doc.root.at("tokens").items();
-    const auto input = frontend.prepare_chat(doc.root);
+    std::deque<dgpp::minijson::ParseResult> parsed_args;
+    const auto input = frontend.prepare_chat(parse_openai_arguments(doc.root, &parsed_args));
     const auto& got = input.tokens;
     if (std::any_of(ref.begin(), ref.end(), [](const auto& id) { return id.as_int() == 10; })) {
       check(input.images.size() == 1, "missing image");
@@ -417,6 +552,7 @@ int main(int argc, char** argv) try {
   check(count >= 16, "empty or incomplete Tekken fixture");
   check_opening(frontend);
   check_message_order(frontend);
+  check_call_text(frontend, tok);
   check_tools(tok);
   return 0;
 } catch (const std::exception& e) {
