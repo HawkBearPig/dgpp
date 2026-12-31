@@ -444,6 +444,10 @@ void test_settings_handshake() {
     baseline.window_prefix_histories = 0;
     require(canonical_world_config(got, 0) != canonical_world_config(baseline, 0),
             "the window target belongs to the world settings");
+    auto sparse = got;
+    sparse.prefill_sparse_cuts = !got.prefill_sparse_cuts;
+    require(canonical_world_config(got, 0) != canonical_world_config(sparse, 0),
+            "the sparse cuts belong to the world settings");
     baseline.windowed_kv = baseline.dflash_attention_mix = false;
     for (bool window : {false, true}) {
       auto changed = baseline;
@@ -603,6 +607,7 @@ void test_journal_codec() {
     // a record without the keys decodes to what such a rank 0 ran.
     dgpp::sched::AdmissionPolicy entry_policy;
     entry_policy.prefix_min_tokens = 1024;
+    entry_policy.prefill_sparse_cuts = true;
     entry_policy.prefix_head_snapshots = true;
     entry_policy.prefix_pin_max_pct = 25;
     entry_policy.prefix_partial_hits = true;
@@ -611,14 +616,15 @@ void test_journal_codec() {
     const auto entry_warm =
         dgpp::serve::decode_journal_line(dgpp::serve::encode_journal_warm(entry_policy));
     require(entry_warm.admission == entry_policy && fixed_warm.admission.prefix_min_tokens == 0 &&
+                !fixed_warm.admission.prefill_sparse_cuts &&
                 !fixed_warm.admission.prefix_head_snapshots &&
                 !fixed_warm.admission.prefix_partial_hits &&
                 !fixed_warm.admission.prefix_shared_read &&
                 !fixed_warm.admission.prefix_tail_snapshots,
             "the prefix entry floor, the head cut, the hit inside an entry and the snapshot behind an answer's "
             "last step round-trip; old records carry none");
-    for (const std::string bad : {R"("pmin":-1)", R"("phead":2)", R"("ppin":101)", R"("ppart":2)",
-                                  R"("pshare":2)", R"("ptail":2)"}) {
+    for (const std::string bad : {R"("pmin":-1)", R"("psparse":2)", R"("phead":2)", R"("ppin":101)",
+                                  R"("ppart":2)", R"("pshare":2)", R"("ptail":2)"}) {
       bool rejected = false;
       try {
         (void)dgpp::serve::decode_journal_line(R"({"op":"warm","adm":0,"win":256,)" + bad + "}");
@@ -684,6 +690,7 @@ void test_journal_codec() {
     ws.prefill_latency = {20, 4, 50, 512, 1536, 2048};
     ws.prefill_early_admission = true;
     ws.prefix_min_tokens = 1024;
+    ws.prefill_sparse_cuts = true;
     ws.prefix_head_snapshots = true;
     ws.prefix_partial_hits = true;
     ws.prefix_shared_read = true;
@@ -756,12 +763,14 @@ void test_journal_codec() {
       // key: no floor, no head cut, what that rank 0 ran.
       auto plain = ws;
       plain.prefix_min_tokens = 0;
+      plain.prefill_sparse_cuts = false;
       plain.prefix_head_snapshots = false;
       plain.prefix_partial_hits = false;
       plain.prefix_shared_read = false;
       plain.prefix_tail_snapshots = false;
       const std::string line = dgpp::serve::encode_journal_settings(plain);
       require(line.find("\"pmin\"") == std::string::npos &&
+                  line.find("\"psparse\"") == std::string::npos &&
                   line.find("\"phead\"") == std::string::npos &&
                   line.find("\"ppart\"") == std::string::npos &&
                   line.find("\"pshare\"") == std::string::npos &&
@@ -769,6 +778,7 @@ void test_journal_codec() {
               "codec: the entry policy's keys are absent when it is off");
       const auto decoded = dgpp::serve::decode_journal_line(line);
       require(decoded.world_settings.prefix_min_tokens == 0 &&
+                  !decoded.world_settings.prefill_sparse_cuts &&
                   !decoded.world_settings.prefix_head_snapshots &&
                   !decoded.world_settings.prefix_partial_hits &&
                   !decoded.world_settings.prefix_shared_read &&
@@ -2951,4 +2961,84 @@ DGPP_TEST(fabric_serve_runtime_adapter_settings_identity) {
   const auto decoded = dgpp::serve::decode_journal_line(wire);
   require(decoded.world_settings.runtime_adapter_id == settings.runtime_adapter_id,
           "runtime adapter identity survives settings handshake");
+}
+
+DGPP_TEST(fabric_serve_peer_replays_sparse_cuts_with_identical_stops) {
+  struct SparseEngine : FakeEngine {
+    std::vector<int64_t> last_boundaries;
+    SparseEngine() : FakeEngine(2, 200, 4) {}
+    dgpp::sched::SchedulerEngine::PrefixInfo prefix_info() const override {
+      auto info = FakeEngine::prefix_info();
+      info.arena_slots = 8;
+      info.align = 4;
+      info.chunk_tokens = 2048;
+      return info;
+    }
+    int32_t prefill_cached(int req, const std::vector<int64_t>& prompt,
+                           dgpp::sched::SchedulerEngine::PrefixPrefill* plan) override {
+      last_boundaries = plan->boundaries ? *plan->boundaries : std::vector<int64_t>{};
+      const int32_t tok = FakeEngine::prefill_cached(req, prompt, plan);
+      if (plan->head_snap_slot >= 0) {
+        prefix_snapshot(req, plan->head_snap_slot, plan->head_snap_position);
+        plan->head_snap_taken = true;
+      }
+      if (plan->tools_snap_slot >= 0) {
+        prefix_snapshot(req, plan->tools_snap_slot, plan->tools_snap_position);
+        plan->tools_snap_taken = true;
+      }
+      return tok;
+    }
+  };
+  SparseEngine leader_engine, peer_engine;
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefix_head_snapshots = true;
+  policy.prefix_min_tokens = 8;
+  policy.prefill_sparse_cuts = true;
+  dgpp::sched::Scheduler leader(&leader_engine, {kFakeEos}, 8, policy);
+  dgpp::serve::OpStreamObserver leader_ops, peer_ops;
+  leader.set_observer(&leader_ops);
+
+  dgpp::serve::JournalWriter writer(0);
+  dgpp::serve::JournalReader reader("127.0.0.1", writer.port(), 5000, 1);
+  writer.accept_peers(2, 5000);
+  writer.broadcast(dgpp::serve::encode_journal_warm(policy));
+
+  dgpp::sched::AdmissionPolicy peer_policy;
+  require(dgpp::serve::wait_journal_warm(&reader, [] { return false; }, &peer_policy),
+          "peer receives warm record");
+  require(peer_policy.prefill_sparse_cuts, "peer receives prefill_sparse_cuts=true");
+  dgpp::sched::Scheduler peer(&peer_engine, {kFakeEos}, 8, peer_policy);
+  peer.set_observer(&peer_ops);
+
+  dgpp::sched::SchedulerRequest spec;
+  spec.id = "sparse-1";
+  spec.prompt.resize(62);
+  for (int64_t i = 0; i < 62; ++i) spec.prompt[static_cast<size_t>(i)] = 100 + i;
+  spec.boundaries = {12, 20, 28, 36, 44, 60};
+  spec.head_boundary = 20;
+  spec.max_steps = 2;
+
+  leader.submit(spec);
+  dgpp::serve::GenerationService::PassEvents ev;
+  ev.submits.push_back(spec);
+  writer.broadcast(dgpp::serve::encode_journal_tick(ev));
+  leader.tick();
+  while (leader.has_pending()) {
+    dgpp::serve::GenerationService::PassEvents next;
+    next.has_op_digest = true;
+    next.op_digest = leader_ops.digest();
+    writer.broadcast(dgpp::serve::encode_journal_tick(next));
+    leader.tick();
+  }
+  writer.broadcast(dgpp::serve::encode_journal_stop());
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+  dgpp::serve::run_journal_peer(&peer, &reader,
+                                [&] { return std::chrono::steady_clock::now() >= deadline; },
+                                nullptr, 20, &peer_ops);
+  const std::vector<int64_t> expected = {12, 20, 60};
+  require(leader_engine.last_boundaries == expected && peer_engine.last_boundaries == expected,
+          "leader and peer both walk sparse boundaries {12, 20, 60}");
+  require(leader_ops.digest() == peer_ops.digest(),
+          "leader and peer op-stream digests agree under prefill_sparse_cuts");
 }

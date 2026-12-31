@@ -1949,6 +1949,15 @@ cuts. An attach followed by suffix prefill therefore uses the same chunk
 sequence as a cold prefill, preserving its arithmetic. Merely matching
 token IDs at an arbitrary position would not establish that property.
 
+With `engine.prefill_sparse_cuts` (off by default), prefill stops at a
+structural boundary only where a head, tools or deepest-cut snapshot can
+stand; the regular chunk boundaries are unchanged. The choice depends on the
+prompt alone, so under a prefill budget an opted-out request walks the chunks
+of a cold cached one.
+Lookup still considers every cut. A prompt that attaches at a boundary its own
+cold walk would run through reads its suffix in other chunks, so this key gives
+up the attach-to-cold equivalence above.
+
 **Snapshot lifecycle.** A cold prefill saves its deepest reusable cut.
 Prompts of at least four regular chunks also save one earlier chunk cut,
 `(floor(prompt_tokens / chunk_tokens) - 1) * chunk_tokens`, when it lies

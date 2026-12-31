@@ -2604,6 +2604,8 @@ int main(int argc, char** argv) {
       "  [--prefill-initial-tokens N (256)]: initial automatic budget, adjusted to engine geometry\n"
       "  [--prefill-early-admission | --no-prefill-early-admission]: let queued\n"
       "    short text join an in-flight prefill (default follows engine mixed-execution support)\n"
+      "  [--prefill-sparse-cuts | --no-prefill-sparse-cuts (default off)]: of the message\n"
+      "    boundaries, end a prefill chunk only at those a snapshot can be saved at\n"
       "  [--prefix-min-tokens N (default 1024)]: no prefix-cache entry below this position; a\n"
       "    short prompt attaches to what exists but never takes a snapshot slot\n"
       "  [--prefix-head-snapshots | --no-prefix-head-snapshots (default on)]: a cold prompt\n"
@@ -2736,6 +2738,7 @@ int main(int argc, char** argv) {
   // and a cold prompt keeps the cut where its opening ends.
   int prefix_min_tokens = 1024;
   bool prefix_head_snapshots = true;
+  bool prefill_sparse_cuts = false;
   bool prefix_partial_hits = true;
   bool prefix_shared_read = false;
   bool prefix_tail_snapshots = true;
@@ -2983,6 +2986,7 @@ int main(int argc, char** argv) {
     prefill_latency = e.prefill_latency;
     prefill_early_admission_override = e.prefill_early_admission;
     prefix_min_tokens = e.prefix_min_tokens;
+    prefill_sparse_cuts = e.prefill_sparse_cuts;
     prefix_head_snapshots = e.prefix_head_snapshots;
     prefix_partial_hits = e.prefix_partial_hits;
     prefix_shared_read = e.prefix_shared_read;
@@ -3193,6 +3197,8 @@ int main(int argc, char** argv) {
     }
     else if (a == "--prefill-early-admission") prefill_early_admission_override = true;
     else if (a == "--no-prefill-early-admission") prefill_early_admission_override = false;
+    else if (a == "--prefill-sparse-cuts") prefill_sparse_cuts = true;
+    else if (a == "--no-prefill-sparse-cuts") prefill_sparse_cuts = false;
     else if (a == "--prefix-min-tokens") prefix_min_tokens = std::stoi(next());
     else if (a == "--prefix-head-snapshots") prefix_head_snapshots = true;
     else if (a == "--no-prefix-head-snapshots") prefix_head_snapshots = false;
@@ -3513,6 +3519,7 @@ int main(int argc, char** argv) {
     ws.prefill_latency = prefill_latency;
     ws.prefill_early_admission = prefill_early_admission_override;
     ws.prefix_min_tokens = prefix_min_tokens;
+    ws.prefill_sparse_cuts = prefill_sparse_cuts;
     ws.prefix_head_snapshots = prefix_head_snapshots;
     ws.prefix_partial_hits = prefix_partial_hits;
     ws.prefix_shared_read = prefix_shared_read;
@@ -3719,6 +3726,7 @@ int main(int argc, char** argv) {
         prefill_latency = ws.prefill_latency;
         prefill_early_admission_override = ws.prefill_early_admission;
         prefix_min_tokens = ws.prefix_min_tokens;
+        prefill_sparse_cuts = ws.prefill_sparse_cuts;
         prefix_head_snapshots = ws.prefix_head_snapshots;
         prefix_partial_hits = ws.prefix_partial_hits;
         prefix_shared_read = ws.prefix_shared_read;
@@ -5067,6 +5075,7 @@ int main(int argc, char** argv) {
     knobs.admission.first_token_target_ms = first_token_target_ms;
     knobs.admission.prefill_latency = prefill_latency;
     knobs.admission.prefix_min_tokens = prefix_min_tokens;
+    knobs.admission.prefill_sparse_cuts = prefill_sparse_cuts;
     knobs.admission.prefix_head_snapshots = prefix_head_snapshots;
     knobs.admission.prefix_partial_hits = prefix_partial_hits;
     knobs.admission.prefix_shared_read = prefix_shared_read;

@@ -348,11 +348,7 @@ Scheduler::PrefixPlan Scheduler::plan_prefix(const Request& r) const {
     // below the floor is passed over: a template may write a short block, then
     // the tools, then the system prompt, and a conversation with the same tools
     // under another system prompt attaches behind the tools.
-    int64_t first = 0;
-    for (const int64_t b : r.spec.boundaries) {
-      first = (b / align) * align;
-      if (first > 0 && (opening == 0 || first >= floor_tokens)) break;
-    }
+    const int64_t first = first_boundary(r);
     const int64_t head = opening > 0 ? opening : first;
     if (head > 0 && usable(head)) plan.head_snap_position = head;
     if (first > 0 && first < opening && usable(first)) plan.tools_snap_position = first;
@@ -365,6 +361,16 @@ Scheduler::PrefixPlan Scheduler::plan_prefix(const Request& r) const {
     if (d >= 0 && disk_.entry(d).position > plan.attach_position) plan.disk_entry = d;
   }
   return plan;
+}
+
+int64_t Scheduler::first_boundary(const Request& r) const {
+  const int64_t align = cache_.config().align;
+  const bool opening = r.spec.head_boundary >= align;
+  for (const int64_t b : r.spec.boundaries) {
+    const int64_t at = (b / align) * align;
+    if (at > 0 && (!opening || at >= policy_.prefix_min_tokens)) return at;
+  }
+  return 0;
 }
 
 std::vector<int64_t> Scheduler::cut_boundaries(const Request& r) const {
@@ -382,6 +388,21 @@ std::vector<int64_t> Scheduler::cut_boundaries(const Request& r) const {
     const int64_t image = align > 0 ? (b / align) * align : b;
     if (image >= policy_.prefix_min_tokens) out.push_back(b);
   }
+  if (!policy_.prefill_sparse_cuts || out.empty()) return out;
+  // Every stop is a forward of its own, however few tokens it reads: keep
+  // those plan_prefix can save a snapshot at (the opening's end, the boundary
+  // before it, the last one). The choice reads the prompt alone, never the
+  // cache, so an opted-out or evicted prompt walks the same chunks. The
+  // lookup still tries every boundary (r.cuts).
+  const bool heads = policy_.prefix_head_snapshots && prefix_info_.body_snapshots;
+  const int64_t last = out.back(), first = first_boundary(r);
+  const int64_t opening = r.spec.head_boundary > 0 ? (r.spec.head_boundary / align) * align : 0;
+  std::erase_if(out, [&](int64_t b) {
+    const int64_t at = (b / align) * align;
+    const bool head =
+        (opening > 0 && at == opening) || (first > 0 && at == first && (opening == 0 || first < opening));
+    return b != last && !(heads && head);
+  });
   return out;
 }
 

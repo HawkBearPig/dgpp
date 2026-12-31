@@ -7137,6 +7137,66 @@ DGPP_TEST(glm_tp_prefix_cache_opening_snapshots_match_cold) {
     }
 }
 
+// engine.prefill_sparse_cuts on a prompt with a boundary at every block: the
+// walk runs through the boundaries no snapshot can stand at. The model
+// refuses a snapshot where no chunk ends, a reply behind the tools or the
+// system prompt is the cold one, and with a prefill budget a request that
+// opts out of the cache answers as a cold cached one. (Without a budget an
+// opted-out prompt is read whole, by the engine's plain prefill.)
+DGPP_TEST(glm_tp_prefix_cache_sparse_cuts_match_cold) {
+  for (const bool graph : {false, true})
+    for (const int budget : {0, 8}) {
+      const std::string label =
+          std::string(graph ? " (graph" : " (eager") + ", budget " + std::to_string(budget) + "): ";
+      int64_t steps[2] = {0, 0};
+      for (const bool sparse : {false, true}) {
+        dgpp::sched::AdmissionPolicy policy;
+        policy.prefix_head_snapshots = true;
+        policy.prefill_budget_tokens = budget;
+        policy.prefill_sparse_cuts = sparse;
+        const auto submit = [](dgpp::sched::Scheduler& sched, const std::string& id, size_t from,
+                               bool no_cache) {
+          auto r = OpeningRig::request(id, from, no_cache);
+          r.boundaries = {9, 21, 25, 29, 33, 37, 41};
+          sched.submit(r);
+          sched.run_to_completion();
+          return sched.results().back().generated;
+        };
+        std::vector<int64_t> tools, system;
+        OpeningRig::run(graph, policy, [&](dgpp::sched::Scheduler& sched, OpeningRig::Ops& ops) {
+          submit(sched, "first", 43, false);
+          steps[sparse] = sched.meters().prefill_chunk_steps;
+          for (const std::string at : {"8", "20", "40"})
+            require(ops.ops.find("first:snapshot@" + at + " ") != std::string::npos,
+                    "no snapshot at " + at + label + ops.ops);
+          tools = submit(sched, "tools", 10, false);
+          system = submit(sched, "system", 22, false);
+          require(ops.ops.find("tools:attach@8 ") != std::string::npos &&
+                      ops.ops.find("system:attach@20 ") != std::string::npos,
+                  "the attaches" + label + ops.ops);
+        });
+        const auto cold = [&](size_t from, bool no_cache) {
+          std::vector<int64_t> out;
+          OpeningRig::run(graph, policy, [&](dgpp::sched::Scheduler& sched, OpeningRig::Ops&) {
+            out = submit(sched, "cold", from, no_cache);
+          });
+          return out;
+        };
+        require(tools.size() == 6 && tools == cold(10, false) &&
+                    (budget == 0 || tools == cold(10, true)),
+                "the answer behind the tools" + label);
+        require(system.size() == 6 && system == cold(22, false) &&
+                    (budget == 0 || system == cold(22, true)),
+                "the answer behind the system prompt" + label);
+        require(tools != system, "the two prompts have different answers" + label);
+      }
+      if (budget > 0)
+        require(steps[1] < steps[0], "sparse cuts read the prompt in fewer steps" + label +
+                                         std::to_string(steps[1]) + " against " +
+                                         std::to_string(steps[0]));
+    }
+}
+
 // Two conversations arrive together under one opening. The second attaches to
 // the opening's snapshot while the first is still being read, and both answer
 // as they do cold.

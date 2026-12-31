@@ -177,6 +177,22 @@ whose prefill cannot take extra cuts (DeepSeek's bounded prefill).
 `/v1/metrics` reports `min_tokens`, `head_cuts` and the `head_snapshots`
 taken under `prefix_cache`.
 
+## Fewer stops in long conversations
+
+By default prefill stops at every message boundary, and each stop is a
+forward of its own. A prompt of many short messages is therefore read in many
+short forwards. `engine.prefill_sparse_cuts` (`--prefill-sparse-cuts`) stops
+only at the boundaries where a snapshot can be saved: the end of the tools, the
+end of the opening and the last one. Cached entries are still found at every
+boundary.
+
+The default is off. A chat that is generating while another reads a long
+conversation gets larger prefill chunks between its steps, up to the
+[latency targets](configuration.md#prefill-scheduling). A resumed prompt can
+also be read in other chunks than a cold one, so a greedy answer can take
+another wording at a near tie. `/v1/metrics` reports `sparse_cuts_on` under
+`prefix_cache`.
+
 ## Openings read once
 
 When several text chats start with the same tools and system messages,

@@ -124,12 +124,15 @@ def main():
     advisory = []
     rng = random.Random(args.seed)
     model = served_model(args.host, args.port)
-    # A hit inside an entry starts its suffix where the prompts part, so a
-    # repeat can walk other chunks than the first answer's walk did.
-    partial_hits = bool(chk.metrics(args.host, args.port).get("prefix_cache", {}).get("partial_hits_on"))
-    strict = (args.clients <= 1 and not partial_hits) or args.strict_transcripts
-    if partial_hits and not args.strict_transcripts:
-        print("NOTE: the world attaches inside cached entries (engine.prefix_partial_hits); transcript "
+    # A hit inside an entry or sparse prefill cuts start a resumed suffix on
+    # other chunks than the first answer's cold walk did.
+    pc_metrics = chk.metrics(args.host, args.port).get("prefix_cache", {})
+    partial_hits = bool(pc_metrics.get("partial_hits_on"))
+    sparse_cuts = bool(pc_metrics.get("sparse_cuts_on"))
+    strict = (args.clients <= 1 and not partial_hits and not sparse_cuts) or args.strict_transcripts
+    if (partial_hits or sparse_cuts) and not args.strict_transcripts:
+        print("NOTE: the world uses off-cut attaches or sparse prefill cuts "
+              "(engine.prefix_partial_hits / engine.prefill_sparse_cuts); transcript "
               "mismatches are advisory, as under several clients", flush=True)
     adm = chk.metrics(args.host, args.port)["service"]["admission"]
     if "nvme_cache" not in chk.metrics(args.host, args.port):

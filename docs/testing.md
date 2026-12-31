@@ -334,7 +334,10 @@ Where the head cut stands is covered by `scheduler_test`
 (`serve_openingBoundary_`), `chat_template_test` and `nemochonk_test` (the
 opening in the real templates) and `glm_tp_test`
 (`DGPP_TEST_FILTER=opening_snapshots`: replies behind each snapshot against
-an empty cache, on both engines).
+an empty cache, on both engines). For `engine.prefill_sparse_cuts`,
+`scheduler_test` (`sparseCuts`) checks the stops and the reuse, the random
+cache tests vary the key, and `glm_tp_test` (`DGPP_TEST_FILTER=sparse_cuts`)
+compares the replies on the GPU.
 
 For [shared reads](prefix-cache.md#openings-read-once), the
 `scheduler_prefixCache_sharedOpening` cases cover draft lookahead, a head

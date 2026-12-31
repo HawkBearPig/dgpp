@@ -472,6 +472,7 @@ std::string encode_journal_warm(const dgpp::sched::AdmissionPolicy& policy,
   if (policy.prefill_early_admission) out += ",\"pfearly\":1";
   if (policy.prefix_min_tokens > 0) out += ",\"pmin\":" + std::to_string(policy.prefix_min_tokens);
   if (policy.prefix_head_snapshots) out += ",\"phead\":1";
+  if (policy.prefill_sparse_cuts) out += ",\"psparse\":1";
   if (policy.prefix_partial_hits) out += ",\"ppart\":1";
   if (policy.prefix_shared_read) out += ",\"pshare\":1";
   if (policy.prefix_tail_snapshots) out += ",\"ptail\":1";
@@ -554,6 +555,7 @@ std::string canonical_world_config(const WorldSettings& s, uint16_t journal_port
          // On by default and absent from the line then, so a world that
          // leaves it alone keeps the identity it had before the key.
          (s.prefix_tail_snapshots ? "" : " ptail=0") +
+         (s.prefill_sparse_cuts ? " psparse=1" : "") +
          // Both the KV layout and the features stored in draft planes
          // belong to the identity of a persisted prefix.
          (s.window_prefix_histories ? std::format(" wph={}", s.window_prefix_histories) : std::string()) +
@@ -611,6 +613,7 @@ std::string encode_journal_settings(const WorldSettings& s) {
   else if (*s.prefill_early_admission) out += ",\"pfearly\":1";
   if (s.prefix_min_tokens > 0) out += ",\"pmin\":" + std::to_string(s.prefix_min_tokens);
   if (s.prefix_head_snapshots) out += ",\"phead\":1";
+  if (s.prefill_sparse_cuts) out += ",\"psparse\":1";
   if (s.prefix_partial_hits) out += ",\"ppart\":1";
   if (s.prefix_shared_read) out += ",\"pshare\":1";
   if (s.prefix_tail_snapshots) out += ",\"ptail\":1";
@@ -957,6 +960,11 @@ JournalRecord decode_journal_line(std::string_view line) {
     }
     // The prefix cache's entry policy (2026-09-28): records before it carry
     // neither key — no floor, no head cut, what such a rank 0 ran.
+    if (const auto* sparse = v.find("psparse")) {
+      if (!sparse->is_number() || (sparse->as_int() != 0 && sparse->as_int() != 1))
+        throw std::runtime_error("journal: settings record with a bad sparse-cuts flag");
+      s.prefill_sparse_cuts = sparse->as_int() == 1;
+    }
     if (const auto* pmin = v.find("pmin")) {
       if (!pmin->is_number() || pmin->as_int() < 0 || pmin->as_int() > (1 << 30))
         throw std::runtime_error("journal: settings record with a bad prefix entry floor");
@@ -1272,6 +1280,11 @@ JournalRecord decode_journal_line(std::string_view line) {
         if (!early->is_number() || (early->as_int() != 0 && early->as_int() != 1))
           throw std::runtime_error("journal: warm record with a bad early-prefill-admission flag");
         rec.admission.prefill_early_admission = early->as_int() == 1;
+      }
+      if (const auto* sparse = v.find("psparse")) {
+        if (!sparse->is_number() || (sparse->as_int() != 0 && sparse->as_int() != 1))
+          throw std::runtime_error("journal: warm record with a bad sparse-cuts flag");
+        rec.admission.prefill_sparse_cuts = sparse->as_int() == 1;
       }
       if (const auto* pmin = v.find("pmin")) {
         if (!pmin->is_number() || pmin->as_int() < 0 || pmin->as_int() > (1 << 30))
