@@ -45,6 +45,9 @@ and function tools. Set `reasoning_effort` to `low`, `high` or `max`.
 The default is `high`. The sampling defaults are temperature 1, top-p 1
 and min-p 0.005. Temperature zero gives greedy decoding.
 
+Return each assistant message with its `reasoning_content`. The prompt then
+keeps the model's reasoning, as Mistral's tokenizer library does.
+
 Nano can spend its [output budget](../optimizing_performance.md#output-and-reasoning)
 on reasoning before producing a visible answer. In a one-node greedy
 image test, repeating `Context.` 1,200 times led to repeated text during

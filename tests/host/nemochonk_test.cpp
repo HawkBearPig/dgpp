@@ -285,6 +285,45 @@ void check_message_order(const dgpp::serve::NemoChonkFrontend& frontend) {
   reject({user, reply}, "final user message or tool result");
 }
 
+void check_reasoning(const dgpp::serve::NemoChonkFrontend& frontend) {
+  using dgpp::minijson::parse;
+  const auto tokens_of = [&](const char* json) { return frontend.prepare_chat(parse(json).root).tokens; };
+  const auto plain = tokens_of(
+      R"({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello."},{"role":"user","content":"Next"}]})");
+  check(tokens_of(R"({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","reasoning_content":"","content":"Hello."},{"role":"user","content":"Next"}]})") ==
+            plain,
+        "empty reasoning_content must not emit [THINK][/THINK]");
+  check(tokens_of(R"({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","reasoning_content":null,"content":"Hello."},{"role":"user","content":"Next"}]})") ==
+            plain,
+        "null reasoning_content must not emit [THINK][/THINK]");
+  const auto with_array = tokens_of(
+      R"({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","reasoning_content":"Plan.","content":[{"type":"text","text":"Hello."}]},{"role":"user","content":"Next"}]})");
+  const auto with_string = tokens_of(
+      R"({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","reasoning_content":"Plan.","content":"Hello."},{"role":"user","content":"Next"}]})");
+  check(with_array == with_string, "assistant text parts render alongside reasoning_content");
+  const auto reasoning_only = tokens_of(
+      R"({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","reasoning_content":"Plan.","content":""},{"role":"user","content":"Next"}]})");
+  check(std::find(reasoning_only.begin(), reasoning_only.end(), 34) != reasoning_only.end() &&
+            std::find(reasoning_only.begin(), reasoning_only.end(), 35) != reasoning_only.end(),
+        "reasoning-only turn emits [THINK]...[/THINK]");
+  bool rejected = false;
+  try {
+    (void)tokens_of(
+        R"({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","reasoning_content":123,"content":"Hello."},{"role":"user","content":"Next"}]})");
+  } catch (const std::invalid_argument& e) {
+    rejected = std::string_view(e.what()).find("messages[1]") != std::string_view::npos;
+  }
+  check(rejected, "non-string reasoning_content must be refused");
+  bool bad_part = false;
+  try {
+    (void)tokens_of(
+        R"({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":[{"type":"image_url","image_url":{"url":"x"}}]},{"role":"user","content":"Next"}]})");
+  } catch (const std::invalid_argument& e) {
+    bad_part = std::string_view(e.what()).find("messages[1]") != std::string_view::npos;
+  }
+  check(bad_part, "non-text assistant content part must be refused");
+}
+
 void check_tools(const dgpp::text::Tokenizer& tok) {
   using namespace dgpp::text;
   const auto markers = dgpp::serve::NemoChonkFrontend::controls();
@@ -414,9 +453,10 @@ int main(int argc, char** argv) try {
     check(tok.decode(got, false) == doc.root.at("rendered").as_string(), "wrong prompt decode");
     ++count;
   }
-  check(count >= 16, "empty or incomplete Tekken fixture");
+  check(count >= 18, "empty or incomplete Tekken fixture");
   check_opening(frontend);
   check_message_order(frontend);
+  check_reasoning(frontend);
   check_tools(tok);
   return 0;
 } catch (const std::exception& e) {
