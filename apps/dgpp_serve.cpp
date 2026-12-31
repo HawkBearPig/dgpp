@@ -5153,7 +5153,13 @@ int main(int argc, char** argv) {
         std::unique_ptr<dgpp::BoundaryReducer> reducer_owner;
         if (stream_folds)
           reducer_owner = std::make_unique<dgpp::BusStreamReducer>(*bus);
-        else
+        else if (partitioned_bus && ergo_activation_gather && ergo_family && ergo_family->cfg.num_moe_layers() > 0) {
+          // Keep the TP4 prefill crossover at the four-request setting.
+          // Doubling the graph capacity to 64 rows otherwise turns a
+          // 527-token output gather into two zero-padded all-reduces.
+          const auto layout = dgpp::ErgoExchangeLayout::from_config(ergo_family->cfg, world);
+          reducer_owner = std::make_unique<dgpp::BusBoundaryReducer>(*bus, 60000, layout.decode_slot_bytes(32));
+        } else
           reducer_owner = std::make_unique<dgpp::BusBoundaryReducer>(*bus);
         if (world > 1)
           DGPP_LOG_INFO("rank {}: boundary reducer {}", rank,

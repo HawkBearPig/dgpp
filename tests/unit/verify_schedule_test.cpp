@@ -705,6 +705,24 @@ DGPP_TEST(verify_schedule_degenerate_block) {
           "a single confident draft is worth verifying");
 }
 
+DGPP_TEST(verify_schedule_sparse_finish_keeps_the_first_graph_that_can_finish) {
+  const std::vector<int> depths{0, 2, 5, 7};
+  const int expected[] = {7, 0, 2, 2, 5, 5, 5, 7, 7, 7};
+  std::array<float, 7> logits;
+  logits.fill(30.f);
+  const float* conf = logits.data();
+  for (int left = 0; left <= 9; ++left) {
+    const int cap = dgpp::verify_finish_limit(depths, 7, left);
+    const int best = dgpp::scheduled_verify_best_option(&conf, 1, 7, 9.5f, .02f, nullptr, depths, 0, cap);
+    require(best >= 0 && depths[best] == expected[left], "wrong finish graph for sparse depths");
+  }
+  require(dgpp::verify_finish_limit(depths, 4, 4) == 4, "never authorize an unavailable draft");
+  logits.fill(-30.f);
+  const int cap = dgpp::verify_finish_limit(depths, 7, 5);
+  require(dgpp::scheduled_verify_best_option(&conf, 1, 7, 9.5f, .02f, nullptr, depths, 0, cap) == 0,
+          "a weak prefix may still choose a cheaper graph");
+}
+
 DGPP_TEST(verify_schedule_solo_budget_and_batch_handoff) {
   const dgpp::SoloVerifyCalibration cal{2048, .85, -.30, .35, .125};
   const std::vector<int> depths{1, 3, 5, 7};

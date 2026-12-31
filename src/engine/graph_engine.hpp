@@ -3477,8 +3477,14 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                                                  sched_row_ms_, sched_lambda_, depth_options_, scratch);
         if (solo >= 0) return solo;
       }
+      // The per-request batch rule already limits drafts to the output
+      // budget. A lone greedy Ergo request has a sparse set of graphs.
+      int limit = avail;
+      if (block_ && step_live_ == 1 && guard_verify_bursts() && !full_path_slot(req))
+        limit = verify_finish_limit(std::span(depth_options_).subspan(first_policy_option()), avail,
+                                    verify_progress_[req].remaining);
       const int best = scheduled_verify_best_option(&conf, 1, avail, sched_row_ms_, lambda_now(), &scale, depth_options_,
-                                                    first_policy_option(), avail);
+                                                    first_policy_option(), limit);
       if (best >= 0) return best;
     }
     int k = scheduled_verify_depth(conf, avail, sched_row_ms_, lambda_now(), scale);

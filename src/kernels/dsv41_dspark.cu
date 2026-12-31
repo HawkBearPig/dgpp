@@ -390,6 +390,79 @@ void dsv41_dspark_block_rows(const int64_t* step_pos, const int64_t* tokens, con
   DGPP_CUDA_OK(cudaGetLastError());
 }
 
+void pack_dspark_markov_256(const uint16_t* rows, uint32_t* pairs, int count) {
+  if (!rows || !pairs || count <= 0 || count % 32)
+    throw std::invalid_argument("pack_dspark_markov_256: expected whole 32-row tiles");
+  for (int v = 0; v < count; ++v) {
+    const uint16_t* src = rows + static_cast<size_t>(v) * 256;
+    uint32_t* dst = pairs + static_cast<size_t>(v / 32) * 128 * 32 + v % 32;
+    for (int i = 0; i < 128; ++i)
+      dst[i * 32] = src[2 * i] | (static_cast<uint32_t>(src[2 * i + 1]) << 16);
+  }
+}
+
+namespace {
+// A lane owns one successor. Share the read across up to four requests
+// and keep each request's 256 FMAs in checkpoint order.
+template <int Groups>
+__global__ void markov_pairs_kernel(const float* base, int64_t stride, const uint16_t* embed,
+                                    const uint32_t* pairs, int count, const int64_t* tokens,
+                                    int token_stride, float* out) {
+  dgpp_pdl_wait();
+  __shared__ float pred[Groups][256];
+  const int v = blockIdx.x * 128 + threadIdx.x;
+  const int first = blockIdx.y * Groups;
+  bool active[Groups];
+#pragma unroll
+  for (int g = 0; g < Groups; ++g) {
+    const int64_t token = tokens[(first + g) * token_stride];
+    active[g] = token >= 0;
+    for (int i = threadIdx.x; i < 256; i += 128)
+      pred[g][i] = active[g] ? bf16_bits_to_float(embed[token * 256 + i]) : 0.f;
+  }
+  __syncthreads();
+  if (v >= count) return;
+  const uint32_t* tile = pairs + static_cast<size_t>(v / 32) * 128 * 32 + v % 32;
+  float acc[Groups]{};
+#pragma unroll 8
+  for (int i = 0; i < 128; ++i) {
+    const uint32_t pair = tile[i * 32];
+    const float a = bf16_bits_to_float(static_cast<uint16_t>(pair));
+    const float b = bf16_bits_to_float(static_cast<uint16_t>(pair >> 16));
+#pragma unroll
+    for (int g = 0; g < Groups; ++g) {
+      acc[g] = fmaf(pred[g][2 * i], a, acc[g]);
+      acc[g] = fmaf(pred[g][2 * i + 1], b, acc[g]);
+    }
+  }
+#pragma unroll
+  for (int g = 0; g < Groups; ++g)
+    out[static_cast<size_t>(first + g) * count + v] = base[(first + g) * stride + v] + (active[g] ? acc[g] : 0.f);
+}
+}  // namespace
+
+void dspark_markov_bias_256(const float* base, int64_t base_group_stride, const uint16_t* embed,
+                            const uint32_t* pairs, int count, const int64_t* tokens, int token_stride,
+                            int groups, float* out, cudaStream_t stream) {
+  if (!base || !embed || !pairs || !tokens || !out || count <= 0 || count % 32 || base_group_stride < count ||
+      token_stride <= 0 || groups <= 0)
+    throw std::invalid_argument("dspark_markov_bias_256: invalid buffers or shape");
+  const auto launch = [&]<int N>(int start, int blocks) {
+    const dim3 grid((count + 127) / 128, blocks);
+    markov_pairs_kernel<N><<<grid, 128, 0, stream>>>(
+        base + start * base_group_stride, base_group_stride, embed, pairs, count, tokens + start * token_stride,
+        token_stride, out + static_cast<size_t>(start) * count);
+    DGPP_CUDA_OK(cudaGetLastError());
+  };
+  const int full = groups / 4;
+  if (full) launch.template operator()<4>(0, full);
+  switch (groups % 4) {
+    case 1: launch.template operator()<1>(4 * full, 1); break;
+    case 2: launch.template operator()<2>(4 * full, 1); break;
+    case 3: launch.template operator()<3>(4 * full, 1); break;
+  }
+}
+
 void dsv41_dspark_markov_bias(const float* base, int64_t base_group_stride, int block_row, const uint16_t* markov_embed,
                               const uint16_t* markov_head, int rank, int vocab_begin, int count, const int64_t* tok,
                               int tok_stride, int groups, float* out, int64_t out_group_stride, int rows_out,

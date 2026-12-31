@@ -548,6 +548,33 @@ DGPP_TEST(ergo_tp_activation_exchange_worlds_2_and_4_match_world_1) {
   check_world(2, 29985, dir, cfg, tokens, ref);
 }
 
+DGPP_TEST(ergo_wide_graph_preserves_prefill_gather_cutoffs) {
+  ErgoConfig cfg = ErgoConfig::parse(dgpp::minijson::parse(six_rank_config_json()).root);
+  cfg.hidden_size = 8192;
+  cfg.moe_intermediate_size = 4096;
+  cfg.shared_intermediate_size = 8192;
+  cfg.num_experts_per_tok = 8;
+  const auto layout = dgpp::ErgoExchangeLayout::from_config(cfg, 4);
+  BusOptions options;
+  options.lat_slot_bytes = layout.decode_slot_bytes(64);
+  options.bulk_slot_bytes = 262144;
+  CollectiveBus bus(options);
+  BusBoundaryReducer original(bus);
+  BusBoundaryReducer limited(bus, wait_timeout_ms(), layout.decode_slot_bytes(32));
+  require(!original.gather_dealt(4 * 527, layout.out_unit), "wide slots alone move 527 rows to latency");
+  require(limited.gather_dealt(4 * 527, layout.out_unit), "527 output rows use bulk");
+  require(!limited.gather_dealt(4 * 320, layout.out_unit) && limited.gather_dealt(4 * 321, layout.out_unit),
+          "output crossover after 320 tokens");
+  require(!limited.gather_dealt(4 * 64, layout.act_unit) && limited.gather_dealt(4 * 65, layout.act_unit),
+          "activation crossover after 64 tokens");
+  require(dgpp::bus_latency_slot_elems(bus) * 2 == layout.decode_slot_bytes(64),
+          "the recorder retains its entire physical slot");
+  options.lat_slot_bytes = layout.decode_slot_bytes(16);
+  CollectiveBus small_bus(options);
+  BusBoundaryReducer small(small_bus, wait_timeout_ms(), layout.decode_slot_bytes(32));
+  require(small.gather_dealt(4 * 33, layout.act_unit), "a larger limit cannot widen a physical slot");
+}
+
 // The exchange's shapes where the world does not divide the widths: the
 // release's widths at six ranks, and the equal shares at four.
 DGPP_TEST(ergo_exchange_layout_at_even_and_uneven_worlds) {

@@ -246,6 +246,15 @@ struct SoloVerifyCalibration {
   double initial_row_price = 0., alpha = 0.;
 };
 
+// One row commits the anchor. Keep the cheapest recorded graph that can
+// finish and every smaller graph. Rounding down at a gap in the recorded
+// depths can force another pass. An unknown output budget imposes no cap.
+inline int verify_finish_limit(std::span<const int> depths, int available, int remaining) {
+  if (remaining <= 0 || remaining > available) return available;
+  const auto it = std::lower_bound(depths.begin(), depths.end(), remaining - 1);
+  return it == depths.end() ? available : std::min(*it, available);
+}
+
 struct SoloVerifyRate {
   int remaining = 0;
   double rate = 0.;  // committed tokens per modeled millisecond
@@ -262,10 +271,7 @@ struct SoloVerifyRate {
     if (remaining <= 0 || depths.empty() || position + remaining + available > calibration.context_limit ||
         available != depths.back() || available > static_cast<int>(scratch.size()))
       return -1;
-    // One row is the anchor. Keep the smallest recorded graph that can
-    // finish the request and every cheaper graph, including at odd tails.
-    const auto end = std::lower_bound(depths.begin(), depths.end(), remaining - 1);
-    const int cap = end == depths.end() ? available : *end;
+    const int cap = verify_finish_limit(depths, available, remaining);
     for (int i = 0; i < cap; ++i)
       scratch[i] = static_cast<float>(calibration.slope * conf[i] + calibration.bias);
     const float* calibrated = scratch.data();

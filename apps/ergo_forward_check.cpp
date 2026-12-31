@@ -38,6 +38,9 @@
 //                                           tokens and the target verifies them
 //                      [--draft-weights bf16|fp8]  engine.dflash_weights: the draft's matrices
 //                      [--kv-dtype bf16|fp8]  engine.kv_dtype: the full layers' key/value rows
+//                      [--bf16-weights checkpoint|bf12|bf12+bf16]  engine.bf16_weights
+//                      [--verify-replay K,K,...]  cycle recorded verify depths on warm greedy
+//                                           passes, checking the actual graph after each step
 //                      [--decode-rows N]    engine.decode_rows: a pass's row ceiling (requests with
 //                                           the draft share a pass when each has its eight rows)
 //                      [--mtp-schedule]     with --draft-dir and --graph-steps: the verify depth
@@ -99,6 +102,7 @@
 // (fp32 [T, hidden] each) and every MoE layer's routes, for the comparison
 // with the release's own forward (tools/ergo_reference_dump.py).
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -110,6 +114,7 @@
 #include <string>
 #include <vector>
 
+#include "common/bf16_residency.hpp"
 #include "common/cuda_check.hpp"
 #include "common/log.hpp"
 #include "engine/memory_plan.hpp"
@@ -208,6 +213,7 @@ int main(int argc, char** argv) {
   bool schedule_drawn = false;           // --schedule-drawn: drawn drafts follow the schedule
   uint64_t sample_seed = 1234;           // --seed: request r draws with seed + r
   int draft_trace = 0;      // 1: a line a request a pass (confidence, depth, committed); 2: and the whole block verified
+  std::vector<int> replay_depths;
   std::vector<std::vector<int64_t>> more_ids;  // --more-ids: request r > 0 reads more_ids[r - 1] where one is given
   auto next = [&](int& i) -> std::string {
     if (i + 1 >= argc) throw std::runtime_error("missing value after " + std::string(argv[i]));
@@ -228,6 +234,21 @@ int main(int argc, char** argv) {
       }
       else if (a == "--decode-steps") decode_steps = std::stoi(next(i));
       else if (a == "--graph-steps") graph_steps = std::stoi(next(i));
+      else if (a == "--verify-replay") {
+        const std::string list = next(i);
+        if (!replay_depths.empty() || list.empty() || list.back() == ',')
+          throw std::invalid_argument("--verify-replay needs one nonempty list of depths");
+        std::stringstream values(list);
+        std::string item;
+        while (std::getline(values, item, ',')) {
+          int k = 0;
+          const auto end = item.data() + item.size();
+          const auto parsed = std::from_chars(item.data(), end, k);
+          if (parsed.ec != std::errc{} || parsed.ptr != end || k < 0)
+            throw std::invalid_argument("invalid --verify-replay depth");
+          replay_depths.push_back(k);
+        }
+      }
       else if (a == "--requests") {
         request_counts.clear();
         std::stringstream ss(next(i));
@@ -353,6 +374,12 @@ int main(int argc, char** argv) {
       else if (a == "--decode-rows") decode_rows = std::stoi(next(i));
       else if (a == "--max-concurrency") max_concurrency = std::stoi(next(i));
       else if (a == "--kv-dtype") kv_dtype = next(i);
+      else if (a == "--bf16-weights") {
+        dgpp::Bf16Residency mode;
+        if (!dgpp::parse_bf16_residency(next(i), &mode))
+          throw std::invalid_argument("--bf16-weights is checkpoint, bf12 or bf12+bf16");
+        dgpp::set_bf16_residency(mode);
+      }
       else if (a == "--mtp-schedule") schedule = true;
       else if (a == "--schedule-row-ms") schedule_row_ms = std::stof(next(i));
       else if (a == "--schedule-base-ms") schedule_base_ms = std::stof(next(i));
@@ -361,6 +388,12 @@ int main(int argc, char** argv) {
       else if (a == "--schedule-fixed") schedule_adapt = false;
       else throw std::runtime_error("unknown argument " + a);
     }
+    if (!replay_depths.empty() &&
+        (!schedule || draft_dir.empty() || !warm_captures || graph_steps <= 0 || draft_trace ||
+         sampling_picker || lookup_nstrong || schedule_per_request || sweep != Sweep::None ||
+         !draft_probe.empty() || decode_steps || !fold_bench_kib.empty() || build_image || !resident))
+      throw std::invalid_argument("--verify-replay requires --graph-steps, --warm-captures, --draft-dir and "
+                                  "--mtp-schedule on a greedy run with a common depth and no lookup or sweep");
     if (max_concurrency) {
       if (max_concurrency < requests || max_concurrency > 64 || graph_steps <= 0)
         throw std::invalid_argument("--max-concurrency must cover all live requests on a graph run");
@@ -659,7 +692,7 @@ int main(int argc, char** argv) {
         // Match the server's throwaway sessions during a sweep. Passing a
         // long test prompt here would prefill it once per provisioned slot
         // on every visit before timing the real request.
-        if (candidates.empty()) eng.warm_captures(ids);
+        if (candidates.empty() && replay_depths.empty()) eng.warm_captures(ids);
         else eng.warm_captures(std::vector<int64_t>(4, 0));
         eng.drain();
         dgpp::log_memory_ledger("after the warm captures");
@@ -668,6 +701,17 @@ int main(int argc, char** argv) {
                     static_cast<double>(free0 > free1 ? free0 - free1 : 0) / (1024.0 * 1024.0 * 1024.0),
                     ms(w0, std::chrono::steady_clock::now()) / 1000.0);
         std::fflush(stdout);
+      }
+      const auto& options = eng.verify_depth_options();
+      if (!replay_depths.empty()) {
+        for (int k : replay_depths)
+          if (std::find(options.begin(), options.end(), k) == options.end())
+            throw std::invalid_argument("--verify-replay depth " + std::to_string(k) + " is not a recorded option");
+        // Force only the graph choice. Verification still decides the committed
+        // tokens. Installing the hook after warm-up keeps captures out of the trace.
+        eng.set_verify_depth_hook([&](int, int, const float*, int) {
+          return replay_depths[static_cast<size_t>(trace_pass) % replay_depths.size()];
+        });
       }
       size_t sample = 0;
       for (const int live_count : request_counts) {
@@ -695,6 +739,8 @@ int main(int argc, char** argv) {
           live.push_back(r);
         }
         const auto before = eng.decode_batch_stats();
+        auto expected = eng.verify_depth_histogram();
+        auto batches = before.replays;
         std::vector<double> step_ms;
         std::vector<int> step_tokens;  // every request's tokens a pass
         for (int s = 0; s < graph_steps; ++s) {
@@ -705,6 +751,20 @@ int main(int argc, char** argv) {
           int committed = 0;
           for (const auto& row : t) committed += static_cast<int>(row.size());
           step_tokens.push_back(committed);
+          if (!replay_depths.empty()) {
+            const int k = replay_depths[static_cast<size_t>(s) % replay_depths.size()];
+            const auto stats = eng.decode_batch_stats();
+            if (live_count == 1) {
+              ++expected[std::find(options.begin(), options.end(), k) - options.begin()];
+              if (eng.verify_depth_histogram() != expected)
+                throw std::runtime_error("scalar replay used a different verify depth");
+            } else if (stats.replays != ++batches || stats.active != live_count || stats.rows_per_request != 1 + k) {
+              throw std::runtime_error("batch replay used a different graph");
+            }
+            if (eng.late_graph_captures()) throw std::runtime_error("graph capture during replay");
+            std::printf("verify replay live %d pass %d depth %d rows %d committed %d ms %.4f\n", live_count,
+                        s, k, (live_count == 1 ? 1 : stats.slots) * (1 + k), committed, step_ms.back());
+          }
           for (const DraftTraceRow& row : trace_rows) {
             std::printf("dtrace live %d pass %d req %d k %d committed %zu ms %.2f conf", live_count, s, row.req, row.k,
                         t[static_cast<size_t>(row.req)].size(), step_ms.back());
