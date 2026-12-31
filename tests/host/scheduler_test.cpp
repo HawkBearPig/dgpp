@@ -5766,6 +5766,170 @@ DGPP_TEST(scheduler_prefixCache_roomIsMadeAroundTheEntryARequestOpensInside) {
   }
 }
 
+// ---- the hit on a whole entry that ends at no cut (2026-12-28) -------------------
+namespace {
+// An engine that opens an entry at its own position only. The first request
+// reads 41 tokens and answers `answer`; its entry stands at the answer's end.
+struct WholeWorld : WithinWorld {
+  explicit WholeWorld(bool key = true) : WithinWorld(key, /*engine_can=*/false) {}
+  std::vector<int64_t> answered() {
+    engine.arm(0, {10, 11, 12, kEos}, 8);
+    sched->submit(make_cached_request("a", counted_prompt(41), {40}, 8));
+    sched->run_to_completion();
+    auto next = counted_prompt(41);
+    next.insert(next.end(), {10, 11, 12, kEos});
+    return next;
+  }
+};
+}  // namespace
+
+DGPP_TEST(scheduler_prefixCache_aNextTurnOpensBehindAnAnswerThatEndsAtNoCut) {
+  // The template writes no marker behind the answer, so no cut of the next
+  // prompt stands there. The answer's entry still holds the prompt's first
+  // 44 tokens: the turn opens on it. The walk stops where it did before.
+  for (const bool key : {true, false}) {
+    WholeWorld w(key);
+    auto next = w.answered();
+    for (int64_t i = 0; i < 20; ++i) next.push_back(500 + i);
+    w.run("b", next, {40});
+    const Scheduler::Meters m = w.sched->meters();
+    const std::string ops = w.engine.op_stream();
+    require(attach_slot_of(ops, key ? "X:0:44@" : "X:0:40@") >= 0 &&
+                m.prefix_tokens_saved == (key ? 44 : 40) && m.prefix_hits == 1 &&
+                m.prefix_partial_hits == 0,
+            std::string(key ? "the turn opens behind the answer" : "the key off: at the cut") +
+                ": " + ops);
+    require(w.engine.last_boundaries == std::vector<int64_t>{40},
+            "the lookup adds no stop to the walk");
+  }
+}
+
+DGPP_TEST(scheduler_prefixCache_aWholeEntryIsOpenedOnlyWhenThePromptHoldsAllOfIt) {
+  // An answer the client changed, or one it cut short, leaves the cut.
+  for (const bool edited : {true, false}) {
+    WholeWorld w;
+    auto next = w.answered();
+    if (edited)
+      next[42] += 100000;
+    else
+      next.resize(43);
+    for (int64_t i = 0; i < 20; ++i) next.push_back(500 + i);
+    w.run("b", next, {40});
+    require(attach_slot_of(w.engine.op_stream(), "X:0:40@") >= 0 &&
+                w.sched->meters().prefix_tokens_saved == 40,
+            std::string(edited ? "a changed" : "a shortened") +
+                " answer opens at the cut: " + w.engine.op_stream());
+  }
+  // A prompt that ends where the entry does has no token left to read.
+  WholeWorld w;
+  auto same = w.answered();
+  same.resize(44);
+  w.run("b", same, {40});
+  require(attach_slot_of(w.engine.op_stream(), "X:0:40@") >= 0,
+          "an entry as long as the prompt is passed over");
+}
+
+DGPP_TEST(scheduler_prefixCache_aWholeEntryNeedsNeitherACutNorAFullBlock) {
+  // Three tokens of four-token blocks, and no cut to fall back to.
+  WholeWorld w;
+  w.engine.arm(0, {10, kEos}, 8);
+  w.sched->submit(make_cached_request("a", counted_prompt(2), {}, 8));
+  w.sched->run_to_completion();
+  auto next = counted_prompt(2);
+  next.insert(next.end(), {10, kEos, 500, 501});
+  w.run("b", next, {});
+  require(attach_slot_of(w.engine.op_stream(), "X:0:3@") >= 0 &&
+              w.sched->meters().prefix_tokens_saved == 3,
+          "the turn opens on the short entry: " + w.engine.op_stream());
+}
+
+DGPP_TEST(prefix_cache_whole_takes_the_deepest_entry_the_prompt_starts_with) {
+  using dgpp::sched::PrefixCache;
+  PrefixCache cache({8, 1, 64});
+  const auto ids = counted_prompt(60);
+  const auto add = [&](const std::vector<int64_t>& of, int64_t position, int64_t next = -1) {
+    const int e = cache.insert(of.data(), position, cache.take_free_slot(), 1, {}, next);
+    require(e >= 0, "the entry is new");
+    return e;
+  };
+  require(cache.whole(ids).entry < 0, "an empty cache holds nothing");
+  const int shallow = add(ids, 10);
+  const int deep = add(ids, 30);
+  add(parting_at(ids, 35), 40);  // parts from the prompt inside the entry
+  add(ids, 45, /*next=*/7);      // its draft consumed another token
+  add(ids, 60);                  // the whole prompt
+  require(cache.whole(ids).entry == deep && cache.whole(ids).position == 30,
+          "the deepest that fits");
+  const int matching = add(ids, 50, /*next=*/ids[50]);
+  require(cache.whole(ids).entry == matching && cache.whole(ids).position == 50,
+          "the draft's token agrees");
+  require(cache.whole(counted_prompt(20)).entry == shallow,
+          "a shorter prompt takes the shallower entry");
+}
+
+DGPP_TEST(scheduler_prefixCache_wholeEntryCompetesWithDiskByDepth) {
+  // Memory whole-entry lookup and NVMe disk cut lookup compete purely by
+  // depth: a deeper disk cut beats a shallower memory whole entry, and a
+  // deeper memory whole entry beats a shallower disk cut.
+  auto make_disk_world = [&]() {
+    auto engine = std::make_unique<FakeEngine>(/*slots=*/1, /*total_blocks=*/400, /*block_tokens=*/4);
+    engine->set_prefix_arena(/*slots=*/2, /*align=*/1);
+    engine->set_attach_within(false);
+    engine->set_disk(/*pages=*/128, /*blob_pages=*/1, /*min_tokens=*/0, /*latency=*/1);
+    dgpp::sched::AdmissionPolicy pol;
+    pol.prefix_partial_hits = true;
+    pol.prefix_min_tokens = 0;
+    auto sched = std::make_unique<Scheduler>(engine.get(), std::vector<int64_t>{kEos}, 0, pol);
+    return std::pair(std::move(engine), std::move(sched));
+  };
+  // Case 1: disk holds a deeper cut (60) than memory's whole entry (44) -> disk restore wins.
+  {
+    auto [engine, sched] = make_disk_world();
+    auto short_prompt = counted_prompt(41);
+    auto both = short_prompt;
+    both.insert(both.end(), {10, 11, 12, kEos});
+    while (both.size() < 65) both.push_back(900 + static_cast<int64_t>(both.size()));
+    engine->arm(0, {10}, 1);
+    sched->submit(make_cached_request("seed60", both, {60}, 1));
+    settle(*sched, *engine);
+    // Evict seed60 from the 2-slot memory arena while keeping its disk copy,
+    // and populate memory with the 44-token whole entry (cut at 40 + answer to 44).
+    engine->arm(0, {10, 11, 12, kEos}, 8);
+    sched->submit(make_cached_request("mem44", short_prompt, {40}, 8));
+    settle(*sched, *engine);
+    auto probe = both;
+    probe.push_back(7777);
+    const int64_t restores_before = sched->meters().disk_restores;
+    engine->arm(0, {10}, 1);
+    sched->submit(make_cached_request("probe_disk", probe, {60}, 1));
+    settle(*sched, *engine);
+    require(sched->meters().disk_restores > restores_before &&
+                attach_slot_of(engine->op_stream(), "X:0:60@") >= 0,
+            "a deeper disk cut beats a shallower memory whole entry: " + engine->op_stream());
+  }
+  // Case 2: memory holds a deeper whole entry (44) than disk's cut (20) -> memory whole entry wins.
+  {
+    auto [engine, sched] = make_disk_world();
+    auto short_prompt = counted_prompt(41);
+    engine->arm(0, {10}, 1);
+    sched->submit(make_cached_request("seed20", short_prompt, {20}, 1));
+    settle(*sched, *engine);
+    // Evict seed20 from memory while keeping its disk copy, leaving mem44 in memory.
+    engine->arm(0, {10, 11, 12, kEos}, 8);
+    sched->submit(make_cached_request("mem44", short_prompt, {40}, 8));
+    settle(*sched, *engine);
+    auto probe = short_prompt;
+    probe.insert(probe.end(), {10, 11, 12, kEos, 500, 501});
+    const int64_t restores_before = sched->meters().disk_restores;
+    engine->arm(0, {10}, 1);
+    sched->submit(make_cached_request("probe_mem", probe, {20}, 1));
+    settle(*sched, *engine);
+    require(sched->meters().disk_restores == restores_before &&
+                attach_slot_of(engine->op_stream(), "X:0:44@") >= 0,
+            "a deeper memory whole entry beats a shallower disk cut: " + engine->op_stream());
+  }
+}
+
 // ---- randomized workloads on a fake with the real pool's bookkeeping (2026-11-13) ----
 namespace {
 // Every arena slot's token ids and blocks, every open request's ids and
@@ -6093,7 +6257,7 @@ DGPP_TEST(scheduler_prefixCache_randomConversationsWhoseAnswersEndInsideSteps) {
   // (no attach inside one) and whose steps return one to four tokens: the
   // EOS falls anywhere in a step, with tokens behind it that the scheduler
   // drops. A next turn carries the earlier answer through its EOS (the
-  // marker a template writes there, a boundary of the new prompt) and a new
+  // marker most templates write there, a boundary of the new prompt) and a new
   // tail. Beside them repeats, edits, cancels, opt-outs, capped answers,
   // one to three slots, small arenas and pools. The ledger holds every
   // token the steps returned, so a snapshot behind a step at the wrong
@@ -6113,6 +6277,8 @@ DGPP_TEST(scheduler_prefixCache_randomConversationsWhoseAnswersEndInsideSteps) {
     const int slots = pick(1, 3);
     const bool lookahead = rng() % 2 != 0;
     const int step_tokens = pick(1, 4);
+    const bool marks_answers =
+        seed % 2 != 0;             // else the template writes no marker behind an answer
     const int reach = pick(1, 3);  // the rows behind its position the engine reaches when it declares any
     LedgerEngine engine(slots, slots * 70 + pick(0, 60), pick(4, 12), lookahead, step_tokens, /*attach_within=*/false,
                         declared ? reach : 0);
@@ -6157,14 +6323,15 @@ DGPP_TEST(scheduler_prefixCache_randomConversationsWhoseAnswersEndInsideSteps) {
         const Scheduler::Result* r = sched.find(earlier.id);
         if (kind >= 5 && r != nullptr && !r->generated.empty()) {
           // The answer as a template writes it back: its tokens, then the
-          // turn's end where the EOS stood (a capped answer gets one too).
+          // turn's end where the EOS stood (a capped answer gets one too), on
+          // half the seeds without a cut there.
           // Now and then the client returns only a part of it.
           size_t take = r->generated.size();
           if (rng() % 8 == 0) take = rng() % (r->generated.size() + 1);
           prompt.insert(prompt.end(), r->generated.begin(), r->generated.begin() + static_cast<long>(take));
           if (take == r->generated.size()) {
             if (prompt.back() != kEos) prompt.push_back(kEos);
-            boundaries.push_back(static_cast<int64_t>(prompt.size()) - 1);
+            if (marks_answers) boundaries.push_back(static_cast<int64_t>(prompt.size()) - 1);
           }
         }
       }
@@ -6292,14 +6459,32 @@ DGPP_TEST(prefix_cache_image_identity_and_partial_prefixes) {
   require(cache.find_exact(ids.data(), 9, hash(9, repeated), repeated) == inside,
           "a snapshot inside an image retains its whole identity");
   require(cache.find_exact(ids.data(), 8, hash(8, repeated), repeated) == at, "image-start hit");
+  require(cache.whole(ids, repeated).entry == after, "a whole entry holds the same image");
+  require(cache.whole(ids).entry == before, "a whole entry with an image needs the image");
+  // An image starting at the entry's exact position participates in whole() identity.
+  const std::vector<int64_t> to_nine(ids.begin(), ids.begin() + 9);
+  require(cache.whole(to_nine, repeated).entry == at,
+          "a whole entry ending at an image start matches with the same image");
+  require(cache.whole(to_nine).entry == before,
+          "a whole entry ending at an image start misses without the image");
+  const int plain_at = cache.insert(ids.data(), 8, cache.take_free_slot(), 5, {});
+  require(plain_at >= 0, "text-only entry at image start is distinct");
+  require(cache.whole(to_nine).entry == plain_at,
+          "a prompt without an image matches the text-only entry at 8");
+  require(cache.whole(to_nine, repeated).entry == at,
+          "a prompt with an image at 8 matches the image entry, not the text-only entry");
   images[0].rgb.back() ^= 1;
   auto changed = cache.image_keys(images);
   require(cache.lookup(ids, {4, 8, 9, 16}, {hash(4, changed), hash(8, changed), hash(9, changed), hash(16, changed)},
                        changed) == before, "changed pixels reuse only the earlier text prefix");
+  require(cache.whole(ids, changed).entry == before,
+          "changed pixels at an entry's end are not the entry's");
   // Deliberately collide the image hashes: byte comparison must still refuse.
   changed[0].hash = red[0].hash;
   require(cache.find_exact(ids.data(), 16, hash(16, changed), changed) < 0,
           "image hash collisions cannot produce a cache hit");
+  require(cache.whole(ids, changed).entry == before,
+          "image hash collisions cannot produce a whole-entry hit");
   images[0].rgb.back() ^= 1;
   std::swap(images[0].width, images[0].height);
   auto reshaped = cache.image_keys(images);
@@ -6318,7 +6503,7 @@ DGPP_TEST(prefix_cache_image_identity_and_partial_prefixes) {
   const int occupied = cache.take_free_slot();
   require(cache.insert(ids.data(), 16, occupied, 5, repeated) < 0, "same image entry deduplicates");
   cache.give_back_slot(occupied);
-  for (int i = 0; i < 4; ++i) require(cache.evict_lru() >= 0, "image entries remain evictable");
+  for (int i = 0; i < 5; ++i) require(cache.evict_lru() >= 0, "image entries remain evictable");
   require(cache.live_entries() == 0 && red[0].input->rgb.back() == 123,
           "eviction releases entries without invalidating a request's image key");
 }

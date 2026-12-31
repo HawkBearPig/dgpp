@@ -311,8 +311,9 @@ class SchedulerEngine {
   // are the request's structural cut positions — the cold chunking cuts at
   // every chunk multiple and at the aligned image of each; attach_slot >= 0
   // opens the slot from that arena entry (at attach_position tokens: the
-  // entry's own position at one of the prompt's cuts, or a position inside
-  // the entry on an engine whose prefix_info() declares attach_within) and
+  // entry's own position, at one of the prompt's cuts or past them, or a
+  // position inside the entry on an engine whose prefix_info() declares
+  // attach_within) and
   // prefills prompt[attach_position..] only;
   // snap_slot >= 0 asks for a snapshot into that arena slot when a chunk
   // ends at snap_position (a cut, > attach_position), reported in
@@ -721,6 +722,8 @@ struct AdmissionPolicy {
   // in its system prompt, retrieved notes ahead of the history) shares a
   // prefix that ends inside a message, where no cut of the cold walk
   // stands. The suffix then walks chunks the cold prefill would not have.
+  // Any other engine opens a whole entry the prompt starts with, wherever it
+  // ends (an answer behind which the template writes no marker).
   bool prefix_partial_hits = false;
   // Conversations that arrive together under one opening: one reads it while
   // the others stay queued, and its head snapshot is published as soon as the
@@ -1009,7 +1012,7 @@ class Scheduler {
     std::vector<uint64_t> cut_hashes;
     int attach_entry = -1;
     int64_t attach_position = 0;
-    // The deepest position the prompt shares inside a live entry, kept
+    // The deepest position a live entry offers the prompt past its cuts, kept
     // while it stands (plan_prefix asks at every tick the request waits and
     // after every eviction made for it; the answer is a pass over the
     // entries' ids): until an entry is inserted, or its own entry evicted.

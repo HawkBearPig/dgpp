@@ -147,6 +147,12 @@ class PrefixCache {
     int64_t position = 0;
   };
   Shared shared(const std::vector<int64_t>& prompt, const Images& images = {}) const;
+  // The deepest live entry the prompt starts with, at the entry's own
+  // position, whether or not a cut of the prompt stands there: the end of an
+  // answer in a template that writes no marker behind it. Short of the
+  // prompt's length and with the lookahead token of find_exact. A decision,
+  // like shared(), and dated the same way.
+  Shared whole(const std::vector<int64_t>& prompt, const Images& images = {}) const;
   // Counts the entries inserted. With stats().evictions it dates an answer
   // of shared(): evictions alone leave it standing while its entry lives
   // (the deepest of a set is the deepest of what remains of it), an insert

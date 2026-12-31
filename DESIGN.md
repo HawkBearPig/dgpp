@@ -1944,10 +1944,17 @@ into the request's slot and shares the immutable blocks.
 structural boundaries in prompt token IDs. Prefill cuts at their
 pool-aligned positions and at the regular chunk boundaries. For GLM's
 `kpool=4`, a boundary at `b` maps to
-`floor(b / kpool) * kpool`. Lookup considers only the new prompt's valid
-cuts. An attach followed by suffix prefill therefore uses the same chunk
-sequence as a cold prefill, preserving its arithmetic. Merely matching
-token IDs at an arbitrary position would not establish that property.
+`floor(b / kpool) * kpool`. Lookup considers the new prompt's valid
+cuts. When `engine.prefix_partial_hits` is off, every hit opens at one
+of those cuts, so an attach followed by suffix prefill uses the same
+chunk sequence as a cold prefill, preserving its arithmetic. With
+`engine.prefix_partial_hits` on (the default), families whose cached
+state is KV rows alone may also open inside a deeper memory entry on
+their shared prefix (`PrefixCache::shared`), and families that open an
+entry at its own position only may open a whole memory entry the prompt
+starts with even when no cut stands at its end (`PrefixCache::whole`,
+for example an answer behind which the template writes no marker). Both
+off-cut paths walk different suffix chunks than a cold prefill.
 
 **Snapshot lifecycle.** A cold prefill saves its deepest reusable cut.
 Prompts of at least four regular chunks also save one earlier chunk cut,

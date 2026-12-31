@@ -193,6 +193,30 @@ PrefixCache::Shared PrefixCache::shared(const std::vector<int64_t>& prompt, cons
   return best;
 }
 
+PrefixCache::Shared PrefixCache::whole(const std::vector<int64_t>& prompt,
+                                       const Images& images) const {
+  Shared best;
+  for (size_t i = 0; i < entries_.size(); ++i) {
+    const Entry& e = entries_[i];
+    // Two live entries at one position over the same ids differ in the
+    // lookahead alone; both resume alike here, and the first in index order
+    // is taken, the same on every rank.
+    if (!e.live || e.position <= best.position || e.position >= static_cast<int64_t>(prompt.size()))
+      continue;
+    // Reject diverging entries in O(1) before comparing the shared prefix from token 0.
+    if (e.ids.back() != prompt[static_cast<size_t>(e.position - 1)]) continue;
+    if (e.next_token >= 0 && e.next_token != prompt[static_cast<size_t>(e.position)]) continue;
+    // An image that starts at the position counts, as in find_exact.
+    if (e.images.size() != image_count(images, e.position) ||
+        !std::equal(e.images.begin(), e.images.end(), images.begin(), same_image_key))
+      continue;
+    if (static_cast<int64_t>(common_prefix(e, prompt, images)) < e.position) continue;
+    best.entry = static_cast<int>(i);
+    best.position = e.position;
+  }
+  return best;
+}
+
 PrefixCache::Nearest PrefixCache::nearest(const std::vector<int64_t>& prompt, const Images& images) const {
   Nearest best;
   for (size_t i = 0; i < entries_.size(); ++i) {

@@ -111,13 +111,13 @@ memory without starting an NVMe spill, so live requests can reclaim its
 blocks immediately. Earlier prompt snapshots keep their ordinary disk policy.
 
 Without [hits inside an entry](#hits-inside-an-entry), the next turn must
-match both the token prefix and a valid cold-prefill cut.
+hold every token of the retained entry.
 Keep the delivered content and reasoning in the history; changed templates,
 trimmed whitespace, retokenization or undelivered tokens can shorten the match.
-Retention alone does not guarantee a deeper hit. With one-token snapshot
-alignment, for example, a saved position just before the final delivered
-token is not the next prompt's boundary after that token. A step-limited
-normal answer can have the same limitation. Earlier prompt entries can still
+Retention alone does not guarantee a deeper hit. With
+`engine.prefix_partial_hits` off, a saved position just before the final
+delivered token may not be a cut of the next prompt, and a step-limited normal
+answer can have the same limitation. Earlier prompt entries can still
 serve the follow-up. The cache does not add cuts to force an interrupted
 answer to attach. On a family that supports hits inside an entry the
 follow-up opens on the tokens it shares with the retained entry instead.
@@ -315,17 +315,26 @@ just as deep.
 A model family supports this when its cached state at a position is the KV
 rows before that position and nothing else. Families that carry recurrent
 or pooled state in their snapshots, or a draft block with state of its own,
-keep the cut rule above.
+open an entry at its own position only. With the same key they also take a
+whole entry that the prompt starts with and that ends at none of its cuts.
+That is where an answer ends when the template writes no marker behind it,
+as NemoChonk's does before a tool result. The lookup adds no cut, so a cold
+prompt is read as before. The client has to return the answer token for
+token, its reasoning included, and the prompt has to go on past it. When the
+draft block has already consumed the token behind the answer, that token must
+match too. Only entries in memory are found this way. One that remains on the
+NVMe tier alone is still looked up at the prompt's cuts.
 
-A hit inside an entry prefills its suffix from the attach position, so the
+A hit past the prompt's cuts prefills its suffix from the attach position, so the
 suffix walks chunks the cold prefill would not have walked. A greedy answer
 can then be worded differently from an earlier answer to the same prompt
 where the generation passes a near tie. See
 [Greedy transcripts and chunk shape](numerics.md#greedy-transcripts-and-chunk-shape).
 Set the key to false to keep every hit on the cold walk's cuts.
 `/v1/metrics` reports `partial_hits_on` and the `partial_hits` count under
-`prefix_cache`, and the server log names each such hit with its attach
-position and the entry's position.
+`prefix_cache`, and the server log names each hit inside an entry (with its
+attach position and the entry's position) as well as each off-cut hit on a
+whole entry.
 
 ## Speculative snapshot counters
 

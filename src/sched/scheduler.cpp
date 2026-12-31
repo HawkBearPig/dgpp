@@ -291,17 +291,22 @@ Scheduler::PrefixPlan Scheduler::plan_prefix(const Request& r) const {
   // prefilled cold beside an entry that shared 1.7K to 12.4K of their first
   // tokens, 37 % of all the prompt tokens it computed; the prompts parted
   // from the entries inside a message). Deeper than the cut's entry, and at
-  // least one block: below that nothing comes by reference.
-  if (policy_.prefix_partial_hits && prefix_info_.attach_within) {
+  // least one block inside an entry: below that nothing comes by reference.
+  // An engine that opens an entry at its own position only can still take a
+  // whole one that ends at no cut: the end of an answer, where the template
+  // writes no marker behind it. Looking there adds no stop to the walk.
+  if (policy_.prefix_partial_hits) {
+    const bool within = prefix_info_.attach_within;
     const uint64_t inserts = cache_.inserts();
     const int64_t evictions = cache_.stats().evictions;
     if (r.shared_inserts != inserts ||
         (r.shared_evictions != evictions && r.shared.entry >= 0 && !cache_.entry(r.shared.entry).live))
-      r.shared = cache_.shared(r.spec.prompt, r.cache_images);
+      r.shared = within ? cache_.shared(r.spec.prompt, r.cache_images)
+                        : cache_.whole(r.spec.prompt, r.cache_images);
     r.shared_inserts = inserts;
     r.shared_evictions = evictions;
     if (r.shared.entry >= 0 && r.shared.position > plan.attach_position &&
-        r.shared.position >= std::max<int64_t>(1, prefix_info_.block_tokens)) {
+        (!within || r.shared.position >= std::max<int64_t>(1, prefix_info_.block_tokens))) {
       plan.attach_entry = r.shared.entry;
       plan.attach_position = r.shared.position;
     }
@@ -819,10 +824,10 @@ void Scheduler::admit(int arrival) {
     }
   } else {
     // The prefix cache's plan (M7): attach to the deepest matching entry at
-    // one of the prompt's cuts, or deeper inside an entry the prompt shares
-    // more with, and save the deepest cut plus an earlier document cut for
-    // long prompts. The deepest cut gets an arena slot first; a full arena
-    // may skip the extra snapshot.
+    // one of the prompt's cuts, or deeper: inside an entry the prompt shares
+    // more with, or at the end of a whole one it starts with. Save the
+    // deepest cut plus an earlier document cut for long prompts. The deepest
+    // cut gets an arena slot first; a full arena may skip the extra snapshot.
     const PrefixPlan plan = plan_prefix(r);
     const std::vector<int64_t> cuts = cut_boundaries(r);
     SchedulerEngine::PrefixPrefill pp;
@@ -2380,16 +2385,22 @@ void Scheduler::free_arena_slot(int slot) {
   cache_.give_back_slot(slot);
 }
 
-// An attach inside an entry, at INFO beside the miss it replaces: where the
-// request opened and how deep the entry it opened on stands.
+// An attach past the prompt's cuts — inside an entry or on a whole off-cut
+// entry — at INFO beside the miss it replaces.
 void Scheduler::log_prefix_within(const Request& r, const PrefixPlan& plan) const {
   if (plan.attach_entry < 0) return;
   const PrefixCache::Entry& e = cache_.entry(plan.attach_entry);
-  if (plan.attach_position >= e.position) return;
-  DGPP_LOG_INFO(
-      "sched: request '{}' prefix cache hit inside an entry — opened at {} of the prompt's {} "
-      "tokens on the entry at position {}",
-      r.spec.id, plan.attach_position, r.spec.prompt.size(), e.position);
+  if (plan.attach_position < e.position) {
+    DGPP_LOG_INFO(
+        "sched: request '{}' prefix cache hit inside an entry — opened at {} of the prompt's {} "
+        "tokens on the entry at position {}",
+        r.spec.id, plan.attach_position, r.spec.prompt.size(), e.position);
+  } else if (!std::binary_search(r.cuts.begin(), r.cuts.end(), plan.attach_position)) {
+    DGPP_LOG_INFO(
+        "sched: request '{}' prefix cache hit off-cut — opened at {} of the prompt's {} "
+        "tokens on the whole entry",
+        r.spec.id, plan.attach_position, r.spec.prompt.size());
+  }
 }
 
 // A miss, explained at INFO: the live log of an agent session
