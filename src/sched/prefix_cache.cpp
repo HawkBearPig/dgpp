@@ -202,7 +202,9 @@ PrefixCache::Shared PrefixCache::whole(const std::vector<int64_t>& prompt,
     // Two live entries at one position over the same ids differ in the
     // lookahead alone; both resume alike here, and the first in index order
     // is taken, the same on every rank.
-    if (!e.live || e.position <= best.position || e.position >= static_cast<int64_t>(prompt.size()))
+    // Prompt endpoints belong only to the exact-repeat logits path.
+    if (!e.live || e.next_token == kPromptEnd || e.position <= best.position ||
+        e.position >= static_cast<int64_t>(prompt.size()))
       continue;
     // Reject diverging entries in O(1) before comparing the shared prefix from token 0.
     if (e.ids.back() != prompt[static_cast<size_t>(e.position - 1)]) continue;

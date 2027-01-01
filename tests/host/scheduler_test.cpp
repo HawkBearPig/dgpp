@@ -2816,8 +2816,10 @@ DGPP_TEST(prefixCache_promptEndpointIsDistinctFromRollingAndLookaheadState) {
   const auto hash = PrefixCache::hash_prefix(ids.data(), 8);
   const int endpoint = cache.insert(ids.data(), 8, cache.take_free_slot(), 1, {}, PrefixCache::kPromptEnd);
   require(endpoint >= 0 && cache.lookup(ids, {8}, {hash}) < 0, "endpoint cannot supply a lookahead cut");
+  require(cache.whole(ids).entry < 0, "an endpoint cannot supply a continuation off the cut grid");
   const int rolling = cache.insert(ids.data(), 8, cache.take_free_slot(), 2);
   require(rolling >= 0 && cache.lookup(ids, {8}, {hash}) == rolling, "rolling entry coexists with endpoint");
+  require(cache.whole(ids).entry == rolling, "an earlier endpoint cannot shadow an eligible rolling entry");
   require(cache.find_exact(ids.data(), 8, hash, {}, PrefixCache::kPromptEnd) == endpoint, "exact endpoint hit");
   ++ids[7];
   require(cache.find_exact(ids.data(), 8, hash, {}, PrefixCache::kPromptEnd) < 0, "hash collision checks tokens");

@@ -2465,7 +2465,8 @@ void Scheduler::log_prefix_within(const Request& r, const PrefixPlan& plan) cons
         "sched: request '{}' prefix cache hit inside an entry — opened at {} of the prompt's {} "
         "tokens on the entry at position {}",
         r.spec.id, plan.attach_position, r.spec.prompt.size(), e.position);
-  } else if (!std::binary_search(r.cuts.begin(), r.cuts.end(), plan.attach_position)) {
+  } else if (e.next_token != PrefixCache::kPromptEnd &&
+             !std::binary_search(r.cuts.begin(), r.cuts.end(), plan.attach_position)) {
     DGPP_LOG_INFO(
         "sched: request '{}' prefix cache hit off-cut — opened at {} of the prompt's {} "
         "tokens on the whole entry",
