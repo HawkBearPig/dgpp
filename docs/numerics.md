@@ -217,10 +217,10 @@ shapes: the first prompt after a boot walks its ramp from
 and get smaller chunks each. A cache hit at one of the prompt's cuts
 reproduces the walk that made the entry, which is why a restored entry
 answers like the in-memory one. A
-[hit inside an entry](prefix-cache.md#hits-inside-an-entry) starts its
-suffix at the attach position, so its chunks differ from the cold walk's;
-`engine.prefill_sparse_cuts` does the same when a prompt attaches at a
-boundary the cold walk ran through.
+[hit past the prompt's cuts](prefix-cache.md#hits-inside-an-entry) starts its
+suffix at the attach position, so its chunks differ from the cold walk's.
+With `engine.prefill_sparse_cuts`, a prompt can also attach at a boundary
+that its cold prefill skips. This changes the suffix chunks too.
 
 A transcript comparison across boots, restarts or concurrent clients is
 therefore not evidence about the change under test unless the chunk shapes

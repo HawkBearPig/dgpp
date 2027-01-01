@@ -10,6 +10,7 @@
 
 #include "common/cuda_check.hpp"
 #include "common/dtypes.hpp"
+#include "kernels/dsv41_dspark.hpp"
 #include "loaders/fp8_quant.hpp"
 #include "loaders/safetensors.hpp"
 #include "models/exl3_matrix.hpp"
@@ -287,7 +288,17 @@ struct Layout {
     // The successor matrix has a row for each row of the head the draft
     // proposes through: the target's vocabulary, or the pack's own head rows.
     const int succ_rows = c.own_head() ? c.draft_vocab_size : c.vocab_size;
-    if (succ_count > 0) {
+    if (c.own_head() && c.markov_head() && c.selector_rank == 256 && succ_count > 0 && succ_count % 32 == 0) {
+      // Reorder each shard in the existing staging allocation. All seven
+      // proposal steps read it, including steps that draw from the top K.
+      const auto* t = need("markov_head.markov_w2.weight", {succ_rows, c.selector_rank});
+      const size_t at = alloc(static_cast<size_t>(succ_count) * 256 * sizeof(uint16_t));
+      if (host)
+        pack_dspark_markov_256(static_cast<const uint16_t*>(t->data) + static_cast<size_t>(succ_begin) * 256,
+                               reinterpret_cast<uint32_t*>(host + at), succ_count);
+      w.x.succ_pairs = ptr<uint32_t>(at);
+      w.succ_row0 = succ_begin;
+    } else if (succ_count > 0) {
       w.succ_codebook = matrix("markov_head.markov_w2.weight", succ_rows, c.selector_rank, succ_begin, succ_count, 0,
                                c.selector_rank);
       w.succ_row0 = succ_begin;

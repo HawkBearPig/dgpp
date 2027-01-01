@@ -110,17 +110,13 @@ token prefix. It takes no fresh snapshot, and keeps the retained entry in
 memory without starting an NVMe spill, so live requests can reclaim its
 blocks immediately. Earlier prompt snapshots keep their ordinary disk policy.
 
-Without [hits inside an entry](#hits-inside-an-entry), the next turn must
-match both the token prefix and a valid cold-prefill cut.
-Keep the delivered content and reasoning in the history; changed templates,
-trimmed whitespace, retokenization or undelivered tokens can shorten the match.
-Retention alone does not guarantee a deeper hit. With one-token snapshot
-alignment, for example, a saved position just before the final delivered
-token is not the next prompt's boundary after that token. A step-limited
-normal answer can have the same limitation. Earlier prompt entries can still
-serve the follow-up. The cache does not add cuts to force an interrupted
-answer to attach. On a family that supports hits inside an entry the
-follow-up opens on the tokens it shares with the retained entry instead.
+Keep the delivered content and reasoning in the history. Changed templates,
+trimmed whitespace, retokenization or undelivered tokens can shorten the
+match. With [`engine.prefix_partial_hits`](#hits-inside-an-entry) enabled,
+the follow-up can reuse an entry between cuts if it matches the saved state.
+With the setting off, the follow-up needs a matching cut. A position just
+before the last delivered token may fall between cuts, so the follow-up may
+have to use an earlier entry.
 
 ## Changed questions after a long document
 
@@ -270,16 +266,17 @@ position do not depend on the rows written after it, so the saved state is
 the state a step that stopped there would have left. The next turn cuts at
 the token that closed the answer and opens on the whole conversation so far.
 
-This matters on a family that opens an entry at its own position only, such
-as Amazon Ergo. Without the snapshot the entry stays where the last step
-began, a few tokens short of any cut, and the next turn reads the whole
-answer again. A family that opens inside entries reuses all but the last
-block either way. `/v1/metrics` counts these snapshots as `tail_snapshots`
+On Amazon Ergo, without this snapshot the entry can end several tokens
+before the next turn's cut. With `engine.prefix_partial_hits` enabled,
+the next turn can still reuse that earlier entry in memory and read the
+remaining tokens. With the setting off it may have to read the whole
+answer again. `/v1/metrics` counts these snapshots as `tail_snapshots`
 and reports the key as `tail_snapshots_on`. The op stream records each one
 as `tail`.
 
-An answer cut by its token limit ends one token short of the next turn's
-cut, because its last token is never fed. Such an answer is read again.
+An answer cut by its token limit can also leave a snapshot before the
+next turn's cut because its last token is never fed to the target. The
+same rules for reuse between cuts apply.
 
 A turn that opens on a cached answer keeps the answer's rows as decoding
 wrote them. A turn that reads the answer again computes them as prefill
@@ -301,12 +298,14 @@ reuse it. With `engine.model_call_text` (`--model-call-text`) the
 server remembers each call the model writes, keyed by the tool's name and
 the value of its arguments. When a call in the history has the same name and
 an equal value, the template receives the model's own text for it. Key order,
-spacing and escapes do not matter. A call the client changed has another
-value and is written as the client sent it.
+spacing and escapes do not matter. If the client changes a value, the
+template formats the client's arguments. The server skips both storage
+and lookup when a number would round to a different value in the key.
+In that case the prompt keeps the client's original digits for that number.
 
 The memory lives on rank 0, holds up to 8 MiB of calls and forgets the least
-recently used first. A restart empties it. It applies to models whose
-template writes argument text as given, which is Amazon Ergo today.
+recently used first. A restart empties it. Amazon Ergo and NemoChonk
+use this memory because their templates can write argument text verbatim.
 
 ## Hits inside an entry
 
@@ -328,20 +327,30 @@ is used, because an attached entry cannot be evicted while its request runs.
 An entry that stands at one of the prompt's cuts is preferred when it is
 just as deep.
 
-A model family supports this when its cached state at a position is the KV
-rows before that position and nothing else. Families that carry recurrent
-or pooled state in their snapshots, or a draft block with state of its own,
-keep the cut rule above.
+A family can open inside an entry when the saved state consists of KV
+rows alone. Other families, including those with recurrent or pooled
+state, can use the same setting to open a whole entry between cuts.
+For example, NemoChonk can reuse an answer when the template places a
+tool result directly after it. The client must return the saved prefix
+token for token, including reasoning, and the prompt must extend it.
+An exact-repeat prompt endpoint is reserved for repeating that prompt.
 
-A hit inside an entry prefills its suffix from the attach position, so the
+If the MTP draft already consumed the next token, it must match too.
+If the draft is one row behind, the new suffix provides that token. Each
+reader copies the block containing the last draft row it needs to fill,
+even if the target filled the block. An entry stored only on NVMe still
+requires a matching cut.
+
+A hit past the prompt's cuts prefills its suffix from the attach position, so the
 suffix walks chunks the cold prefill would not have walked. A greedy answer
 can then be worded differently from an earlier answer to the same prompt
 where the generation passes a near tie. See
 [Greedy transcripts and chunk shape](numerics.md#greedy-transcripts-and-chunk-shape).
-Set the key to false to keep every hit on the cold walk's cuts.
-`/v1/metrics` reports `partial_hits_on` and the `partial_hits` count under
-`prefix_cache`, and the server log names each such hit with its attach
-position and the entry's position.
+Set the key to false to start suffix prefill only at the cold walk's cuts.
+Under `prefix_cache`, `/v1/metrics` reports the setting as `partial_hits_on`.
+Only hits inside longer entries increment `partial_hits`. Whole
+entries reused between cuts count toward `hits` and appear as `off-cut`
+in the server log.
 
 ## Speculative snapshot counters
 

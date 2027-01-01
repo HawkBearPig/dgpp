@@ -182,8 +182,9 @@ or state layout can make a cache incompatible even at the same size.
 The file formats, geometry, page checksums, exclusive slab lock and agreement
 across ranks remain enforced. A missing binding, incompatible index or
 geometry, or disagreement across ranks refuses startup without clearing the
-selected cache. Existing checks still prune stale or unreadable entries;
-successfully adopted caches resume normal writes and retention. `--memory-plan`
+selected cache. Startup prunes stale or unreadable entries, including older
+MTP snapshots whose draft consumed a token that the index did not record.
+Successfully adopted caches resume normal writes and retention. `--memory-plan`
 checks the selected files read-only; actual snapshot geometry and entry
 checksums are checked when the engine opens the tier.
 

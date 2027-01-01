@@ -2,6 +2,7 @@
 
 #include "serve/generation_service.hpp"
 #include "serve/image_inputs.hpp"
+#include "text/call_text.hpp"
 #include "text/chat_template.hpp"
 #include "text/tokenizer.hpp"
 
@@ -139,7 +140,32 @@ class NemoChonkFrontend final : public ModelFrontend {
         ids.push_back(4);
         can_reply = true;
       } else if (role == "assistant" && can_reply) {
-        if (content && content->is_string()) literal(content->as_string());
+        // Mistral-common replays the reasoning of every turn it is given.
+        if (const auto* reasoning = m.find("reasoning_content"); reasoning && !reasoning->is_null()) {
+          if (!reasoning->is_string())
+            throw std::invalid_argument("NemoChonk expects string reasoning_content at messages[" +
+                                        std::to_string(i) + "]");
+          if (!reasoning->as_string().empty()) {
+            ids.push_back(34);
+            literal(reasoning->as_string());
+            ids.push_back(35);
+          }
+        }
+        if (content && content->is_string()) {
+          literal(content->as_string());
+        } else if (content && content->is_array()) {
+          // Tekken v15 joins adjacent text parts before applying BPE.
+          std::string assistant_text;
+          for (const auto& part : content->items()) {
+            const auto* type = part.is_object() ? part.find("type") : nullptr;
+            const auto* text = part.is_object() ? part.find("text") : nullptr;
+            if (!type || !type->is_string() || type->as_string() != "text" || !text || !text->is_string())
+              throw std::invalid_argument("NemoChonk expects text parts in assistant content at messages[" +
+                                          std::to_string(i) + "]");
+            assistant_text += text->as_string();
+          }
+          literal(assistant_text);
+        }
         const auto* calls = m.find("tool_calls");
         if (calls && calls->is_array()) {
           pending_results = calls->items().size();
@@ -149,10 +175,15 @@ class NemoChonkFrontend final : public ModelFrontend {
             literal(fn.at("name").as_string());
             ids.push_back(32);
             const auto& args = fn.at("arguments");
-            const auto parsed = args.is_string() ? minijson::parse(args.as_string()) : minijson::ParseResult{};
-            const auto& value = args.is_string() ? parsed.root : args;
-            if (!value.is_object()) throw std::invalid_argument("NemoChonk tool arguments require an object");
-            literal(text::Value::from_minijson(value).to_json(false));
+            if (args.is_string()) {
+              if (!minijson::parse_document(args.as_string()).root.is_object())
+                throw std::invalid_argument("NemoChonk tool arguments require an object");
+              literal(args.as_string());
+            } else {
+              if (!args.is_object())
+                throw std::invalid_argument("NemoChonk tool arguments require an object");
+              literal(text::format_call_arguments(args, /*compact=*/false));
+            }
           }
         }
         ids.push_back(2);
@@ -181,6 +212,10 @@ class NemoChonkFrontend final : public ModelFrontend {
     return markers;
   }
   text::ChatMarkers markers() const override { return controls(); }
+  // The service passes recalled model argument text as a string and client
+  // arguments as a parsed object; writing a string verbatim repeats the
+  // model's own call spelling token for token.
+  bool writes_call_arguments_as_given() const override { return true; }
   std::vector<int64_t> boundary_token_ids() const override { return {3, 4, 17}; }
  private:
   const text::Tokenizer* tok_;

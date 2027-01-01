@@ -20,6 +20,7 @@ SCRIPTS = ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import admission_report
+import decode_work
 import failure_report
 import forward_check_report
 import load_phase_report
@@ -43,6 +44,48 @@ def capture(function, *args):
     with redirect_stdout(io.StringIO()) as output:
         result = function(*args)
     return result, output.getvalue()
+
+
+class DecodeWorkTest(unittest.TestCase):
+    def sample(self, ms=100):
+        request = dict(prompt_sha256="p", status=200, tokens=5, finish="length", text="answer",
+                       usage=dict(prompt_tokens=3, completion_tokens=5),
+                       first=1.25, t0=1, end=2, update_gaps_ms=[1, 8, 2])
+        engine = dict(step_ms=ms, tokens_per_s=4000 / ms, decode_steps=2, decode_rows=2,
+                      decode_tokens=4, prompts_prefilled=1,
+                      spec_decode=dict(attempts=[2, 2], accepts=[2, 1]))
+        return dict(model="m", temperature=0, thinking=False, max_tokens=5, phases=[{
+            "class": "chat", "concurrency": 1, "requests": [request], "engine": engine,
+            "metrics": {"wall_tokens_per_s": 5},
+        }])
+
+    def test_stop_inside_accepted_prefix(self):
+        row, = decode_work.compare(self.sample(), self.sample(80))
+        self.assertEqual(row["gain_pct"], 25)
+        self.assertEqual(row["baseline"]["verified_rows_per_token"], 1.5)
+        self.assertEqual(row["baseline"]["surplus"], 1)
+        self.assertEqual(row["candidate"]["tokens_per_step"], 2)
+        self.assertEqual(row["candidate"]["ms_per_step"], 40)
+        self.assertEqual(row["candidate"]["first_p95_ms"], 250)
+        self.assertEqual(row["candidate"]["gap_p95_ms"], 8)
+
+    def test_different_input_or_output(self):
+        for key in ("text", "finish", "prompt_sha256"):
+            changed = self.sample()
+            changed["phases"][0]["requests"][0][key] = "other"
+            with self.assertRaisesRegex(ValueError, "inputs or outputs"):
+                decode_work.compare(self.sample(), changed)
+
+    def test_corrupt_counters(self):
+        for accepts in ([2, 3], [1, 2], [0, 0], [2], [2, 0.5]):
+            changed = self.sample()
+            changed["phases"][0]["engine"]["spec_decode"]["accepts"] = accepts
+            with self.assertRaises(ValueError):
+                decode_work.compare(self.sample(), changed)
+        changed = self.sample()
+        changed["phases"][0]["engine"]["tokens_per_s"] *= 2
+        with self.assertRaisesRegex(ValueError, "decode rate"):
+            decode_work.compare(self.sample(), changed)
 
 
 class MinimalContextTest(unittest.TestCase):
@@ -388,6 +431,27 @@ class ScriptReportsTest(unittest.TestCase):
     def forward_logs(self, second_digest="0123456789abcdef"):
         self.write("w2_r0.log", "digest 0123456789abcdef\nargmax ids: 9,4\nargmax logits: 1,2\n")
         self.write("w2_r1.log", f"digest {second_digest}\nargmax ids: 3,7\nargmax logits: 1,3\n")
+
+    def test_verify_replay_checks_shapes_tokens_and_completeness(self):
+        log = ("verify replay live 2 pass 0 depth 0 rows 2 committed 2 ms 1.0\n"
+               "verify replay live 2 pass 1 depth 2 rows 6 committed 3 ms 2.0\n"
+               "verify replay live 2 pass 2 depth 0 rows 2 committed 2 ms 3.0\n"
+               "graph tokens: 1 2 3 4\ngraph tokens of request 1: 5 6 7 8 9\n")
+        self.write("w2_r0.log", log)
+        args = ("forward_check_report.py", self.directory, 2, "--replay", "--warm-captures",
+                "--requests", "2", "--graph-steps", "3", "--verify-replay", "0,2")
+        self.write("w2_r1.log", log.replace("ms 1.0", "ms 1.5"))
+        result = self.cli(*args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("2 live, depth 0, 2 rows, 2 passes, rank 0 median 2.0000 ms", result.stdout)
+        for bad in (log.replace("8 9", "8 7"), log.replace("rows 6", "rows 9"),
+                    log.replace("committed 3", "committed 4"), log.replace("ms 2.0", "ms nan"),
+                    log.replace("pass 2", "pass 3"), log.split("graph tokens")[0], log + log):
+            self.write("w2_r1.log", bad)
+            self.assertNotEqual(self.cli(*args).returncode, 0)
+        for rank in (0, 1):
+            self.write(f"w2_r{rank}.log", log.replace("depth 2", "depth 1"))
+        self.assertNotEqual(self.cli(*args).returncode, 0)
 
     def test_forward_tie_break_and_digest_verdict(self):
         self.forward_logs()

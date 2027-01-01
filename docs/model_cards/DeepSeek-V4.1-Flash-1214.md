@@ -196,7 +196,7 @@ routes to the same expert, keeps the down projection prefetched and
 uses the generation at the end of each part to reduce RoCE polling
 for writes of at least 32 KiB on two rails.
 It gives each shared graph executable one bus ID, so all six draft
-depth choices fit with eight active requests. See the [Hyperflare
+depth choices fit with eight active requests. See the [four-node decode
 comparison and experiments][experiments].
 
 ### Decode throughput
@@ -362,4 +362,4 @@ arrival times across ranks before attributing that time to the network.
 
 [timing]: https://github.com/HawkBearPig/dgpp/blob/d73492fe76a3bbacf3029ddf17a6b7aa5b25a9b3/docs/benchmarks.md#workload-and-timing
 [campaign]: https://github.com/HawkBearPig/dgpp/blob/d73492fe76a3bbacf3029ddf17a6b7aa5b25a9b3/docs/benchmarks.md#reproduce
-[experiments]: https://github.com/HawkBearPig/dgpp/blob/d73492fe76a3bbacf3029ddf17a6b7aa5b25a9b3/docs/experiments/hyperflare-flash-1214.md#four-node-follow-up
+[experiments]: ../experiments/deepseek-1214-gb10-decode.md#four-node-follow-up

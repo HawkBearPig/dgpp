@@ -272,39 +272,10 @@ void ToolCallParser::annotate_block(Event* ev, bool dsml) const {
 
 namespace {
 
-std::vector<DecimalNumber> numeric_values(const std::string& text) {
-  std::vector<DecimalNumber> out;
-  bool quoted = false, escaped = false;
-  for (size_t i = 0; i < text.size(); ++i) {
-    const char ch = text[i];
-    if (quoted) {
-      if (escaped) escaped = false;
-      else if (ch == '\\') escaped = true;
-      else if (ch == '"') quoted = false;
-    } else if (ch == '"') {
-      quoted = true;
-    } else if (ch == '-' || (ch >= '0' && ch <= '9')) {
-      const size_t start = i;
-      while (i + 1 < text.size() && text[i + 1] != '\0' &&
-             std::strchr("0123456789.eE+-", text[i + 1]) != nullptr) ++i;
-      out.push_back(DecimalNumber::parse(std::string_view(text).substr(start, i - start + 1)));
-    }
-  }
-  return out;
-}
-
 std::string normalized_json(const std::string& text) {
   try {
-    const auto parsed = minijson::parse(text);
-    size_t end = parsed.consumed;
-    while (end < text.size() && JsonLexer::is_ws(static_cast<uint8_t>(text[end]))) ++end;
-    if (end != text.size()) throw std::invalid_argument("trailing text");
-    const std::string normalized = Value::from_minijson(parsed.root).to_json(false);
-    const auto before = numeric_values(text), after = numeric_values(normalized);
-    bool exact = before.size() == after.size();
-    for (size_t i = 0; exact && i < before.size(); ++i)
-      exact = before[i].compare(after[i]) == 0;
-    if (exact) return normalized;
+    const auto parsed = minijson::parse_document(text);
+    if (json_numbers_round_trip(parsed.root)) return json_text_of(parsed.root);
   } catch (const std::exception&) {
     // A valid JSON number may be outside the DOM's int64/double range.
   }
@@ -1432,12 +1403,12 @@ void ToolCallParser::feed(int64_t id, std::vector<Event>* out) {
       name_ids_.push_back(id);
     } else {
       value_ids_.push_back(id);
-      // A brace may close a nested object or appear inside a string.
-      // Complete only a strictly parsed JSON object.
+      // A brace can be nested, quoted, or share a token with trailing
+      // non-whitespace. Commit only a complete object at a token boundary.
       if (decode_({id}).find('}') == std::string::npos) return;
       const std::string args = decode_(value_ids_);
       try {
-        if (!minijson::parse(args).root.is_object()) return;
+        if (!minijson::parse_document(args).root.is_object()) return;
       } catch (const std::exception&) {
         return;
       }

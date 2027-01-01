@@ -273,6 +273,10 @@ class SchedulerEngine {
     // token of a multi-token step still leaves its entry at its last
     // token. 0: only at the position.
     int snapshot_behind_rows = 0;
+    // When finer than the forward grid, the scheduler supplies the
+    // selected snapshot cuts to both prefill APIs.
+    int64_t cache_chunk_tokens = 0;
+    bool prompt_endpoint = false;  // can sample again from the complete prompt
   };
   virtual PrefixInfo prefix_info() const { return {}; }
   // The hop (M7 under a multi-token step): the request's next step may
@@ -307,12 +311,17 @@ class SchedulerEngine {
     (void)slot;
     throw std::logic_error("SchedulerEngine: this engine has no prefix cache");
   }
+  // Saved MTP row count, or -1 without MTP. A draft level with the
+  // target has embedded the next token. One row behind, it needs to
+  // write that row when the request resumes.
+  virtual int64_t prefix_mtp_position(int /*slot*/) const { return -1; }
   // The prefill with the cache: `boundaries` (absolute positions, ascending)
   // are the request's structural cut positions — the cold chunking cuts at
   // every chunk multiple and at the aligned image of each; attach_slot >= 0
   // opens the slot from that arena entry (at attach_position tokens: the
-  // entry's own position at one of the prompt's cuts, or a position inside
-  // the entry on an engine whose prefix_info() declares attach_within) and
+  // entry's own position, at one of the prompt's cuts or past them, or a
+  // position inside the entry on an engine whose prefix_info() declares
+  // attach_within) and
   // prefills prompt[attach_position..] only;
   // snap_slot >= 0 asks for a snapshot into that arena slot when a chunk
   // ends at snap_position (a cut, > attach_position), reported in
@@ -709,11 +718,9 @@ struct AdmissionPolicy {
   // at, not at every one. A prompt that resumes at a boundary the cold walk ran
   // through walks other chunks than a cold one, so near ties can part.
   bool prefill_sparse_cuts = false;
-  // An answer that ended on an earlier token of a multi-token step keeps
-  // its entry at its last token all the same, on an engine that saves a
-  // slot's state behind its position (snapshot_behind_rows): the next
-  // turn cuts there, and a family that opens an entry at its own position
-  // only reads the whole answer again otherwise.
+  // Save the answer at the closing token even if the last step went
+  // beyond it (snapshot_behind_rows). Otherwise the latest usable
+  // snapshot may be several tokens before the next turn's cut.
   bool prefix_tail_snapshots = false;
   // prompt_cache_key pins protect their entries while the pinned entries
   // hold at most this share of the arena's slots and of the NVMe slab's
@@ -725,6 +732,8 @@ struct AdmissionPolicy {
   // in its system prompt, retrieved notes ahead of the history) shares a
   // prefix that ends inside a message, where no cut of the cold walk
   // stands. The suffix then walks chunks the cold prefill would not have.
+  // Any other engine opens a whole entry the prompt starts with, wherever it
+  // ends (an answer behind which the template writes no marker).
   bool prefix_partial_hits = false;
   // Conversations that arrive together under one opening: one reads it while
   // the others stay queued, and its head snapshot is published as soon as the
@@ -1013,9 +1022,10 @@ class Scheduler {
     // snapshot slot with the position it holds (-1: none yet).
     std::vector<int64_t> cuts;
     std::vector<uint64_t> cut_hashes;
+    std::optional<uint64_t> endpoint_hash;
     int attach_entry = -1;
     int64_t attach_position = 0;
-    // The deepest position the prompt shares inside a live entry, kept
+    // The deepest position a live entry offers the prompt past its cuts, kept
     // while it stands (plan_prefix asks at every tick the request waits and
     // after every eviction made for it; the answer is a pass over the
     // entries' ids): until an entry is inserted, or its own entry evicted.
@@ -1067,6 +1077,7 @@ class Scheduler {
     return cache_.enabled() && !r.spec.no_cache && !r.cache_off &&
            (r.spec.images.empty() || engine_->supports_image_prefix_cache());
   }
+  int prompt_endpoint(const Request& r) const;
   PrefixPlan plan_prefix(const Request& r) const;
   // The structural boundaries the engine's cold prefill cuts at (2026-09-28):
   // only where this deployment can take a snapshot — the cache on and the

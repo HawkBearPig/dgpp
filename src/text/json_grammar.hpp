@@ -183,6 +183,8 @@ JsonSchema compile_json_schema(const minijson::Value& schema,
 JsonSchema json_object_schema();
 // The JSON text of a minijson value in json.dumps form (the enum targets).
 std::string json_text_of(const minijson::Value& v);
+// Whether writing this parsed value as JSON preserves every decimal value.
+bool json_numbers_round_trip(const minijson::Value& v);
 
 // ---------------------------------------------------------------------------
 // The lexer

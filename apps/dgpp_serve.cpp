@@ -1199,11 +1199,23 @@ struct NemoChonkFamily final : ServeFamily {
       : cfg(dgpp::nemo::validate(checkpoint, world)), ckpt(checkpoint) {}
   const char* name() const override { return cfg.nano ? "nemochonk_nano" : "nemochonk_flash"; }
   int default_mtp_depth() const override { return 3; }
+  bool wide_chain = false;
+  bool prefill_checkpoint = false;
+  dgpp::nemo::PrefillOptions prefill;
+  void configure_mtp_depth(int depth) override {
+    if (depth > 5 && !wide_chain)
+      throw std::invalid_argument("NemoChonk: more than five drafts require four-rank Flash "
+                                  "with adaptive per-request MTP scheduling");
+  }
   int64_t vocab_size() const override { return dgpp::nemo::vocab; }
   const std::vector<int64_t>& eos_token_ids() const override { return eos; }
   int64_t block_tokens() const override { return dgpp::nemo::block; }
   int prefill_chunk_tokens() const override { return Model::prefill_chunk_tokens(); }
-  void set_prefill_chunk_tokens(int tokens) override { Model::set_prefill_chunk_tokens(tokens); }
+  void set_prefill_chunk_tokens(int tokens) override {
+    if (tokens > 4096 && (cfg.nano || cfg.ranks != 4))
+      throw std::invalid_argument("NemoChonk: chunks above 4096 require four-rank Flash");
+    Model::set_prefill_chunk_tokens(tokens);
+  }
   std::string pool_check(int64_t) const override { return ""; }
   const char* kv_format_name() const override { return "fp8"; }
   int64_t position_limit() const override { return dgpp::nemo::context; }
@@ -1212,10 +1224,10 @@ struct NemoChonkFamily final : ServeFamily {
   size_t graph_variant_bytes(bool) const override { return size_t{18} << 20; }
   size_t graph_mixed_variant_bytes(bool) const override { return size_t{2} << 20; }
   bool model_opens_thinking() const override { return true; }
-  int decode_rows_cap() const override { return 32; }
+  int decode_rows_cap() const override { return wide_chain ? 64 : 32; }
   size_t lat_slot_bytes(int rows) const override { return size_t(rows) * (cfg.hidden + cfg.latent) * 2; }
   dgpp::MemoryPlan plan(int rows, int64_t context, int, int, bool, int slots, bool mtp, int decode) const override {
-    return Model::plan_memory(rows, context, slots, decode, mtp, cfg);
+    return Model::plan_memory(rows, context, slots, decode, mtp, cfg, prefill);
   }
   size_t snapshot_bytes(int, bool mtp) const override {
     return cfg.state_bytes() + (mtp ? cfg.hidden * 2 : 0);
@@ -1223,7 +1235,8 @@ struct NemoChonkFamily final : ServeFamily {
   size_t cache_block_bytes(int, bool mtp) const override { return Model::block_bytes(mtp, cfg); }
   void build_model(dgpp::BoundaryReducer* reducer, int rank, int, bool, int rows, int64_t pool,
                    int slots, bool mtp, int decode) override {
-    model = std::make_unique<Model>(ckpt, rank, reducer, rows, pool, slots, decode, mtp, cfg);
+    model = std::make_unique<Model>(ckpt, rank, reducer, rows, pool, slots, decode, mtp, cfg, prefill);
+    model->enable_prefill_checkpoint(prefill_checkpoint);
   }
   void destroy_model() override { model.reset(); }
   size_t model_snapshot_bytes() const override { return model ? model->session_snapshot_bytes() : 0; }
@@ -2728,6 +2741,9 @@ int main(int argc, char** argv) {
   int prefill_budget_tokens = -1;
   int prefill_idle_budget_tokens = 0;
   int prefill_chunk_tokens = 0;  // engine.prefill_chunk_tokens: the most prompt tokens one forward takes; 0: the family's own
+  bool nemochonk_prefill_checkpoint = false;
+  bool nemochonk_prefill_wy = false;
+  bool nemochonk_prefill_mxfp8 = false;
   bool decode_attention_runs = true;  // engine.decode_attention_runs: a request's decode rows walk its keys together
   bool expert_parallel = false;  // engine.expert_parallel: whole routed experts per rank (Ergo EP mode)
   int decode_gap_target_ms = dgpp::sched::kDefaultDecodeGapTargetMs;
@@ -2979,6 +2995,9 @@ int main(int argc, char** argv) {
     prefill_budget_tokens = e.prefill_budget_tokens;
     prefill_idle_budget_tokens = e.prefill_idle_budget_tokens;
     prefill_chunk_tokens = e.prefill_chunk_tokens;
+    nemochonk_prefill_checkpoint = e.nemochonk_prefill_checkpoint;
+    nemochonk_prefill_wy = e.nemochonk_prefill_wy;
+    nemochonk_prefill_mxfp8 = e.nemochonk_prefill_mxfp8;
     decode_attention_runs = e.decode_attention_runs;
     expert_parallel = e.expert_parallel;
     decode_gap_target_ms = e.decode_gap_target_ms;
@@ -3509,6 +3528,9 @@ int main(int argc, char** argv) {
     ws.prefill_budget_tokens = prefill_budget_tokens;
     ws.prefill_idle_budget_tokens = prefill_idle_budget_tokens;
     ws.prefill_chunk_tokens = prefill_chunk_tokens;
+    ws.nemochonk_prefill_checkpoint = nemochonk_prefill_checkpoint;
+    ws.nemochonk_prefill_wy = nemochonk_prefill_wy;
+    ws.nemochonk_prefill_mxfp8 = nemochonk_prefill_mxfp8;
     ws.decode_attention_runs = decode_attention_runs;
     ws.expert_parallel = expert_parallel;
     ws.exl3_moe = exl3_moe;
@@ -3719,6 +3741,9 @@ int main(int argc, char** argv) {
         prefill_budget_tokens = ws.prefill_budget_tokens;
         prefill_idle_budget_tokens = ws.prefill_idle_budget_tokens;
         prefill_chunk_tokens = ws.prefill_chunk_tokens;
+        nemochonk_prefill_checkpoint = ws.nemochonk_prefill_checkpoint;
+        nemochonk_prefill_wy = ws.nemochonk_prefill_wy;
+        nemochonk_prefill_mxfp8 = ws.nemochonk_prefill_mxfp8;
         decode_attention_runs = ws.decode_attention_runs;
         expert_parallel = ws.expert_parallel;
         decode_gap_target_ms = ws.decode_gap_target_ms;
@@ -4299,6 +4324,23 @@ int main(int argc, char** argv) {
       DGPP_LOG_INFO("rank {}: a prefill forward takes up to {} tokens (engine.prefill_chunk_tokens)", rank,
                     family->prefill_chunk_tokens());
     }
+    if (nemochonk_prefill_wy || nemochonk_prefill_mxfp8) {
+      auto* nf = dynamic_cast<NemoChonkFamily*>(family.get());
+      if (!nf || nf->cfg.nano || nf->cfg.ranks != 4 || nf->prefill_chunk_tokens() < 4096 ||
+          nf->prefill_chunk_tokens() % 4096)
+        throw std::invalid_argument("NemoChonk WY and MXFP8 prefill require four-rank Flash "
+                                    "with engine.prefill_chunk_tokens a multiple of 4096");
+      nf->prefill = {.wy = nemochonk_prefill_wy, .mxfp8 = nemochonk_prefill_mxfp8};
+      DGPP_LOG_INFO("rank {}: lossy NemoChonk prefill WY={} MXFP8={}", rank, nf->prefill.wy, nf->prefill.mxfp8);
+    }
+    if (nemochonk_prefill_checkpoint) {
+      auto* nf = dynamic_cast<NemoChonkFamily*>(family.get());
+      if (!nf || nf->cfg.nano || nf->cfg.ranks != 4 || nf->prefill_chunk_tokens() < 8192)
+        throw std::invalid_argument("engine.nemochonk_prefill_checkpoint requires four-rank NemoChonk Flash "
+                                    "with engine.prefill_chunk_tokens of at least 8192");
+      nf->prefill_checkpoint = true;
+      DGPP_LOG_INFO("rank {}: NemoChonk in-pass prefill checkpoint enabled", rank);
+    }
     if (!decode_attention_runs) {
       family->set_decode_attention_runs(false);
       DGPP_LOG_INFO("rank {}: every decode row walks its keys alone (engine.decode_attention_runs false)", rank);
@@ -4405,6 +4447,12 @@ int main(int argc, char** argv) {
           "serve: Hy4.1-flash weight residency {}, experts {}, Engram {}, DFly proposals {}",
           dgpp::bf16_residency_name(dgpp::bf16_residency()),
           hy->cfg.nvfp4_experts ? "NVFP4" : "BF16", ngram_table, mtp ? mtp_depth : 0);
+    }
+    if (auto* nf = dynamic_cast<NemoChonkFamily*>(family.get())) {
+      // Only the adaptive packed schedule separates a wide slot feed
+      // from its three-draft batch. Fixed schedules retain their row cap.
+      nf->wide_chain = mtp && mtp_schedule && mtp_schedule_adapt && mtp_schedule_per_request &&
+                       dgpp::nemo::Model::batch_chain_limit(nf->cfg, mtp_depth) < mtp_depth;
     }
     if (mtp) family->configure_mtp_depth(mtp_depth);
     // The Dory family's two keys (docs/dory_plan.md D1, D2) and its two
@@ -4880,10 +4928,13 @@ int main(int argc, char** argv) {
                                                         : std::min(span, fit));
       }
       const bool singleton = nemo && compact_batches && (!mtp_schedule || mtp_schedule_per_request);
+      int packed_depth = depth;
+      if (const auto* nf = dynamic_cast<const NemoChonkFamily*>(family.get()); nf && mtp_schedule_adapt)
+        packed_depth = dgpp::nemo::Model::batch_chain_limit(nf->cfg, depth);
       int shared_rows = 0;
       const int variants = dgpp::scheduled_graph_variants(max_concurrency, depth, decode_rows, options,
                                                           mtp_schedule && mtp_schedule_per_request, &shared_rows,
-                                                          reuse_graphs, singleton);
+                                                          reuse_graphs, singleton, packed_depth);
       const int mixed = dgpp::scheduled_mixed_graph_variants(max_concurrency, depth, decode_rows, options,
                                                            reuse_graphs, singleton);
       graph_bytes = static_cast<size_t>(variants - shared_rows) * family->graph_variant_bytes(!dflash_dir.empty()) +
@@ -5162,7 +5213,13 @@ int main(int argc, char** argv) {
         std::unique_ptr<dgpp::BoundaryReducer> reducer_owner;
         if (stream_folds)
           reducer_owner = std::make_unique<dgpp::BusStreamReducer>(*bus);
-        else
+        else if (partitioned_bus && ergo_activation_gather && ergo_family && ergo_family->cfg.num_moe_layers() > 0) {
+          // Keep the TP4 prefill crossover at the four-request setting.
+          // Doubling the graph capacity to 64 rows otherwise turns a
+          // 527-token output gather into two zero-padded all-reduces.
+          const auto layout = dgpp::ErgoExchangeLayout::from_config(ergo_family->cfg, world);
+          reducer_owner = std::make_unique<dgpp::BusBoundaryReducer>(*bus, 60000, layout.decode_slot_bytes(32));
+        } else
           reducer_owner = std::make_unique<dgpp::BusBoundaryReducer>(*bus);
         if (world > 1)
           DGPP_LOG_INFO("rank {}: boundary reducer {}", rank,

@@ -290,10 +290,10 @@ void launch_four_groups(const uint16_t* act, size_t stride, const Exl3Matrix* w,
 
 // A full prefill tile keeps split-K partials in registers.
 // There are enough rows to fill the GPU without splitting K across blocks.
-template <int Bits, int MT>
+template <int Bits, int MT, typename OutT>
 __global__ __launch_bounds__(kThreads) void exl3_dense_prefill_kernel(
     const uint16_t* __restrict__ xh, const uint8_t* __restrict__ tiles,
-    const uint16_t* __restrict__ svh, uint16_t* __restrict__ out,
+    const uint16_t* __restrict__ svh, OutT* __restrict__ out,
     size_t out_stride, int k, int wper) {
   dgpp_pdl_wait();
   using C = Core<Bits, MT, 4>;
@@ -309,18 +309,18 @@ __global__ __launch_bounds__(kThreads) void exl3_dense_prefill_kernel(
   C::rotate_store(sC, C::kRows, svh + n0, out + static_cast<size_t>(first) * out_stride + n0, out_stride);
 }
 
-template <int Bits, int MT>
-void launch_prefill_tiles(const uint16_t* xh, const Exl3Matrix& w, uint16_t* out, int rows, int n, int k,
+template <int Bits, int MT, typename OutT>
+void launch_prefill_tiles(const uint16_t* xh, const Exl3Matrix& w, OutT* out, int rows, int n, int k,
                           size_t out_stride, int splits, cudaStream_t stream) {
   using C = Core<Bits, MT, 4>;
   static std::once_flag once;
   std::call_once(once, [] {
-    DGPP_CUDA_OK(cudaFuncSetAttribute(exl3_dense_prefill_kernel<Bits, MT>,
+    DGPP_CUDA_OK(cudaFuncSetAttribute(exl3_dense_prefill_kernel<Bits, MT, OutT>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(C::kSmemBytes)));
   });
   const dim3 grid(rows / C::kRows, n / kExl3Block);
   const int wper = (k / kWindowK + splits - 1) / splits;
-  exl3_dense_prefill_kernel<Bits, MT><<<grid, kThreads, C::kSmemBytes, stream>>>(
+  exl3_dense_prefill_kernel<Bits, MT, OutT><<<grid, kThreads, C::kSmemBytes, stream>>>(
       xh, w.tiles, w.svh, out, out_stride, k, wper);
   DGPP_CUDA_OK(cudaGetLastError());
 }
@@ -344,15 +344,18 @@ void launch_bits(const uint16_t* act, size_t act_stride, const Exl3Matrix& w, Ou
     const int rwarps = rows * (k / kWindowK);
     exl3_rotate_rows_kernel<<<(rwarps + 7) / 8, 256, 0, stream>>>(a, act_stride, w.suh, xh, rows, k);
     DGPP_CUDA_OK(cudaGetLastError());
-    // The 5-bit Flash attention projections fit two blocks per GB10 SM
-    // with a shorter staging ring. The split boundaries and fold stay fixed.
-    if constexpr (kBits == 5 && std::is_same_v<OutT, uint16_t>) {
-      if (rows <= 32 && ((k == 5120 && (n == 512 || n == 1280)) ||
-                         (k == 1280 && n == 16384) || (k == 4096 && n == 5120))) {
+    // A shorter staging ring raises occupancy for Flash and Ergo TP4
+    // attention. Keep the split boundaries and fold order unchanged.
+    if constexpr (kBits == 5 || kBits == 6) {
+      constexpr bool bf16 = std::is_same_v<OutT, uint16_t>;
+      const bool flash = bf16 && kBits == 5 && ((k == 5120 && (n == 512 || n == 1280)) ||
+                                                (k == 1280 && n == 16384) || (k == 4096 && n == 5120));
+      const bool ergo = bf16 ? (k == 2048 && n == 8192) : (k == 8192 && n == 2560);
+      if (rows <= 32 && (flash || ergo)) {
         if (rows <= 16)
-          launch_form<5, 1, OutT, 3>(xh, w, o, rows, n, k, out_stride, splits, part, counters, stream);
+          launch_form<kBits, 1, OutT, 3>(xh, w, o, rows, n, k, out_stride, splits, part, counters, stream);
         else
-          launch_form<5, 2, OutT, 2>(xh, w, o, rows, n, k, out_stride, splits, part, counters, stream);
+          launch_form<kBits, 2, OutT, 2>(xh, w, o, rows, n, k, out_stride, splits, part, counters, stream);
         continue;
       }
     }
@@ -381,11 +384,14 @@ void launch(const uint16_t* act, size_t act_stride, const Exl3Matrix& w, OutT* o
   // Reuse the space for split partials to rotate more rows at once. Leave
   // the counters and a final (possibly incomplete) group to the ordinary
   // GEMV. Keep small grids on split-K for occupancy.
-  if constexpr (std::is_same_v<OutT, uint16_t>) {
+  if (std::is_same_v<OutT, uint16_t> || (k == 8192 && n == 2560)) {
     if (m >= 512 && (w.bits == 5 || w.bits == 6) && n / kExl3Block <= 65535 && k <= 65536) {
       constexpr int tile = 128;
       const size_t available = (ws_bytes - kCountersBytes) / (2 * static_cast<size_t>(k));
-      const int batch = static_cast<int>(std::min<size_t>(available, 2048)) / tile * tile;
+      // Ergo TP4's workspace fits 640 QKV rows. Split the 1024-row
+      // attention chunk evenly so neither half falls back to split-K.
+      constexpr int batch_limit = std::is_same_v<OutT, float> ? 512 : 2048;
+      const int batch = static_cast<int>(std::min<size_t>(available, batch_limit)) / tile * tile;
       auto* xh = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(ws) + kCountersBytes);
       while (std::min(m, batch) >= 512) {
         const int rows = std::min(m, batch) / tile * tile;
