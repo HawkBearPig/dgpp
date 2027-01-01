@@ -714,11 +714,9 @@ struct AdmissionPolicy {
   // prompt, or the turn after a client compacted its history, attaches.
   int prefix_min_tokens = 0;
   bool prefix_head_snapshots = false;
-  // An answer that ended on an earlier token of a multi-token step keeps
-  // its entry at its last token all the same, on an engine that saves a
-  // slot's state behind its position (snapshot_behind_rows): the next
-  // turn cuts there, and a family that opens an entry at its own position
-  // only reads the whole answer again otherwise.
+  // Save the answer at the closing token even if the last step went
+  // beyond it (snapshot_behind_rows). Otherwise the latest usable
+  // snapshot may be several tokens before the next turn's cut.
   bool prefix_tail_snapshots = false;
   // prompt_cache_key pins protect their entries while the pinned entries
   // hold at most this share of the arena's slots and of the NVMe slab's
