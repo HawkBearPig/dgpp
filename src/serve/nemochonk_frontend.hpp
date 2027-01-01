@@ -175,7 +175,7 @@ class NemoChonkFrontend final : public ModelFrontend {
             ids.push_back(32);
             const auto& args = fn.at("arguments");
             if (args.is_string()) {
-              if (!minijson::parse(args.as_string()).root.is_object())
+              if (!minijson::parse_document(args.as_string()).root.is_object())
                 throw std::invalid_argument("NemoChonk tool arguments require an object");
               literal(args.as_string());
             } else {

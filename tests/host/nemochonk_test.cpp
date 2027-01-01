@@ -3,7 +3,6 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
@@ -352,11 +351,9 @@ void check_reasoning(const dgpp::serve::NemoChonkFrontend& frontend) {
   check(bad_part, "non-text assistant content part must be refused");
 }
 
-// Mirror GenerationService::parse_chat(): parse raw OpenAI string arguments
-// into JSON objects before handing them to prepare_chat().
-dgpp::minijson::Value parse_openai_arguments(
-    const dgpp::minijson::Value& root,
-    std::deque<dgpp::minijson::ParseResult>* parsed_args) {
+// As in GenerationService::parse_chat(), only recalled calls arrive as
+// strings. The parsed fields borrow the original fixture's argument text.
+dgpp::minijson::Value parse_openai_arguments(const dgpp::minijson::Value& root) {
   std::vector<dgpp::minijson::Member> root_members;
   for (const auto& m : root.members()) {
     if (m.key != "messages") {
@@ -378,11 +375,12 @@ dgpp::minijson::Value parse_openai_arguments(
           calls.push_back(tc);
           continue;
         }
-        parsed_args->push_back(dgpp::minijson::parse(args->as_string()));
+        auto parsed = dgpp::minijson::parse_document(args->as_string());
+        check(parsed.root.is_object(), "fixture tool arguments require an object");
         std::vector<dgpp::minijson::Member> fn_m;
         for (const auto& fm : fn->members())
           fn_m.push_back(fm.key == "arguments"
-                             ? dgpp::minijson::Member{"arguments", parsed_args->back().root}
+                             ? dgpp::minijson::Member{"arguments", std::move(parsed.root)}
                              : fm);
         std::vector<dgpp::minijson::Member> tc_m;
         for (const auto& tm : tc.members())
@@ -470,6 +468,20 @@ void check_call_text(const dgpp::serve::NemoChonkFrontend& frontend, const dgpp:
     check(std::search(recalled_tokens.begin(), recalled_tokens.end(), emitted.begin(), emitted.end()) !=
               recalled_tokens.end(),
           "recalled NemoChonk tool call must repeat the model's exact token IDs");
+    const auto render = [&](std::string_view arguments) {
+      return frontend.render_chat(build_turn(dgpp::minijson::Value::make_string(arguments)));
+    };
+    check(render(" \t{} \n").find("[ARGS] \t{} \n</s>") != std::string::npos,
+          "whitespace around a single recalled object must be preserved");
+    for (const char* invalid : {"{} trailing", "{}{}", "{\"x\":1} []"}) {
+      bool refused = false;
+      try {
+        (void)render(invalid);
+      } catch (const std::runtime_error&) {
+        refused = true;
+      }
+      check(refused, "recalled tool arguments must end after one JSON object");
+    }
   }
   bool rejected = false;
   try {
@@ -675,8 +687,7 @@ int main(int argc, char** argv) try {
   while (std::getline(file, line)) {
     const auto doc = dgpp::minijson::parse(line);
     const auto& ref = doc.root.at("tokens").items();
-    std::deque<dgpp::minijson::ParseResult> parsed_args;
-    const auto input = frontend.prepare_chat(parse_openai_arguments(doc.root, &parsed_args));
+    const auto input = frontend.prepare_chat(parse_openai_arguments(doc.root));
     const auto& got = input.tokens;
     if (std::any_of(ref.begin(), ref.end(), [](const auto& id) { return id.as_int() == 10; })) {
       check(input.images.size() == 1, "missing image");
