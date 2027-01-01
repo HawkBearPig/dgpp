@@ -153,14 +153,17 @@ class NemoChonkFrontend final : public ModelFrontend {
         if (content && content->is_string()) {
           literal(content->as_string());
         } else if (content && content->is_array()) {
+          // Tekken v15 joins adjacent text parts before applying BPE.
+          std::string assistant_text;
           for (const auto& part : content->items()) {
             const auto* type = part.is_object() ? part.find("type") : nullptr;
             const auto* text = part.is_object() ? part.find("text") : nullptr;
             if (!type || !type->is_string() || type->as_string() != "text" || !text || !text->is_string())
               throw std::invalid_argument("NemoChonk expects text parts in assistant content at messages[" +
                                           std::to_string(i) + "]");
-            literal(text->as_string());
+            assistant_text += text->as_string();
           }
+          literal(assistant_text);
         }
         const auto* calls = m.find("tool_calls");
         if (calls && calls->is_array()) {

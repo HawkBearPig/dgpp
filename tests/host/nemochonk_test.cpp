@@ -296,11 +296,15 @@ void check_reasoning(const dgpp::serve::NemoChonkFrontend& frontend) {
   check(tokens_of(R"({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","reasoning_content":null,"content":"Hello."},{"role":"user","content":"Next"}]})") ==
             plain,
         "null reasoning_content must not emit [THINK][/THINK]");
-  const auto with_array = tokens_of(
-      R"({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","reasoning_content":"Plan.","content":[{"type":"text","text":"Hello."}]},{"role":"user","content":"Next"}]})");
+  // Splitting a single Tekken token across parts must not change the prompt.
+  const auto with_array = tokens_of(R"({"messages":[
+    {"role":"user","content":"Hi"},
+    {"role":"assistant","reasoning_content":"Plan.","content":[
+      {"type":"text","text":"Hel"},{"type":"text","text":""},{"type":"text","text":"lo."}]},
+    {"role":"user","content":"Next"}]})");
   const auto with_string = tokens_of(
       R"({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","reasoning_content":"Plan.","content":"Hello."},{"role":"user","content":"Next"}]})");
-  check(with_array == with_string, "assistant text parts render alongside reasoning_content");
+  check(with_array == with_string, "split assistant text must tokenize as a single string");
   const auto reasoning_only = tokens_of(
       R"({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","reasoning_content":"Plan.","content":""},{"role":"user","content":"Next"}]})");
   check(std::find(reasoning_only.begin(), reasoning_only.end(), 34) != reasoning_only.end() &&
