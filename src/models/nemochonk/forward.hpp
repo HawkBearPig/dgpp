@@ -102,13 +102,24 @@ class Model : public SessionModel<Model> {
       ++width;
     return width;
   }
+  // Each extra proposal needs another sparse draft index scan. Use
+  // the measured long-context row cost for greedy scalar verification
+  // on four ranks, leaving any higher configured price intact.
+  static constexpr int64_t long_chain_position = 131072;
+  static constexpr float greedy_row_ms(int64_t position, float configured) {
+    return position >= long_chain_position ? std::max(configured, 6.5f) : configured;
+  }
   // A graph that verifies three proposals normally produces four for
   // the following step. Use the three-output graph on weak prefixes.
   // Only completed steps of this slot can affect the choice. For a
   // sampled chain, speculate on growth just before its eighth trial
   // if even one more success could clear the verification threshold.
-  static constexpr bool grow_solo_chain(bool sampled, uint64_t tried, uint64_t survived) {
+  static constexpr bool grow_solo_chain(bool sampled, uint64_t tried, uint64_t survived,
+                                        int64_t greedy_position = 0) {
     if (sampled) return tried >= 7 && 2 * (survived + 1) >= tried + 1;
+    // One lucky opening prefix can otherwise leave the slot generating
+    // and checking expensive fourth through seventh drafts for many steps.
+    if (greedy_position >= long_chain_position) return tried >= 8 && 5 * survived >= 3 * tried;
     return tried >= 1 && 2 * survived >= tried;
   }
   // Keep the three-draft verify grid and work budget in a batch. The

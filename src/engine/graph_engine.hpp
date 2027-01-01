@@ -1036,7 +1036,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     // Reserve a scalar graph per slot after all packed IDs. A sparse
     // option set may omit the transition depth. Keep the existing
     // growth rule in that case or if the extra graphs would not fit.
-    if constexpr (requires { Model::grow_solo_chain(false, 0, 0); }) {
+    if constexpr (requires { Model::grow_solo_chain(false, 0, 0, 0); }) {
       if (wide_chain() && std::binary_search(depth_options_.begin(), depth_options_.end(), packed_depth()) &&
           variant + slots_ * copies <= net::kBusMaxGraphVariants) {
         hold_variant0_ = variant;
@@ -3560,7 +3560,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
                                                     first_policy_option(), limit);
       if (best >= 0) return best;
     }
-    int k = scheduled_verify_depth(conf, avail, sched_row_ms_, price, scale);
+    float row_ms = sched_row_ms_;
+    if constexpr (requires { Model::greedy_row_ms(model_->session_position(req), row_ms); }) {
+      if (wide_chain() && !sampled_slot(req) && !depth_hook_ && !lookup_on_)
+        row_ms = Model::greedy_row_ms(model_->session_position(req), row_ms);
+    }
+    int k = scheduled_verify_depth(conf, avail, row_ms, price, scale);
     if (depth_hook_) k = depth_hook_(req, k, conf, depth_);
     return depth_option_for(std::min(k, avail), avail);
   }
@@ -4646,11 +4651,12 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
     if (schedule_ && spec_enabled()) {
       di = looked ? full_depth_option() : choose_depth_option(req, forecast);
       rows = 1 + depth_options_[static_cast<size_t>(di)];
-      if constexpr (requires { Model::grow_solo_chain(false, 0, 0); }) {
+      if constexpr (requires { Model::grow_solo_chain(false, 0, 0, 0); }) {
         if (hold_variant0_ >= 0 && !depth_hook_ && !lookup_on_ && rows == 1 + packed_depth()) {
           const int p = packed_depth() - 1;
+          const int64_t position = sampled_slot(req) ? 0 : model_->session_position(req);
           hold = !Model::grow_solo_chain(wide_sampled_chain(req), slot_mtp_attempts_[req][p],
-                                         slot_mtp_accepts_[req][p]);
+                                         slot_mtp_accepts_[req][p], position);
         }
       }
       if (di < full_depth_option()) ensure_sched_graph(req, di, hold);

@@ -372,6 +372,15 @@ int main(int argc, char** argv) try {
   static_assert(Flash::batch_chain_limit(dgpp::nemo::Config::flash_config(4), 7) == 3);
   static_assert(Flash::batch_chain_limit(dgpp::nemo::Config::flash_config(4), 2) == 2);
   static_assert(Flash::batch_chain_limit(dgpp::nemo::Config::flash_config(3), 5) == 5);
+  static_assert(Flash::greedy_row_ms(131071, 2.2f) == 2.2f);
+  static_assert(Flash::greedy_row_ms(131072, 2.2f) == 6.5f);
+  static_assert(Flash::greedy_row_ms(524288, 7.f) == 7.f);
+  static_assert(Flash::grow_solo_chain(false, 1, 1, 131071));
+  static_assert(!Flash::grow_solo_chain(false, 7, 7, 131072));
+  static_assert(!Flash::grow_solo_chain(false, 10, 5, 524288));
+  static_assert(Flash::grow_solo_chain(false, 10, 6, 524288));
+  static_assert(Flash::grow_solo_chain(false, 8, 5, 131072));
+  static_assert(Flash::grow_solo_chain(true, 7, 3, 524288));
   static_assert(!Flash::grow_solo_chain(false, 0, 0));
   static_assert(!Flash::grow_solo_chain(false, 24, 7));
   static_assert(Flash::grow_solo_chain(false, 18, 11));

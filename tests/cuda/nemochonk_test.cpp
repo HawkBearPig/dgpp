@@ -721,7 +721,7 @@ void test_index_exchange() {
   for (int i = 0; i < rows; ++i) check(counts[i] == topk, "wide index count");
 }
 
-void test_index_selection(int rows, int pages, bool four = false) {
+void test_index_selection(int rows, int pages, bool four = false, bool solo = false) {
   const int tokens = pages * block;
   Buffer<int32_t> ids(rows), table(pages * 2), counts(rows), selected(rows * topk), counter(2);
   Buffer<int64_t> pos(rows);
@@ -737,13 +737,14 @@ void test_index_selection(int rows, int pages, bool four = false) {
   for (int i = 0; i < tokens * 128; ++i) index[i] = code();
   for (int r = 0; r < rows; ++r) {
     // Eleven rows cross both a pairing boundary and a request boundary.
-    ids[r] = (r / (four ? 11 : 3)) % 2;
+    ids[r] = solo ? 0 : (r / (four ? 11 : 3)) % 2;
     pos[r] = r % 9 == 3 ? -1 : r % 9 == 4 ? topk - 1 : r % 9 == 5 ? topk : tokens - 1 - 11 * r;
+    if (solo) pos[r] = tokens - rows + r;
     for (int i = 0; i < (four ? 512 : 1024); ++i) padded[r * 4096 + i] = q[r * 1024 + i] = code();
     for (int i = 0; i < (four ? 4 : 8); ++i)
       padded_w[r * 32 + i] = w[r * 8 + i] = r % 7 == 1 ? 0.f : float(int(rng() % 100) - 50) / 81;
   }
-  for (int n : {1, 7, 8, 9, 15, 16, 32, 33, 96, 4}) {
+  for (int n : {1, 3, 5, 6, 7, 8, 9, 15, 16, 32, 33, 96, 4}) {
     if (n > rows) continue;
     auto run = [&](int h) {
       dsa_select_decode(h == 8 ? q.ptr : padded.ptr, h == 8 ? w.ptr : padded_w.ptr, ids, pos, n,
@@ -1122,6 +1123,9 @@ int main() try {
   test_index_exchange();
   test_index_selection(96, 145);
   test_index_selection(9, 2048);
+  // A 512K context covers compact refinement, all-tied fallback (row
+  // one), and sharing a single index scan across five to eight queries.
+  test_index_selection(8, 8192, false, true);
   test_index_selection(96, 1025, true);
   test_draft_input();
   test_draft_selection(flash);
