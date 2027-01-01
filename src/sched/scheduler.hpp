@@ -714,6 +714,10 @@ struct AdmissionPolicy {
   // prompt, or the turn after a client compacted its history, attaches.
   int prefix_min_tokens = 0;
   bool prefix_head_snapshots = false;
+  // End a prefill chunk only at the message boundaries a snapshot can be saved
+  // at, not at every one. A prompt that resumes at a boundary the cold walk ran
+  // through walks other chunks than a cold one, so near ties can part.
+  bool prefill_sparse_cuts = false;
   // Save the answer at the closing token even if the last step went
   // beyond it (snapshot_behind_rows). Otherwise the latest usable
   // snapshot may be several tokens before the next turn's cut.
@@ -746,7 +750,8 @@ struct AdmissionPolicy {
            prefill_latency == o.prefill_latency &&
            prefill_budget_automatic == o.prefill_budget_automatic &&
            prefill_early_admission == o.prefill_early_admission &&
-           prefix_min_tokens == o.prefix_min_tokens && prefix_head_snapshots == o.prefix_head_snapshots &&
+           prefix_min_tokens == o.prefix_min_tokens && prefill_sparse_cuts == o.prefill_sparse_cuts &&
+           prefix_head_snapshots == o.prefix_head_snapshots &&
            prefix_pin_max_pct == o.prefix_pin_max_pct && prefix_partial_hits == o.prefix_partial_hits &&
            prefix_shared_read == o.prefix_shared_read &&
            prefix_tail_snapshots == o.prefix_tail_snapshots;
@@ -894,6 +899,7 @@ class Scheduler {
   // running digest of every decision it made (the journal's cross-rank
   // check — identical streams, identical digests).
   int prefix_slots() const { return cache_.slots(); }
+  bool prefix_body_snapshots() const { return prefix_info_.body_snapshots; }
   uint64_t prefix_digest() const { return cache_.digest(); }
   const PrefixCache& prefix_cache() const { return cache_; }
 
@@ -1073,13 +1079,10 @@ class Scheduler {
   }
   int prompt_endpoint(const Request& r) const;
   PrefixPlan plan_prefix(const Request& r) const;
-  // The structural boundaries the engine's cold prefill cuts at (2026-09-28):
-  // only where this deployment can take a snapshot — the cache on and the
-  // boundary's aligned image at or past the entry floor — so a cache hit
-  // and a miss are the same walk, and so is a request that opts out. A cut
-  // a snapshot never stands on served nothing and made a prompt's cold walk
-  // differ from its rows in a group walk (the DSA sites are not
-  // split-invariant).
+  bool can_save_endpoint(const Request& r) const;
+  // Choose the snapshots before allocating slots. An empty plan represents
+  // a cold read, including the cuts needed by a request that opts out.
+  void plan_snapshots(const Request& r, int64_t deepest, PrefixPlan& plan) const;
   std::vector<int64_t> cut_boundaries(const Request& r) const;
   // Project the same arena allocation order as begin_prefill before a
   // group starts. Planned attaches are retained separately in the cache.

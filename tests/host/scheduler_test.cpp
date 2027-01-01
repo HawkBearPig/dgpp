@@ -174,6 +174,7 @@ class FakeEngine : public SchedulerEngine {
     info.step_tokens_max = step_tokens_max_;
     info.prefill_lookahead = prefill_lookahead_;
     info.attach_within = attach_within_;
+    info.body_snapshots = body_snapshots_;
     info.snapshot_behind_rows = snapshot_behind_rows_;
     return info;
   }
@@ -212,6 +213,8 @@ class FakeEngine : public SchedulerEngine {
   // below the arena slot's own (an engine that does not declare it refuses).
   void set_attach_within(bool on) { attach_within_ = on; }
   bool attach_within_ = false;
+  void set_body_snapshots(bool on) { body_snapshots_ = on; }
+  bool body_snapshots_ = true;
   // The two-token step's hop (M7): the fake commits whatever its script
   // says per step; an armed hop is taken ("H:req:pos@slot") when the step
   // returns two tokens, at the position the scheduler named, which must be
@@ -245,6 +248,18 @@ class FakeEngine : public SchedulerEngine {
                      std::to_string(plan->attach_position) + "@" +
                      std::to_string(plan->attach_slot));
     }
+    // The session refuses a snapshot where its walk does not stop.
+    const auto stops_at = [&](int slot, int64_t position) {
+      if (slot < 0 || position == static_cast<int64_t>(prompt.size()) || position % arena_chunk_ == 0)
+        return true;
+      return std::any_of(plan->boundaries->begin(), plan->boundaries->end(),
+                         [&](int64_t b) { return b / arena_align_ * arena_align_ == position; });
+    };
+    require(stops_at(plan->snap_slot, plan->snap_position) &&
+                stops_at(plan->body_snap_slot, plan->body_snap_position) &&
+                stops_at(plan->head_snap_slot, plan->head_snap_position) &&
+                stops_at(plan->tools_snap_slot, plan->tools_snap_position),
+            "fake: a snapshot where no chunk ends");
     const int32_t token = prefill(req, prompt);
     if (plan->snap_slot >= 0) {
       require(pinned_.count(plan->snap_slot) == 0, "fake: snapshot into an occupied arena slot");
@@ -4941,6 +4956,216 @@ DGPP_TEST(scheduler_prefixCache_headCutThroughChunkedPrefill) {
               std::to_string(m.prefix_head_snapshots) + ": " + engine.op_stream());
 }
 
+DGPP_TEST(scheduler_prefixCache_sparseCutsStopWhereASnapshotCanBeSaved) {
+  // The tools end at 12, the system prompt at 20, messages every 4 tokens up
+  // to 60. The next turn holds the same messages and four more.
+  std::vector<int64_t> marks = {12, 20};
+  for (int64_t b = 24; b <= 60; b += 4) marks.push_back(b);
+  auto more = marks;
+  for (int64_t b = 64; b <= 76; b += 4) more.push_back(b);
+  struct Case {
+    bool sparse, heads;
+    std::vector<int64_t> cold, next;
+  };
+  for (const Case& c :
+       {Case{false, true, marks, more}, Case{true, true, {12, 20, 60}, {12, 20, 76}},
+        Case{true, false, {60}, {76}}}) {
+    for (const bool opted_out : {false, true}) {
+      ChunkFakeEngine engine;
+      engine.set_prefix_arena(/*slots=*/12, /*align=*/4);
+      for (int i = 0; i < 2; ++i) engine.arm(0, {10}, 1);
+      dgpp::sched::AdmissionPolicy policy;
+      policy.prefill_budget_tokens = 16;
+      policy.prefix_head_snapshots = c.heads;
+      policy.prefix_min_tokens = 8;
+      policy.prefill_sparse_cuts = c.sparse;
+      Scheduler sched(&engine, {kEos}, 0, policy);
+      const auto run = [&](const std::string& id, int64_t tokens, const std::vector<int64_t>& at) {
+        auto r = make_cached_request(id, counted_prompt(tokens), at, 1);
+        r.head_boundary = 20;
+        r.no_cache = opted_out;
+        sched.submit(r);
+        sched.run_to_completion();
+        return engine.last_boundaries;
+      };
+      const std::string what =
+          std::string(c.sparse ? "sparse" : "every boundary") + (c.heads ? "" : ", no head cuts") +
+          (opted_out ? ", opted out" : "");
+      require(run("a", 62, marks) == c.cold, what + ": the cold walk's stops");
+      require(run("b", 78, more) == c.next, what + ": the next turn's stops");
+      // 60 is no stop of the second walk, and the turn attaches there.
+      if (!opted_out)
+        require(sched.meters().prefix_tokens_saved == 60,
+                what + ": the reuse: " + engine.op_stream());
+    }
+  }
+}
+
+DGPP_TEST(scheduler_prefixCache_budgetedOptOutKeepsOneShotStops) {
+  for (const bool sparse : {false, true}) {
+    // Each prompt fits the tick, and both fit a group. The group API would
+    // discard the boundaries even though the cold cached reads need them.
+    ChunkFakeEngine engine;
+    engine.set_prefix_arena(4, 2);
+    engine.arm(0, {10}, 1);
+    engine.arm(0, {11}, 1);
+    engine.arm(1, {11}, 1);
+    dgpp::sched::AdmissionPolicy policy;
+    policy.prefill_budget_tokens = 16;
+    policy.prefill_sparse_cuts = sparse;
+    Scheduler sched(&engine, {kEos}, 0, policy);
+    auto request = make_cached_request("one", counted_prompt(8), {2, 4, 6}, 1);
+    request.no_cache = true;
+    sched.submit(request);
+    request.id = "two";
+    sched.submit(request);
+    sched.run_to_completion();
+    const std::vector<int64_t> want = sparse ? std::vector<int64_t>{6} : std::vector<int64_t>{2, 4, 6};
+    require(engine.last_boundaries == want && sched.meters().prefix_entries == 0,
+            "an opt-out keeps one-shot cuts without publishing entries");
+  }
+}
+
+DGPP_TEST(scheduler_prefixCache_sparseCutsIndependentOfArena) {
+  // Relative-budget engines keep the supplied boundaries and add allocated
+  // snapshot positions. Every interior snapshot must already be a stop,
+  // even if the arena is full or the request bypasses the cache.
+  struct Engine : ChunkFakeEngine {
+    Engine() : ChunkFakeEngine(4096) {}
+    bool wide = false, endpoint = false;
+    PrefixInfo prefix_info() const override {
+      auto info = ChunkFakeEngine::prefix_info();
+      info.cache_chunk_tokens = info.chunk_tokens;
+      if (wide) info.chunk_tokens *= 4;
+      info.prompt_endpoint = endpoint;
+      return info;
+    }
+    int64_t prefill_chunk_limit() const override { return 2048; }
+    void check(const PrefixPrefill& plan, int64_t end) const {
+      for (auto at : {plan.snap_position, plan.body_snap_position, plan.head_snap_position,
+                      plan.tools_snap_position})
+        if (at > 0 && at < end)
+          require(std::binary_search(plan.boundaries->begin(), plan.boundaries->end(), at),
+                  "missing sparse stop at " + std::to_string(at));
+    }
+    void begin_prefill(int slot, const std::vector<int64_t>& prompt, int64_t reserved,
+                       int64_t budget, const PrefixPrefill& plan) override {
+      check(plan, prompt.size());
+      ChunkFakeEngine::begin_prefill(slot, prompt, reserved, budget, plan);
+    }
+    int32_t prefill_cached(int slot, const std::vector<int64_t>& prompt, PrefixPrefill* plan) override {
+      check(*plan, prompt.size());
+      return ChunkFakeEngine::prefill_cached(slot, prompt, plan);
+    }
+  };
+  std::mt19937 rng(271);
+  for (int trial = 0; trial < 1000; ++trial) {
+    const int align = 1 << (rng() % 4);
+    const int chunk = align * (2 << (rng() % 6));
+    const bool endpoint = rng() % 2, wide = rng() % 2, body = rng() % 2;
+    const int n = trial % 5 == 0 ? 1024 : 1 + rng() % (7 * chunk);
+    std::vector<int64_t> marks;
+    for (int b = 1; b < n; ++b)
+      if (trial % 7 && rng() % 13 == 0) marks.push_back(b);
+    auto r = make_cached_request("sparse", counted_prompt(n), marks, 1);
+    if (!marks.empty() && rng() % 2) r.head_boundary = marks[rng() % marks.size()];
+    dgpp::sched::AdmissionPolicy policy;
+    policy.prefill_sparse_cuts = true;
+    policy.prefix_min_tokens = trial % 3 ? rng() % (n + 1) : 0;
+    policy.prefix_head_snapshots = rng() % 2;
+    policy.prefix_shared_read = policy.prefix_head_snapshots && rng() % 2;
+    policy.prefill_budget_tokens = trial % 2 ? 2048 : 16;
+    const auto read = [&](int slots, bool opt_out) {
+      Engine engine;
+      engine.wide = wide;
+      engine.endpoint = endpoint;
+      engine.set_body_snapshots(body);
+      engine.set_prefix_arena(slots, align, chunk);
+      engine.arm(0, {10}, 1);
+      Scheduler sched(&engine, {}, 0, policy);
+      r.no_cache = opt_out;
+      sched.submit(r);
+      sched.run_to_completion();
+      if (opt_out) require(sched.meters().prefix_entries == 0, "opt-out saved an entry");
+      return engine.last_boundaries;
+    };
+    const auto cold = read(8, false);
+    require(cold == read(1, false) && cold == read(8, true),
+            "sparse stops depend on cache state in trial " + std::to_string(trial));
+  }
+}
+
+DGPP_TEST(scheduler_prefixCache_sparseCutsEdgeCasesAndSharedRead) {
+  // 1) prefix_min_tokens == 0 with sub-alignment boundary b < align and no
+  //    opening (head_boundary <= 0): at == 0 must not match opening == 0.
+  {
+    ChunkFakeEngine engine;
+    engine.set_prefix_arena(/*slots=*/8, /*align=*/4);
+    engine.arm(0, {10}, 1);
+    dgpp::sched::AdmissionPolicy policy;
+    policy.prefill_budget_tokens = 16;
+    policy.prefix_head_snapshots = true;
+    policy.prefix_min_tokens = 0;
+    policy.prefill_sparse_cuts = true;
+    Scheduler sched(&engine, {kEos}, 0, policy);
+    auto r = make_cached_request("sub", counted_prompt(62), {2, 12, 24, 36, 60}, 1);
+    r.head_boundary = -1;
+    sched.submit(r);
+    sched.run_to_completion();
+    require(engine.last_boundaries == std::vector<int64_t>({12, 60}),
+            "sub-alignment boundary 2 dropped when head_boundary <= 0");
+  }
+  // 2) body_snapshots == false (bounded prefill): head/tools stops are dropped
+  //    even when prefix_head_snapshots == true, leaving only the last stop.
+  {
+    ChunkFakeEngine engine;
+    engine.set_prefix_arena(/*slots=*/8, /*align=*/4);
+    engine.set_body_snapshots(false);
+    engine.arm(0, {10}, 1);
+    dgpp::sched::AdmissionPolicy policy;
+    policy.prefill_budget_tokens = 16;
+    policy.prefix_head_snapshots = true;
+    policy.prefix_min_tokens = 8;
+    policy.prefill_sparse_cuts = true;
+    Scheduler sched(&engine, {kEos}, 0, policy);
+    auto r = make_cached_request("bounded", counted_prompt(62), {12, 20, 32, 60}, 1);
+    r.head_boundary = 20;
+    sched.submit(r);
+    sched.run_to_completion();
+    require(engine.last_boundaries == std::vector<int64_t>({60}),
+            "bounded prefill drops opening/tools stops under sparse cuts");
+  }
+  // 3) Deterministic sparse cuts + prefix_shared_read: two concurrent chats
+  //    sharing an opening let the peer attach at the opening once saved while
+  //    both walk sparse stops.
+  {
+    ChunkFakeEngine engine(/*total_blocks=*/200, /*slots=*/2);
+    engine.set_prefix_arena(/*slots=*/8, /*align=*/4);
+    engine.arm(0, {10}, 1);
+    engine.arm(1, {11}, 1);
+    dgpp::sched::AdmissionPolicy policy;
+    policy.prefill_budget_tokens = 16;
+    policy.prefix_head_snapshots = true;
+    policy.prefix_shared_read = true;
+    policy.prefix_min_tokens = 8;
+    policy.prefill_sparse_cuts = true;
+    Scheduler sched(&engine, {kEos}, 0, policy);
+    const auto base = counted_prompt(62);
+    auto p2 = base;
+    for (size_t i = 20; i < p2.size(); ++i) p2[i] += 10000;
+    auto r1 = make_cached_request("r1", base, {12, 20, 28, 36, 44, 60}, 1);
+    auto r2 = make_cached_request("r2", p2, {12, 20, 28, 36, 44, 60}, 1);
+    r1.head_boundary = r2.head_boundary = 20;
+    sched.submit(r1);
+    sched.submit(r2);
+    sched.run_to_completion();
+    require(sched.meters().prefix_hits == 1 &&
+                sched.meters().prefix_tokens_saved == 20 &&
+                sched.meters().prefix_head_snapshots >= 1,
+            "shared opening works with sparse cuts: " + engine.op_stream());
+  }
+}
+
 DGPP_TEST(scheduler_prefixCache_sameToolsUnderAnotherSystemPromptAreReused) {
   // The tools end at 16, the system prompt at 28. The second conversation has
   // the same tools and another system prompt (a changed folder or date, or a
@@ -5560,6 +5785,7 @@ DGPP_TEST(scheduler_prefixCache_randomArrivalsUnderSharedOpeningsAllFinish) {
     policy.prefill_early_admission = rng() % 2 != 0;
     policy.prefix_head_snapshots = true;
     policy.prefix_shared_read = shared;
+    policy.prefill_sparse_cuts = seed % 3 != 0;
     policy.prefix_min_tokens = rng() % 2 != 0 ? 8 : 0;
     policy.prefill_budget_automatic = pick(0, 1);
     if (policy.prefill_budget_automatic) {
@@ -6336,6 +6562,7 @@ DGPP_TEST(scheduler_prefixCache_randomWorkloadsNeverAttachPastTheSharedTokens) {
     policy.prefix_partial_hits = partial;
     policy.prefix_head_snapshots = rng() % 2 != 0;
     policy.prefix_min_tokens = rng() % 2 != 0 ? 8 : 0;
+    policy.prefill_sparse_cuts = seed % 3 != 0;
     Scheduler sched(&engine, {kEos}, 0, policy);
     int32_t token = 2000;
     for (int s = 0; s < slots; ++s)
@@ -6454,6 +6681,7 @@ DGPP_TEST(scheduler_prefixCache_randomConversationsWhoseAnswersEndInsideSteps) {
     policy.prefix_partial_hits = rng() % 2 != 0;  // whole entries only
     policy.prefix_head_snapshots = rng() % 2 != 0;
     policy.prefix_min_tokens = rng() % 2 != 0 ? 8 : 0;
+    policy.prefill_sparse_cuts = seed % 3 != 0;
     Scheduler sched(&engine, {kEos}, 0, policy);
     int32_t token = 2000;
     for (int s = 0; s < slots; ++s)

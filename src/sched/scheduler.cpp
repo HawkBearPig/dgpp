@@ -325,15 +325,32 @@ Scheduler::PrefixPlan Scheduler::plan_prefix(const Request& r) const {
       plan.attach_position = r.shared.position;
     }
   }
+  plan_snapshots(r, r.cuts.empty() ? 0 : r.cuts.back(), plan);
+  // The cold tier (issue #26): a disk entry deeper than what memory offers
+  // is worth a restore first; one at the same cut is the memory entry's
+  // own copy (or a duplicate the memory index would refuse).
+  if (disk_.enabled()) {
+    const int d = disk_.lookup(r.spec.prompt, r.cuts, r.cut_hashes, r.cache_images);
+    if (d >= 0 && disk_.entry(d).position > plan.attach_position) plan.disk_entry = d;
+  }
+  return plan;
+}
+
+bool Scheduler::can_save_endpoint(const Request& r) const {
+  const auto n = static_cast<int64_t>(r.spec.prompt.size());
+  return prefix_info_.prompt_endpoint && !disk_.enabled() && r.spec.images.empty() &&
+         n >= std::max<int64_t>(1024, policy_.prefix_min_tokens) && n % cache_.config().align == 0;
+}
+
+void Scheduler::plan_snapshots(const Request& r, int64_t deepest, PrefixPlan& plan) const {
   // No entry below the policy's floor: a short prompt attaches to what
   // exists but never takes a slot (the single-Spark replay of 2026-09-28:
   // three 45-token probes per turn pushed a 66K conversation out of a
   // 13-slot arena every turn; with the floor the same arena served it).
   const int64_t floor_tokens = policy_.prefix_min_tokens;
   // A new entry at the deepest cut past the attach — the next turn's cut.
-  if (!r.cuts.empty() && r.cuts.back() > plan.attach_position &&
-      r.cuts.back() >= floor_tokens)
-    plan.snap_position = r.cuts.back();
+  if (deepest > plan.attach_position && deepest >= floor_tokens)
+    plan.snap_position = deepest;
   // Keep the deepest cut for identical repeats and one regular chunk cut
   // at least a chunk before the end for a shared document with a new tail.
   const int64_t n = static_cast<int64_t>(r.spec.prompt.size());
@@ -378,18 +395,10 @@ Scheduler::PrefixPlan Scheduler::plan_prefix(const Request& r) const {
   }
   // Also keep the old deepest cut for a different continuation. The
   // endpoint is already a span boundary, so this adds no extra walk.
-  if (r.endpoint_hash) {
+  if (can_save_endpoint(r)) {
     if (plan.snap_position > 0) plan.body_snap_position = plan.snap_position;
     plan.snap_position = n;
   }
-  // The cold tier (issue #26): a disk entry deeper than what memory offers
-  // is worth a restore first; one at the same cut is the memory entry's
-  // own copy (or a duplicate the memory index would refuse).
-  if (disk_.enabled()) {
-    const int d = disk_.lookup(r.spec.prompt, r.cuts, r.cut_hashes, r.cache_images);
-    if (d >= 0 && disk_.entry(d).position > plan.attach_position) plan.disk_entry = d;
-  }
-  return plan;
 }
 
 // A cache grid finer than the compute grid can put the deepest cut
@@ -414,9 +423,26 @@ std::vector<int64_t> Scheduler::cut_boundaries(const Request& r) const {
   if (!cache_.enabled()) return out;
   if (!r.spec.images.empty() && !engine_->supports_image_prefix_cache()) return out;
   const int64_t align = cache_.config().align;
+  if (policy_.prefill_sparse_cuts) {
+    // Relative budgets discard the regular grid and reinsert allocated
+    // snapshots. Supply every potential cold stop explicitly so opting out
+    // or running out of slots cannot change the arithmetic. Lookup still
+    // uses all the original cuts.
+    const auto n = static_cast<int64_t>(r.spec.prompt.size());
+    const auto chunk = cache_.config().chunk_tokens;
+    const auto last = r.spec.boundaries.empty() ? 0 : r.spec.boundaries.back() / align * align;
+    const auto deepest = std::max(last, (n - 1) / chunk * chunk);
+    PrefixPlan cold;
+    plan_snapshots(r, deepest, cold);
+    for (const auto pos : {cold.tools_snap_position, cold.head_snap_position,
+                           cold.body_snap_position, cold.snap_position, last})
+      if (pos > 0 && pos < n && pos >= policy_.prefix_min_tokens) out.push_back(pos);
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+  }
   for (const int64_t b : r.spec.boundaries) {
-    const int64_t image = align > 0 ? (b / align) * align : b;
-    if (image >= policy_.prefix_min_tokens) out.push_back(b);
+    if (b / align * align >= policy_.prefix_min_tokens) out.push_back(b);
   }
   // For an opt-out there is no snapshot plan to supply the final
   // regular cut. Still run the same tail as a cold cacheable request.
@@ -698,8 +724,7 @@ bool Scheduler::try_submit(SchedulerRequest request) {
     // Keep endpoints on the memory tier only. Disk metadata and
     // multimodal lookahead retain their existing contracts.
     const auto n = static_cast<int64_t>(r.spec.prompt.size());
-    if (prefix_info_.prompt_endpoint && !disk_.enabled() && r.spec.images.empty() &&
-        n >= std::max<int64_t>(1024, policy_.prefix_min_tokens) && n % cache_.config().align == 0) {
+    if (can_save_endpoint(r)) {
       for (; done < n; ++done) h = PrefixCache::extend_hash(h, r.spec.prompt[static_cast<size_t>(done)]);
       r.endpoint_hash = PrefixCache::with_images(h, n, r.cache_images);
     }
@@ -786,7 +811,8 @@ std::vector<int> Scheduler::admissible_group(int first, int64_t budget) {
       return false;
     const int64_t P = static_cast<int64_t>(r.spec.prompt.size());
     if (P <= 0 || P > span_limit) return false;
-    if (!cache_on(r)) return true;
+    // The one-shot group API cannot express an interior stop.
+    if (!cache_on(r)) return budget == 0 || cut_boundaries(r).empty();
     const PrefixPlan plan = plan_prefix(r);
     return plan.attach_entry < 0 && plan.snap_position <= 0 && plan.disk_entry < 0;
   };
@@ -867,12 +893,15 @@ void Scheduler::admit(int arrival) {
   const auto t_prefill = std::chrono::steady_clock::now();
   if (!cache_on(r)) {
     try {
-      if (cache_.enabled() && prefix_info_.chunk_tokens > cache_.config().chunk_tokens &&
-          r.spec.images.empty()) {
-        // Use the boundary-aware prefill with no snapshot or attachment.
-        const auto cuts = cut_boundaries(r);
+      // A prompt that fits the tick can bypass begin_prefill. Keep the
+      // same cuts here, without allocating or attaching a cache entry.
+      const bool wide = r.spec.images.empty() && prefix_info_.chunk_tokens > cache_.config().chunk_tokens;
+      const auto cuts = (policy_.prefill_budget_tokens > 0 || wide) ? cut_boundaries(r)
+                                                                   : std::vector<int64_t>{};
+      if (!cuts.empty()) {
         SchedulerEngine::PrefixPrefill pp;
         pp.boundaries = &cuts;
+        pp.images = &r.spec.images;
         token = engine_->prefill_cached(slot, r.spec.prompt, &pp);
       } else {
         token = r.spec.images.empty() ? engine_->prefill(slot, r.spec.prompt)

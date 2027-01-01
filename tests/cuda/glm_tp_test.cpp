@@ -7037,6 +7037,7 @@ DGPP_TEST(glm_tp_prefix_cache_scheduler_hot_matches_cold) {
 struct OpeningRig {
   struct Ops : public dgpp::sched::SchedulerObserver {
     std::string ops;
+    std::shared_ptr<dgpp::PrefillMonitor> monitor;
     void on_token(const std::string&, int64_t, int) override {}
     void on_retire(const std::string&, const dgpp::sched::Scheduler::Result&) override {}
     void on_prefix(const std::string& id, const char* op, int64_t position, int) override {
@@ -7076,6 +7077,7 @@ struct OpeningRig {
         engine = std::make_unique<dgpp::GenEngineAdapter>(&m, 2, dgpp::make_w1_pick(cfg.vocab_size),
                                                           nullptr, nullptr, /*prefix_slots=*/6);
       Ops ops;
+      ops.monitor = engine->prefill_monitor();
       dgpp::sched::Scheduler sched(engine.get(), /*eos_token_ids=*/{}, 0, policy);
       sched.set_observer(&ops);
       body(sched, ops);
@@ -7134,6 +7136,74 @@ DGPP_TEST(glm_tp_prefix_cache_opening_snapshots_match_cold) {
       require(system.size() == 6 && system == cold(22),
               "the answer behind the system prompt" + label);
       require(tools != system, "the two prompts have different answers" + label);
+    }
+}
+
+// engine.prefill_sparse_cuts on a prompt with a boundary at every block: the
+// walk runs through the boundaries no snapshot can stand at. The model
+// refuses a snapshot where no chunk ends, a reply behind the tools or the
+// system prompt is the cold one, and with a prefill budget a request that
+// opts out of the cache answers as a cold cached one. (Without a budget an
+// opted-out prompt is read whole, by the engine's plain prefill.)
+DGPP_TEST(glm_tp_prefix_cache_sparse_cuts_match_cold) {
+  for (const bool graph : {false, true})
+    for (const int budget : {0, 8, 64}) {
+      const std::string label =
+          std::string(graph ? " (graph" : " (eager") + ", budget " + std::to_string(budget) + "): ";
+      uint64_t steps[2] = {0, 0};
+      for (const bool sparse : {false, true}) {
+        dgpp::sched::AdmissionPolicy policy;
+        policy.prefix_head_snapshots = true;
+        policy.prefill_budget_tokens = budget;
+        policy.prefill_sparse_cuts = sparse;
+        const auto submit = [](dgpp::sched::Scheduler& sched, const std::string& id, size_t from,
+                               bool no_cache) {
+          auto r = OpeningRig::request(id, from, no_cache);
+          r.boundaries = {9, 21, 25, 29, 33, 37, 41};
+          sched.submit(r);
+          sched.run_to_completion();
+          return sched.results().back().generated;
+        };
+        std::vector<int64_t> tools, system;
+        OpeningRig::run(graph, policy, [&](dgpp::sched::Scheduler& sched, OpeningRig::Ops& ops) {
+          // The monitor also sees forwards within a single scheduler tick.
+          const auto before = ops.monitor->progress_epoch();
+          const auto first = submit(sched, "first", 43, false);
+          const auto after = ops.monitor->progress_epoch();
+          steps[sparse] = after - before;
+          if (budget > 0) {
+            require(submit(sched, "bypass", 43, true) == first, "opt-out transcript" + label);
+            require(ops.monitor->progress_epoch() - after == steps[sparse],
+                    "opt-out must use the same number of forwards" + label);
+          }
+          for (const std::string at : {"8", "20", "40"})
+            require(ops.ops.find("first:snapshot@" + at + " ") != std::string::npos,
+                    "no snapshot at " + at + label + ops.ops);
+          tools = submit(sched, "tools", 10, false);
+          system = submit(sched, "system", 22, false);
+          require(ops.ops.find("tools:attach@8 ") != std::string::npos &&
+                      ops.ops.find("system:attach@20 ") != std::string::npos,
+                  "the attaches" + label + ops.ops);
+        });
+        const auto cold = [&](size_t from, bool no_cache) {
+          std::vector<int64_t> out;
+          OpeningRig::run(graph, policy, [&](dgpp::sched::Scheduler& sched, OpeningRig::Ops&) {
+            out = submit(sched, "cold", from, no_cache);
+          });
+          return out;
+        };
+        require(tools.size() == 6 && tools == cold(10, false) &&
+                    (budget == 0 || tools == cold(10, true)),
+                "the answer behind the tools" + label);
+        require(system.size() == 6 && system == cold(22, false) &&
+                    (budget == 0 || system == cold(22, true)),
+                "the answer behind the system prompt" + label);
+        require(tools != system, "the two prompts have different answers" + label);
+      }
+      if (budget > 0)
+        require(steps[1] < steps[0], "sparse cuts read the prompt in fewer steps" + label +
+                                         std::to_string(steps[1]) + " against " +
+                                         std::to_string(steps[0]));
     }
 }
 

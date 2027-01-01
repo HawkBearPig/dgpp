@@ -218,6 +218,12 @@ class FakeEngine : public SchedulerEngine {
     return biases_;
   }
 
+  // The boundaries each prefill was told to stop at.
+  std::vector<std::vector<int64_t>> prefill_stops() const {
+    std::lock_guard<std::mutex> lock(armed_mu_);
+    return prefill_stops_;
+  }
+
   // The prefix cache interface (M7): an arena of `slots` snapshot slots at pool
   // alignment `align`; the fake records the ops ("X:slot:pos" an attach,
   // "N:slot:pos" a prefill-cut snapshot, "RS:slot:pos" a rolling one,
@@ -342,7 +348,11 @@ class FakeEngine : public SchedulerEngine {
   int64_t prefill_chunk_alignment() const override { return resumable_prefill ? 4 : 0; }
   int64_t prefill_chunk_limit() const override { return resumable_prefill ? 16 : 0; }
   void begin_prefill(int req, const std::vector<int64_t>& prompt, int64_t reserved,
-                     int64_t, const PrefixPrefill&) override {
+                     int64_t, const PrefixPrefill& plan) override {
+    if (plan.boundaries) {
+      std::lock_guard<std::mutex> lock(armed_mu_);
+      prefill_stops_.push_back(*plan.boundaries);
+    }
     const auto first = prefill(req, prompt);
     reserve(req, reserved);
     partial_prefills_[req] = {static_cast<int64_t>(prompt.size()), first};
@@ -407,6 +417,7 @@ class FakeEngine : public SchedulerEngine {
   int64_t arena_align_ = 1;
   std::map<int, int64_t> pinned_;
   std::vector<std::string> prefix_ops_;  // under armed_mu_
+  std::vector<std::vector<int64_t>> prefill_stops_;
   std::map<int, Live> live_;
   std::map<int, std::pair<int64_t, int32_t>> partial_prefills_;
   std::map<int, int> report_;
@@ -4695,6 +4706,51 @@ DGPP_TEST(serve_prefixCache_headSnapshotStandsBeforeTheFirstUserMessage) {
     attached = attached ||
                (ops[i][0] == 'X' && ops[i].size() > 3 && ops[i].substr(ops[i].rfind(':')) == ":12");
   require(attached, "the second conversation attaches at the system prompt's end: " + joined);
+}
+
+// A request that opts out of the cache stops where a cold cached one does,
+// sparse cuts or not: the service names both the end of the opening.
+DGPP_TEST(serve_prefixCache_optedOutRequestStopsWhereAColdOneDoes) {
+  for (const bool sparse : {false, true}) {
+    dgpp::sched::AdmissionPolicy policy;
+    policy.prefix_head_snapshots = true;
+    policy.prefill_sparse_cuts = sparse;
+    policy.prefill_budget_tokens = 16;
+    std::vector<std::vector<int64_t>> stops;
+    for (const std::string cache : {"true", "false"}) {
+      ServiceRig rig(/*queue_limit=*/8, dgpp::sample::greedy_params(),
+                     /*can_sample=*/false, std::nullopt, /*with_markers=*/false,
+                     /*reasoning_in_content=*/false, policy, /*prefix_slots=*/8, {}, std::nullopt,
+                     0, 0, /*resumable_prefill=*/true);
+      // "tool|" ends at 4, the system text at 12, then four short messages.
+      const std::string out =
+          post_chat(rig, "{\"model\":\"" + kModel +
+                             "\",\"messages\":[{\"role\":\"system\",\"content\":\"tool|systems\"},"
+                             "{\"role\":\"user\",\"content\":\"|one|two|six|end\"}],"
+                             "\"max_tokens\":1,\"prefix_cache\":" + cache + "}",
+                    "reasoning_tokens\":");
+      require(out.find("200 OK") != out.npos, "the request answers: " + out.substr(0, 200));
+      const auto seen = rig.engine.prefill_stops();
+      std::string shown = cache + (sparse ? " sparse" : "") + ":";
+      for (const auto& walk : seen) {
+        shown += " |";
+        for (const int64_t b : walk) shown += " " + std::to_string(b);
+      }
+      require(seen.size() == 1, "one prefill: " + shown);
+      stops.push_back(seen[0]);
+      if (cache == "true") {
+        Client m(rig.port());
+        m.send_all("GET /v1/metrics HTTP/1.1\r\nHost: t\r\n\r\n");
+        const std::string metrics = m.read_until("partial_hits_on", 2000);
+        const std::string want = sparse ? "\"sparse_cuts_on\":true" : "\"sparse_cuts_on\":false";
+        require(metrics.find(want) != metrics.npos, "metrics reports sparse_cuts_on: " + metrics);
+      }
+    }
+    require(stops[0] == stops[1], "both walks stop at the same boundaries");
+    require(std::count(stops[0].begin(), stops[0].end(), 12) == 1, "the opening's end is a stop");
+    require(stops[0].size() == (sparse ? 3u : 5u),
+            "the stops: " + std::to_string(stops[0].size()));
+  }
 }
 
 // A template that writes no generation prompt: the model opens its turn

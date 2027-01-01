@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Check the repository's Markdown: relative links resolve and the README
-keeps its style.
+"""Check Markdown links, configuration coverage and README style.
 
 Every tracked Markdown file is scanned for relative links. A link must
 name a file or directory that exists, and a fragment on a Markdown target
-must name a heading in that file (GitHub's slug rules). README.md must
+must name a heading in that file (GitHub's slug rules). Each deployment
+and site setting needs a table row in docs/configuration.md. README.md must
 also contain no em-dash, en-dash or semicolon.
 
 Run from the repository root. Exit status 1 lists every failure.
@@ -12,9 +12,12 @@ Run from the repository root. Exit status 1 lists every failure.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
+
+from site_env import NODE_KEYS, SITE_KEYS
 
 LINK = re.compile(r"(?<!!)\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HEADING = re.compile(r"^#{1,6}\s+(.*?)\s*#*\s*$")
@@ -56,9 +59,33 @@ def headings(path: str) -> set[str]:
     return anchors
 
 
+def deployment_keys(source: str) -> set[str]:
+    """Read the literal key comparisons in the cluster config parser."""
+    # k selects the top-level section, p.key its fields and the inner
+    # member loops the fields of objects such as engine.file_inputs.
+    path: list[str] = []
+    keys: set[str] = set()
+    for member, key in re.findall(r'\b(k|\w+\.key)\s*[!=]=\s*"(\w+)"', source):
+        depth = 0 if member == "k" else 1 if member == "p.key" else 2
+        path[depth:] = [key]
+        keys.add(".".join(path))
+    # Object names are headings or prose. Require rows for their leaves.
+    return keys - {key.rpartition(".")[0] for key in keys}
+
+
+def configuration_failures(root: Path) -> list[str]:
+    keys = deployment_keys((root / "src/serve/cluster_config.cpp").read_text(encoding="utf-8"))
+    if not {"model", "engine.kv_capacity", "engine.file_inputs.directory"} <= keys:
+        return ["docs_check: cannot identify deployment keys in src/serve/cluster_config.cpp"]
+    reference = (root / "docs/configuration.md").read_text(encoding="utf-8")
+    rows = set(re.findall(r"^\|\s*`([\w.]+)`\s*\|", reference, re.MULTILINE))
+    missing = keys.union(SITE_KEYS, NODE_KEYS) - rows
+    return [f"docs/configuration.md: missing table row for {key}" for key in sorted(missing)]
+
+
 def main() -> int:
     root = os.getcwd()
-    failures: list[str] = []
+    failures = configuration_failures(Path(root))
     heading_cache: dict[str, set[str]] = {}
     for rel in tracked_markdown(root):
         path = os.path.join(root, rel)

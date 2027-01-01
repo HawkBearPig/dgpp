@@ -1963,6 +1963,17 @@ when the prompt extends it, even if its end falls between cuts
 directly after an answer. Both paths can change suffix chunk boundaries
 and hence the arithmetic of prefill.
 
+With `engine.prefill_sparse_cuts` (off by default), the scheduler keeps the
+last eligible message boundary and the stops needed for a cold prompt's
+snapshots, including the earlier document cut. Engines that measure a budget
+from the last stop can otherwise skip a regular cut when no snapshot slot is
+available. The scheduler computes these stops before slot allocation and
+passes them to budgeted opt-outs too. A one-shot group cannot express an
+interior stop, so requests that need one run individually.
+
+Lookup still considers every cut. A hit at a boundary that cold prefill
+skips can change the suffix chunks and the resulting arithmetic.
+
 **Snapshot lifecycle.** A cold prefill saves its deepest reusable cut.
 Prompts of at least four regular chunks also save one earlier chunk cut,
 `(floor(prompt_tokens / chunk_tokens) - 1) * chunk_tokens`, when it lies

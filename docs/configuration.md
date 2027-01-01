@@ -120,8 +120,23 @@ spaces or shell syntax. `~/` expands on each node. Log and stage subdirectories
 depend on the deployment file's path; `scripts/dgpp-cluster paths --config FILE`
 prints the effective locations. An explicit `--log-dir` is used as-is.
 
-Experimental and diagnostic environment switches are described in
-[operations](operations.md). Normal model tuning belongs in the deployment JSON.
+### Memory and diagnostics
+
+These site settings affect the launcher or individual server processes. Use
+the same compute and collective settings on every rank. See
+[operations](operations.md) for how to read the logs.
+
+| Key | What it controls and what to expect | Default |
+|---|---|---|
+| `DGPP_RESIDENT_CACHE_VERIFY` | Verify weight payloads when loading prepared images. `0` skips the payload check but keeps structural checks. | Enabled |
+| `DGPP_MLOCK` | The server tries to lock process memory into RAM. `off` skips this attempt. The server still raises the soft limit for locked memory. | Attempt locking |
+| `DGPP_NO_SWAP` | `1` launches each rank in a systemd user scope that prohibits swap. Requires a working user manager on each node. | `0` |
+| `DGPP_LOG_LEVEL` | Minimum log level, from most to least verbose. Choose `trace`, `debug`, `info`, `warn` or `error`. | `info` |
+| `DGPP_BUS_TIMELINE` | `1` logs collective timing summaries at INFO, including graph windows and prefill reductions. | Off |
+| `DGPP_BUS_TIMELINE_DUMP` | Directory for each rank's collective timestamps in `bus_gens_rank<r>.tsv`. Detailed profiling takes precedence. | Unset |
+| `DGPP_DENSE_GEMV_ROWS` | Upper row count for dense projections that use the GEMV path on supported models. Accepts 1 through 4096. | 4 |
+| `DGPP_DSV41_DENSE_GEMV` | Set to `1` to use four-row GEMV chunks for DeepSeek-V4.1 dense decode projections and the output head. Rounding can change answers. Unset to restore the default. | Unset |
+| `DGPP_DSV41_EAGER_FOLD` | Set to `1` to use host-driven reductions for DeepSeek-V4.1 eager execution. Unset to restore stream-ordered reductions. | Unset |
 
 ### Local n-gram tables
 
@@ -387,13 +402,28 @@ Its memory budget is separate from the KV token pool.
 | `engine.prefix_cache_gib` | Per-rank memory budget for saved prompt state in GiB. `0` disables the prefix cache. The number of slots depends on the model, node count and draft settings. See [snapshot sizing](prefix-cache.md#size-for-the-working-set). | 1.5 GiB |
 | `engine.prefix_min_tokens` | Earliest prompt position at which any snapshot may be saved. Higher values keep short probes and requests from replacing longer cached conversations. Shorter prompts can still reuse matching entries. `0` allows snapshots at every supported cut. | 1024 tokens |
 | `engine.prefix_head_snapshots` | Save an extra snapshot where the conversation's opening ends: after the tools and the system prompt, before the first user message. This can help a new conversation or a client that shortened its history reuse that prefix. A second one stands at the first message boundary past `prefix_min_tokens` when that comes earlier, for requests that share the tools but not the system prompt. Each uses a cache entry. Disabled on DeepSeek's bounded prefill path, which cannot take extra cuts. | true |
+| `engine.prefill_sparse_cuts` | With prefix caching enabled, prefill normally stops at every eligible message boundary. Set `true` to combine short messages into fewer forward passes. Keep the last eligible message boundary and the stops needed for tools, opening and document snapshots. Cache lookup still checks every eligible cut. | false |
 | `engine.prefix_partial_hits` | Allow suffix prefill to start between the prompt's usual cuts. Families that cache only KV rows can reuse part of a longer entry after a prompt edit. Other families can reuse a whole entry when the prompt extends it. Both paths use entries in memory and can change prefill chunk boundaries. See [Hits inside an entry](prefix-cache.md#hits-inside-an-entry). | true |
 | `engine.prefix_shared_read` | Let concurrent text chats reuse a common opening as soon as one reader saves it. Can reduce duplicate prefill at the cost of delaying the waiting requests. Requires `prefix_head_snapshots: true` and automatic or positive `prefill_budget_tokens`. Sharing depends on cache capacity and a compatible cut. See [Openings read once](prefix-cache.md#openings-read-once). | false |
 | `engine.prefix_tail_snapshots` | Keep a finished answer's cache entry at its last token when the answer ended partway through a multi-token decode step. The next turn of the conversation then reuses the answer instead of reading it again. Applies to model families that can save a request's state behind its current position (Amazon Ergo). See [Answers that end inside a step](prefix-cache.md#answers-that-end-inside-a-step). | true |
 | `engine.prefix_pin_max_pct` | How much of the cache `prompt_cache_key` pins may protect, as a percentage of the arena's slots and of the NVMe slab's pages. While the pinned entries stay within it, unpinned entries are evicted first. Past it a pin protects nothing and plain least-recently-used order applies, so one client cannot pin the whole cache against everyone else. `100` lets pins always protect and `0` ignores pins. Every rank runs rank 0's value. | 50 |
 
-See [prefix caching](prefix-cache.md#the-entry-floor-and-the-head-cut) for how
-snapshot positions and reuse work.
+**Sparse prefill cuts.** Set `engine.prefill_sparse_cuts` to `true` or pass
+`--prefill-sparse-cuts` to enable it. Use `--no-prefill-sparse-cuts` to
+restore the default. Check `prefix_cache.sparse_cuts_on` in `/v1/metrics`.
+
+The scheduler applies `engine.prefix_min_tokens` and chooses stops before
+assigning cache slots. With a positive prefill budget, a request with
+`prefix_cache: false` uses the same stops as a cold cached request, even
+when slots are scarce or the prompt fits in one tick. With a zero budget,
+an opted-out request can skip those stops.
+
+Larger chunks can delay decode steps for other chats. A cache hit can also
+resume at a boundary that cold prefill skipped. The resulting change in
+chunk sizes can affect rounding and change a greedy answer at a near tie.
+See [snapshot positions](prefix-cache.md#the-entry-floor-and-the-head-cut)
+and [sparse prefill](prefix-cache.md#fewer-stops-in-long-conversations)
+for details on reuse.
 
 ### NVMe cache
 
@@ -448,7 +478,9 @@ explains the effects on new requests and ongoing answers.
 Positive budgets must satisfy the model's alignment and chunk limits.
 The startup log and `service.admission` in `/v1/metrics` report the
 effective policy. Restore the template's values for any fields it sets
-explicitly when reverting a change.
+explicitly when reverting a change. See `engine.prefill_sparse_cuts` under
+[Prefix caching](#prefix-caching) to stop prefill chunks only at snapshot-capable
+message boundaries.
 
 **NemoChonk Flash on four nodes.** The [standard template](../deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json)
 keeps the BF16 backbone and enables the in-pass prefix checkpoint. The
@@ -814,7 +846,8 @@ Omitting the object leaves the checkpoint's positional encoding unchanged.
 
 | Key | What it controls and what to expect | Default |
 |---|---|---|
-| `engine.rope_scaling.rope_type` | Scaling method. Only `yarn` is supported; `type` is accepted as an alias. | `yarn` when the object is present |
+| `engine.rope_scaling.rope_type` | Scaling method. Only `yarn` is supported. | `yarn` when the object is present |
+| `engine.rope_scaling.type` | Alias for `engine.rope_scaling.rope_type`. Accepts `yarn`. | Same as `rope_type` |
 | `engine.rope_scaling.factor` | Multiplier for the original context limit, at least 1. For example, 2 doubles the positional ceiling. Larger factors allow longer positions but need quality validation. | Required in this object |
 | `engine.rope_scaling.original_max_position_embeddings` | Original context length in tokens; must be positive. Use the model's native limit, not the desired extended length. Both the new ceiling and the scaling curve depend on it. | Required in this object |
 | `engine.rope_scaling.beta_fast` | Upper threshold defining which positional frequencies receive scaling. Together with `beta_slow`, changes the transition between retained and scaled frequencies and can affect long-context quality. Must exceed `beta_slow`; retain the validated template value. | 32 |
@@ -834,14 +867,18 @@ a specific bottleneck.
 | `engine.expert_gemm_prefetch` | How many internal multiplication steps ahead to fetch expert weights and inputs into the GPU cache, from 0 to 16. More lookahead may hide memory waits but can compete for cache space. `0` disables it. Results are unchanged. | 3 |
 | `engine.expert_tile_list` | Process only the expert tiles that contain routed work, avoiding empty grid work. Usually reduces wasted computation without changing results; disable for diagnosis. | true |
 | `engine.expert_gemm_pair` | Combine the expert gate and up projections into one GPU launch. Reduces launch count without changing results, but measured performance was similar, so it remains off by default. | false |
+| `engine.exl3_moe_up_stages` | Maximum pipeline stages in Ergo's EXL3 expert slot kernels for the gate and up projections. Choose 3, 4 or 8. | 8 |
+| `engine.exl3_moe_down_stages` | Maximum pipeline stages in Ergo's EXL3 expert slot kernels for the down projection. Choose 3, 4 or 8. | 8 |
+| `engine.exl3_moe_wide_min_rows` | Minimum rows in a grouped EXL3 expert segment for Ergo to use a 128-row tile. Accepts 0 through 128. `0` disables wide tiles. Changing the default requires `engine.ergo_activation_gather` to be `true`. | 65 |
 | `engine.decode_attention_runs` | How Ergo's decode rows read a long context. A pass carries several rows of a request: the one it emits and the drafts it verifies. `true`: they walk the context's keys together on the tensor cores, so the keys cross the memory bus once a pass, in the 16 full-attention layers and in the draft's five layers. `false`: every row walks them alone. The products are the same and the tensor cores add them in their own order, so a reply can differ where two tokens are nearly tied. A row's result does not depend on the rows beside it, so draft and plain decoding give the same replies either way. Other families refuse `false`. | true |
 | `engine.l2_prefetch` | Fetch upcoming layer weights into the GPU's L2 cache before use. Can reduce memory stalls, but competes with other GPU work. `false` disables this prefetcher. All ranks use the same settings. | true |
 | `engine.l2_prefetch_form` | How the cache is warmed: `load` reads the bytes, `lines` requests one prefetch per 128-byte cache line, and `touch` touches one line per 64 KiB to prepare memory mappings. These do different amounts of work; compare latency on the actual model. | `load` |
 | `engine.l2_prefetch_full_form` | The full-rate window's shape: `16x8` (16 blocks × 8 loads, 512 KB in flight — the DRAM rate at the light form's SM footprint, so the small kernels beside it run unstretched) or `48x4` (768 KB in flight on every SM — a window keeps its bandwidth share beside streaming kernels). Measured per family: DeepSeek-V4.1, Qwen and GLM-5.3-Flash take `16x8`; GLM-5.3 ships `48x4` (+0.3–0.8 % a pass at `16x8`, 2026-10-20). | `16x8` |
 | `engine.l2_prefetch_window_mib` | Data budget for a prefetch window, from 1 to 64 MiB. Larger windows fetch more ahead but can displace useful cached data. DeepSeek-V4.1's windows take it since 2026-10-19 (its template pins 18 MiB, the best of 18/12/8/6 at C1). | 12 MiB |
 | `engine.l2_prefetch_boundary_window_mib` | Prefetch-window budget beside inter-node communication, from 0 to 64 MiB. `0` uses `l2_prefetch_window_mib`. Larger windows may hide more memory work but compete with communication. | 20 MiB |
-| `engine.l2_prefetch_boundary_rate` | Prefetch intensity while overlapping inter-node communication: `off`, `light` or `full`. `light` streams from 16 blocks with 2 loads in flight each (~80 % of the DRAM rate, no measurable effect on the kernels beside it); `full` from 16 blocks with 8 loads in flight (the DRAM rate; a latency chain beside it runs ~3 % longer). | `light` |
-| `engine.l2_prefetch_layer_rate` | Prefetch intensity inside attention layers: `off`, `light` or `full` (the same two forms as the boundary rate). Higher intensity can reduce later waits while slowing the small computations running beside it. | `light` |
+| `engine.l2_prefetch_boundary_rate` | Prefetch intensity while overlapping inter-node communication. With the default load layout, `off`, `light`, `medium` and `full` issue 0, 2, 4 and 8 vector loads per thread respectively across 16 blocks. In tests, `light` reached about 80% of the DRAM rate with no measurable effect on concurrent kernels. `full` reached the DRAM rate but extended a concurrent latency chain by about 3%. | `light` |
+| `engine.l2_prefetch_ffn_rate` | Override the boundary rate for Ergo's feed-forward router and shared or dense up projection. Choose `off`, `light`, `medium` or `full`. | Inherit `engine.l2_prefetch_boundary_rate` |
+| `engine.l2_prefetch_layer_rate` | Prefetch intensity inside attention layers. Choose `off`, `light`, `medium` or `full`. Higher intensity can reduce later waits while slowing the small computations running beside it. | `light` |
 | `engine.l2_prefetch_merge` | Combine adjacent prefetch ranges into fewer launches, reducing launch and graph overhead; a hole of up to 2 MiB between two ranges is bridged only when both lie in one allocation (since 2026-10-19: the hole between two allocations is unmapped, and the load-form kernel read it). Disable when comparing prefetch behavior. | true |
 
 ## Transport and logging
@@ -856,6 +893,7 @@ show a problem.
 | `engine.bulk_inflight` | Maximum bulk-transfer stripes in flight per lane. `-1` uses a segment's share per queue pair: the bulk slots divided by the world size, 8 on four ranks. The bus raises a smaller value to that share, because a stripe's credit returns when its segment ends. Larger values measured the same speed on four ranks. Normally leave automatic. | -1 (automatic) |
 | `engine.rendezvous_timeout_ms` | How long ranks may take to join the transport setup. Also controls the separate wait for peer models to load, which allows at least an hour when rank 0 uses the [local n-gram cache](#local-n-gram-tables). Does not extend HTTP request timeouts. | 120000 ms |
 | `engine.stats_interval_s` | Seconds between periodic throughput and server-state log lines. Shorter intervals give finer visibility and produce more logs. `0` disables these periodic lines. | 10 seconds |
+| `engine.profiling` | Collective profiling. `off` leaves normal logging in place. `timing` logs summaries and sampled timings at INFO. `detailed` also records a flag trace per rank and requires multiple ranks with `engine.collective_transport` set to `flag`. [Detailed traces](experiments/spark-tuning.md#collective-profiling) grow with every collective and can affect timing. | `off` |
 | `engine.no_eos` | Ignore the model's end-of-sequence token, which normally finishes an answer. Intended for measurements that need to run to the token budget. Leave false for normal serving so answers can finish naturally. | false |
 
 ## Sampling penalties

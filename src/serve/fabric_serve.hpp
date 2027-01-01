@@ -249,6 +249,7 @@ struct WorldSettings {
   // Unresolved settings: nullopt = engine capability default. Absent legacy
   // fields remain explicitly false; the warm record is always concrete.
   std::optional<bool> prefill_early_admission = false;
+  bool prefill_sparse_cuts = false;   // chunks end only where a snapshot can be saved; absent = off
   int prefix_min_tokens = 0;          // the prefix cache's entry floor (2026-09-28); absent legacy field = 0
   bool prefix_head_snapshots = false;  // the head cut (2026-09-28); absent legacy field = off
   bool prefix_partial_hits = false;    // the attach inside an entry (2026-11-13); absent legacy field = off

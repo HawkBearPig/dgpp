@@ -2573,8 +2573,12 @@ void GenerationService::prepare_chat_completions(const HttpRequest& req,
   group->n = n;
   group->choices.resize(static_cast<size_t>(n));
   const std::vector<int64_t> boundaries = prompt_boundaries(prompt);
+  // Sparse cuts stop at the opening's end, so a request that opts out of the
+  // cache needs it too: it walks the chunks of a cold cached one.
+  const auto& policy = sched_.admission_policy();
   const int64_t head_boundary =
-      prefix_cache && sched_.prefix_slots() > 0 && sched_.admission_policy().prefix_head_snapshots
+      (prefix_cache || policy.prefill_sparse_cuts) && sched_.prefix_slots() > 0 &&
+              policy.prefix_head_snapshots && sched_.prefix_body_snapshots()
           ? opening_boundary(*frontend_, plan.globals, prompt, boundaries)
           : -1;
   const auto arrived = w.arrived;
@@ -3371,6 +3375,8 @@ void GenerationService::route_metrics(HttpResponseWriter& w) {  Scheduler::Meter
   append_json_int(&out, sched_.admission_policy().prefix_min_tokens);
   out.append(sched_.admission_policy().prefix_head_snapshots ? ",\"head_cuts\":true"
                                                                : ",\"head_cuts\":false");
+  out.append(sched_.admission_policy().prefill_sparse_cuts ? ",\"sparse_cuts_on\":true"
+                                                           : ",\"sparse_cuts_on\":false");
   out.append(sched_.admission_policy().prefix_partial_hits ? ",\"partial_hits_on\":true"
                                                              : ",\"partial_hits_on\":false");
   out.append(sched_.admission_policy().prefix_shared_read ? ",\"shared_read_on\":true"

@@ -219,11 +219,14 @@ reproduces the walk that made the entry, which is why a restored entry
 answers like the in-memory one. A
 [hit past the prompt's cuts](prefix-cache.md#hits-inside-an-entry) starts its
 suffix at the attach position, so its chunks differ from the cold walk's.
+With `engine.prefill_sparse_cuts`, a prompt can also attach at a boundary
+that its cold prefill skips. This changes the suffix chunks too.
 
 A transcript comparison across boots, restarts or concurrent clients is
 therefore not evidence about the change under test unless the chunk shapes
 are held fixed. Pin them by setting `engine.first_token_target_ms` and
 `engine.decode_gap_target_ms` to 0 in the deployment, so every tick offers
-the idle budget, set `engine.prefix_partial_hits` to false, and run one
+the idle budget, set `engine.prefix_partial_hits` and
+`engine.prefill_sparse_cuts` to false, and run one
 client at a time. Otherwise compare at the
 kernel level, where the row-count and split invariance gates apply.

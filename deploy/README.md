@@ -103,6 +103,12 @@ world, and `"bf16_weights": "bf12+bf16"` keeps the attention matrices in BF16
 beside their 12-bit form so a verify pass of several requests reads each
 matrix once. Use `--no-mtp` for plain decoding. Image inputs are served.
 
+For conversations with many short turns, `engine.prefill_sparse_cuts`
+(default `false`) reduces the number of prefill passes. Larger passes can
+delay other chats between decode steps. See [Fewer stops in long
+conversations](../docs/prefix-cache.md#fewer-stops-in-long-conversations)
+for cache reuse and numerical effects.
+
 The long-context templates also carry a top-level `nvme_cache` block, off by
 default: set `enabled` to true and size `capacity_gib` to the node's free
 NVMe to keep evicted prefix entries on disk. The slab outlives the process

@@ -173,6 +173,27 @@ whose prefill cannot take extra cuts (DeepSeek's bounded prefill).
 `/v1/metrics` reports `min_tokens`, `head_cuts` and the `head_snapshots`
 taken under `prefix_cache`.
 
+## Fewer stops in long conversations
+
+With prefix caching enabled, prefill normally stops at every eligible message
+boundary. Each stop can require a separate forward pass. For conversations
+with many short turns, set `engine.prefill_sparse_cuts` to `true` or use
+`--prefill-sparse-cuts`. The default is `false`.
+
+Sparse prefill keeps the last eligible message boundary and the stops for
+tools, opening and document snapshots. It chooses those positions even if
+the arena lacks a free slot. With a positive prefill budget, a request with
+`prefix_cache: false` uses the same stops as a cold cached request, including
+when the whole prompt fits in one tick. With a zero budget, an opt-out can
+use plain prefill and skip these stops.
+
+Lookup still checks all eligible cuts. A hit at a boundary that cold prefill
+skips can change the suffix chunks and the greedy answer at a near tie.
+Larger chunks can also increase the time between decode steps for other
+chats. See [prefill scheduling](configuration.md#prefill-scheduling) for
+latency controls. Check `prefix_cache.sparse_cuts_on` in `/v1/metrics` to
+confirm the setting.
+
 ## Openings read once
 
 When several text chats start with the same tools and system messages,
