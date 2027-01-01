@@ -1,9 +1,9 @@
 # DeepSeek V4.1 Flash 1214 decode on four GB10 nodes
 
-We compared [NVIDIA Hyperflare](https://github.com/NVIDIA/hyperflare-inference)
-and DGPP on 2026-12-16. The largest gap appeared as concurrency rose.
+On 2026-12-16 we compared DGPP with published measurements of
+another inference engine. The largest gap appeared as concurrency rose.
 At eight clients, DGPP's initial coding rate during simultaneous decode was
-178.4 tokens/s against Hyperflare's reported 286.1. At that acceptance
+178.4 tokens/s against the reported 286.1. At that acceptance
 rate, reaching 286.1 would require shortening a step from 116 to 73 ms.
 The [four-node follow-up](#four-node-follow-up) covers expert reuse,
 verification graphs and the two engines' RoCE paths. The [final comparison](#repeating-the-client-comparison)
@@ -11,18 +11,24 @@ puts eight-client coding at 194.5 tokens/s during simultaneous decode.
 
 ## Which numbers apply
 
-The [1214 package overview](https://huggingface.co/local-inference-lab/DeepSeek-V4.1-Flash-1214-FLARE)
-lists 473–480 tokens/s for one request on four RTX PRO 6000 GPUs. For
-four DGX Sparks, use Local Inference Lab's [GB10 TP4 measurements](https://huggingface.co/local-inference-lab/DeepSeek-V4.1-Flash-1214-FLARE/blob/d1623077f5e4a9fc52e47e0982617545183dcca8/README.md#L139)
-with switched dual-rail 200 Gb/s RoCE. Its 222.1 tokens/s is a one-second
+The package overview lists 473–480 tokens/s for one request on four
+RTX PRO 6000 GPUs. For four DGX Sparks, use Local Inference Lab's GB10
+TP4 measurements with switched dual-rail 200 Gb/s RoCE. Its 222.1 tokens/s is a one-second
 peak in a long Tetris generation. Its separate zero-swap, single-request
 runs sustained 74.0, 74.4 and 76.6 tokens/s at 8K, 32K and 128K input
-tokens respectively. Hyperflare was not run on our cluster.
+tokens respectively. Only DGPP ran on our cluster.
+
+The external figures come from the 1214 GB10 package README at revision
+`d1623077f5e4a9fc52e47e0982617545183dcca8`. Lines 139–166 cover the
+benchmarks. Line 186 describes the weight formats. The implementation
+notes below refer to the NVIDIA runtime at
+`15547d84c9c1b04e965df2614c223a0ed7325a37` and Local Inference Lab's
+recipe at `58c86ad8f931b2b603a00323cc8a009b7f67c981`.
 
 The GB10 card identifies [source revision 8108c1f4](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/8108c1f477ea07125394e8be834696f6f9b13cfe).
 DGPP used [1589ebaa](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/1589ebaad349c28fa53ee02584ff0b48c1728522).
 Comparing the upstream tree entries found only a README change. All 48
-shard object IDs match. The [prepared Hyperflare package](https://huggingface.co/local-inference-lab/DeepSeek-V4.1-Flash-1214-FLARE/blob/d1623077f5e4a9fc52e47e0982617545183dcca8/README.md#L186)
+shard object IDs match. The prepared GB10 package
 uses different kernels and representations, including compact W4A8
 expert decode, compressed expert scales, a BF16 target head, an NVFP4
 draft head and an FP8 Markov head. Matching source weights alone does
@@ -37,7 +43,7 @@ for code yielded 102.8, 127.7, 158.9 and 161.4 aggregate decode tokens/s at
 one, two, four and eight clients. These are medians of three greedy runs
 with 256 output tokens per request. Eight clients shared six active slots.
 
-Hyperflare's [four-domain sweep](https://huggingface.co/local-inference-lab/DeepSeek-V4.1-Flash-1214-FLARE/blob/d1623077f5e4a9fc52e47e0982617545183dcca8/README.md#L154) uses Astrolabe Standard
+The published four-domain sweep uses Astrolabe Standard
 at temperature 1, seed 42 and automatic thinking with a 64-token budget.
 [Astrolabe's overlap rate](https://github.com/original-el8/astrolabe/blob/8d65c0030189ebf16fc994e03cd29f20d781d05a/src/suites/decode.rs#L554-L589) counts
 streamed output after the last request starts generating until the first
@@ -80,7 +86,7 @@ token per request, divided by decode step time. A dash means unmeasured.
 
 ### Client overlap comparison
 
-Each pair is **DGPP estimate / [Hyperflare reported](https://huggingface.co/local-inference-lab/DeepSeek-V4.1-Flash-1214-FLARE/blob/d1623077f5e4a9fc52e47e0982617545183dcca8/README.md#L166)** in aggregate
+Each pair is **DGPP estimate / published rate** in aggregate
 tokens/s while all requests are decoding. DGPP uses the original six-slot settings
 at one, two and four clients and the eight-slot experiment at eight.
 The six-slot runs never had all eight clients decoding at once. We
@@ -156,7 +162,7 @@ across workloads. A faster draft head by itself has limited leverage.
 
 [DGPP's MoE layer](../../src/models/moe_layer.cpp) already sorted routes.
 The six-slot build passed equal-expert run lengths to EXL3, while its [MXFP4 kernels](../../src/kernels/moe.cu)
-processed one routed token/expert pair at a time. Hyperflare's pinned
+processed one routed token/expert pair at a time. The other engine's pinned
 [FlashInfer implementation](https://github.com/local-inference-lab/flashinfer/blob/03328b4a663864ef233962fa633f28043ef5acdd/flashinfer/experimental/b12x/moe/_shared/kernels/w4a8_compact_projection.py#L1174-L1195)
 can pack up to eight pairs for an expert into a tensor-core tile.
 [Eligibility depends on shape and SM count](https://github.com/local-inference-lab/flashinfer/blob/03328b4a663864ef233962fa633f28043ef5acdd/flashinfer/experimental/b12x/moe/_shared/kernels/w4a8_compact_micro.py#L48-L79).
@@ -173,9 +179,10 @@ of raw weight traffic.
 
 ### Scheduling by graph time and proposal depth
 
-[Hyperflare's scheduler](https://github.com/NVIDIA/hyperflare-inference/blob/15547d84c9c1b04e965df2614c223a0ed7325a37/helios/src/scheduler/rounds.rs#L904-L1031)
-scores candidate groups and prefix lengths using [measured shape costs](https://github.com/NVIDIA/hyperflare-inference/blob/15547d84c9c1b04e965df2614c223a0ed7325a37/helios/src/scheduler/cost.rs#L19-L77).
-The [1214 recipe](https://github.com/local-inference-lab/hyperflare-recipes/blob/58c86ad8f931b2b603a00323cc8a009b7f67c981/hyperflare_recipes/recipes/deepseek41/bootstrap.py#L498-L581)
+The other engine scores candidate groups and prefix lengths using
+measured shape costs. See `helios/src/scheduler/rounds.rs` lines
+904–1031 and `cost.rs` lines 19–77 in the runtime. The 1214 recipe
+(`recipes/deepseek41/bootstrap.py` lines 498–581)
 prepares proposal and verification shapes with configurable draft depths.
 [DGPP's scheduler](../../src/engine/verify_schedule.hpp) already ranks
 per-request prefix survival. It estimates step cost as
@@ -199,10 +206,12 @@ requests even when verification selects a shorter prefix.
   Compare the current argmax proposals against sampled proposals with
   exact ratio verification, keeping scheduling enabled via
   `engine.mtp_draft=sampled` and `engine.mtp_schedule_drawn=true`.
-  Hyperflare's [Markov implementation](https://github.com/local-inference-lab/hyperflare-recipes/blob/58c86ad8f931b2b603a00323cc8a009b7f67c981/hyperflare_recipes/components/markov_sampling.py#L4-L16)
-  supports full-distribution draws.
-The [Hyperflare recipe](https://github.com/local-inference-lab/hyperflare-recipes/blob/58c86ad8f931b2b603a00323cc8a009b7f67c981/hyperflare_recipes/recipes/deepseek41/recipe.py#L726-L739)
-permits seven drafts. The [checkpoint config](../../src/models/dsv41/config.cpp)
+  The Markov implementation supports full-distribution draws
+  (`components/markov_sampling.py` lines 4–16).
+
+The external recipe permits seven drafts
+(`recipes/deepseek41/recipe.py` lines 726–739).
+The [checkpoint config](../../src/models/dsv41/config.cpp)
 supplies a five-position block. The wider prototype also enlarged the
 device picker's buffers for the pending token plus seven drafts.
 
@@ -247,11 +256,12 @@ Further scaling has two constraints.
 
 ### Transport and rank skew
 
-The [Hyperflare recipe's PCIe mHC fusion](https://github.com/local-inference-lab/hyperflare-recipes/blob/58c86ad8f931b2b603a00323cc8a009b7f67c981/hyperflare_recipes/components/mhc_overlap.py#L29-L53)
-requires direct access to a single-channel PCIe peer buffer. Its runtime
-check applies to this fusion only. Hyperflare also has a dedicated
-[one-shot RoCE all-reduce](https://github.com/NVIDIA/hyperflare-inference/blob/15547d84c9c1b04e965df2614c223a0ed7325a37/ignition/components/roce/_oneshot_cute.py#L8-L31)
-and [size-based selection of a two-shot operation](https://github.com/NVIDIA/hyperflare-inference/blob/15547d84c9c1b04e965df2614c223a0ed7325a37/ignition/components/roce/roce_oneshot.py#L81-L101).
+The PCIe mHC fusion in the external recipe requires direct access to a
+single-channel PCIe peer buffer. Its runtime check applies to this
+fusion only (`components/mhc_overlap.py` lines 29–53). The engine also
+has a dedicated one-shot RoCE all-reduce and selects a two-shot
+operation by size. See `ignition/components/roce/_oneshot_cute.py`
+lines 8–31 and `roce_oneshot.py` lines 81–101 in the runtime.
 A typical DGPP verification row is 10 KiB. Even 26 rows fit comfortably
 under their TP4 crossover for the ordinary hidden-state all-reduces.
 
@@ -389,7 +399,7 @@ As before, the four ranks ran one binary, showed zero swap at both
 checks and agreed on the operation stream. These are single sampled
 bursts, separate from the [greedy campaign](../benchmarks.md#workload-and-timing).
 
-| Eight clients | Initial eight-slot engine | Final engine | Initial overlap | Final overlap | [Published Hyperflare overlap](https://huggingface.co/local-inference-lab/DeepSeek-V4.1-Flash-1214-FLARE/blob/d1623077f5e4a9fc52e47e0982617545183dcca8/README.md#L166) |
+| Eight clients | Initial eight-slot engine | Final engine | Initial overlap | Final overlap | Published overlap |
 |---|---:|---:|---:|---:|---:|
 | Prose | 151.5 | 157.7 | 154.8 | 160.4 | 203.6 |
 | Business | 166.5 | 174.9 | 170.9 | 178.7 | 245.7 |

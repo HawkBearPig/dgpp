@@ -574,6 +574,9 @@ std::string canonical_world_config(const WorldSettings& s, uint16_t journal_port
          // The output-row exchange changes the rounding of the down
          // projection, even with the same K/V geometry and model pack.
          (s.ergo_activation_gather ? " ergo_activation_gather=1" : "") +
+         (s.nemochonk_prefill_checkpoint ? " nemochonk_prefill_checkpoint=1" : "") +
+         (s.nemochonk_prefill_wy ? " nemochonk_prefill_wy=1" : "") +
+         (s.nemochonk_prefill_mxfp8 ? " nemochonk_prefill_mxfp8=1" : "") +
          // Expert-parallel routed experts round MoE differently from TP at
          // the same world and KV geometry, so EP carries its own identity
          // (and NVMe cache binding) while TP keeps its existing digest.
@@ -602,6 +605,9 @@ std::string encode_journal_settings(const WorldSettings& s) {
   if (s.prefill_budget_tokens != 0) out += ",\"pfbudget\":" + std::to_string(s.prefill_budget_tokens);
   if (s.prefill_idle_budget_tokens > 0) out += ",\"pfidle\":" + std::to_string(s.prefill_idle_budget_tokens);
   if (s.prefill_chunk_tokens > 0) out += ",\"pfchunk\":" + std::to_string(s.prefill_chunk_tokens);
+  if (s.nemochonk_prefill_checkpoint) out += ",\"nemochonk_prefill_checkpoint\":1";
+  if (s.nemochonk_prefill_wy) out += ",\"nemochonk_prefill_wy\":1";
+  if (s.nemochonk_prefill_mxfp8) out += ",\"nemochonk_prefill_mxfp8\":1";
   if (!s.decode_attention_runs) out += ",\"attnruns\":0";
   if (s.expert_parallel) out += ",\"ep\":1";
   if (s.decode_gap_target_ms > 0) out += ",\"gapms\":" + std::to_string(s.decode_gap_target_ms);
@@ -1122,6 +1128,9 @@ JournalRecord decode_journal_line(std::string_view line) {
     if (const auto* r = v.find("l2_prefetch_ffn_rate")) s.l2_prefetch_ffn_rate = std::string(r->as_string());
     s.ergo_token_owned_decode = v.find("ergo_token_owned_decode") && flag("ergo_token_owned_decode");
     s.ergo_activation_gather = v.find("ergo_activation_gather") && flag("ergo_activation_gather");
+    s.nemochonk_prefill_checkpoint = v.find("nemochonk_prefill_checkpoint") && flag("nemochonk_prefill_checkpoint");
+    s.nemochonk_prefill_wy = v.find("nemochonk_prefill_wy") && flag("nemochonk_prefill_wy");
+    s.nemochonk_prefill_mxfp8 = v.find("nemochonk_prefill_mxfp8") && flag("nemochonk_prefill_mxfp8");
     // Records without the rope ramp key carry none: the plain table
     // (records before the knob, 2026-09-18, and every plain run since).
     if (const dgpp::minijson::Value* rs = v.find("rs")) {

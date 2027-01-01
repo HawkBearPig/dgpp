@@ -23,9 +23,10 @@
 // 128 rows (kMT 2, 4, 8 — the 128-row tile since 2026-10-23: a dense
 // prefill site read its weights once per 64 rows, 0.74 s of an 8K
 // prefill), and above 128 rows the launch runs 128-row groups, each with
-// that same chain. Large 5- and 6-bit BF16 launches can also distribute
-// the row groups across the grid. Each block then accumulates its own
-// splits in registers with the same boundaries and sum order.
+// that same chain. Large 5- and 6-bit BF16 launches and Ergo TP4's FP32
+// QKV projection can distribute row groups across the grid. Each block
+// accumulates its own splits in registers with the same boundaries and
+// sum order.
 //
 // The rotated rows are produced once by a small kernel ahead of the GEMV
 // (xh [m, k] fp16 in the workspace: the GEMV's output blocks then stage A

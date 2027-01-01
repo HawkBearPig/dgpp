@@ -1,9 +1,8 @@
 #pragma once
 // Host index and slot ownership for prefix-cache snapshots (DESIGN §8).
-// An entry associates the first P token IDs with a model snapshot at a
-// valid prefill cut. A request may attach only when its token prefix and
-// cold-prefill cut match, so suffix prefill preserves the cold run's
-// chunk sequence and arithmetic.
+// An entry associates the first P token IDs with a model snapshot.
+// Lookup at a cold-prefill cut, whole-entry reuse and attachment inside
+// an entry have separate eligibility rules.
 //
 // The engine's PrefixArena owns the state. This index tracks references,
 // LRU eviction and a decision digest. Entries attached to live requests
@@ -40,11 +39,14 @@ class PrefixCache {
     // (one tenant cannot pin the whole arena). 100: pins always protect.
     int pin_max_pct = 50;
   };
+  // Prompt endpoints hold the last prefill hidden row with a one-token
+  // draft lag. Never confuse them with a rolling or lookahead snapshot.
+  static constexpr int64_t kPromptEnd = -2;
   struct Entry {
     std::vector<int64_t> ids;   // the first `position` ids of the sequence
     Images images;             // immutable pixels shared across matching entries
     int64_t position = 0;
-    int64_t next_token = -1;    // MTP prefill consumed ids[position]; -1: no lookahead constraint
+    int64_t next_token = -1;    // shifted draft consumed ids[position]; -1: no lookahead constraint
     int slot = -1;              // the arena slot; -1 once evicted
     uint64_t hash = 0;
     uint64_t last_use = 0;      // the tick of the last attach / insert
@@ -121,7 +123,7 @@ class PrefixCache {
              const std::vector<int64_t>& cuts,
              const std::vector<uint64_t>& cut_hashes, const Images& images = {}) const;
   // Whether compatible state exists for these ids (the dedupe check).
-  // next_token == -1 asks for an unconstrained entry; constrained prefill
+  // next_token == -1 asks for an unconstrained entry; constrained draft
   // state must not replace a rolling snapshot that can resume with any token.
   int find_exact(const int64_t* ids, int64_t n, uint64_t hash, const Images& images = {},
                  int64_t next_token = -1) const;
@@ -147,6 +149,12 @@ class PrefixCache {
     int64_t position = 0;
   };
   Shared shared(const std::vector<int64_t>& prompt, const Images& images = {}) const;
+  // The deepest live entry the prompt starts with, at the entry's own
+  // position, whether or not a cut of the prompt stands there: the end of an
+  // answer in a template that writes no marker behind it. Short of the
+  // prompt's length and with the lookahead token of find_exact. A decision,
+  // like shared(), and dated the same way.
+  Shared whole(const std::vector<int64_t>& prompt, const Images& images = {}) const;
   // Counts the entries inserted. With stats().evictions it dates an answer
   // of shared(): evictions alone leave it standing while its entry lives
   // (the deepest of a set is the deepest of what remains of it), an insert

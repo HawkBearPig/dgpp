@@ -35,7 +35,7 @@ void check(int rank, int count, int vocab_begin, int vocab, int groups, int rows
   for (auto& x : base) x = nd(rng) * 100.f;
   std::vector<int64_t> tok(static_cast<size_t>(groups));
   for (int g = 0; g < groups; ++g)
-    tok[static_cast<size_t>(g)] = g == groups - 1 ? -1 : static_cast<int64_t>(rng() % static_cast<unsigned>(vocab));
+    tok[static_cast<size_t>(g)] = groups > 1 && g == groups - 1 ? -1 : static_cast<int64_t>(rng() % static_cast<unsigned>(vocab));
   uint16_t* de; uint16_t* dh; float* dbase; int64_t* dtok; float* dout; float* dmax;
   DGPP_CUDA_OK(cudaMalloc(&de, embed.size() * 2)); DGPP_CUDA_OK(cudaMemcpy(de, embed.data(), embed.size() * 2, cudaMemcpyHostToDevice));
   DGPP_CUDA_OK(cudaMalloc(&dh, head.size() * 2)); DGPP_CUDA_OK(cudaMemcpy(dh, head.data(), head.size() * 2, cudaMemcpyHostToDevice));
@@ -71,10 +71,36 @@ void check(int rank, int count, int vocab_begin, int vocab, int groups, int rows
     for (int x = 0; x < blocks; ++x)
       require(gmax[static_cast<size_t>(g) * blocks + x] == bmax[static_cast<size_t>(x)], "block maximum differs at block " + std::to_string(x));
   }
+  if (rank == 256 && count % 32 == 0) {
+    // Exercise a nonzero start within the full vocabulary. The first
+    // proposal reads an anchor at the block stride, later ones are dense.
+    std::vector<uint32_t> pairs(static_cast<size_t>(count) * 128);
+    dgpp::pack_dspark_markov_256(head.data() + static_cast<size_t>(vocab_begin) * rank, pairs.data(), count);
+    DGPP_CUDA_OK(cudaMemcpy(dh, pairs.data(), pairs.size() * 4, cudaMemcpyHostToDevice));
+    cudaFree(dtok);
+    DGPP_CUDA_OK(cudaMalloc(&dtok, tok.size() * block * 8));
+    for (int stride : {1, block}) {
+      std::vector<int64_t> anchors(tok.size() * stride, -1);
+      for (int g = 0; g < groups; ++g) anchors[g * stride] = tok[g];
+      DGPP_CUDA_OK(cudaMemcpy(dtok, anchors.data(), anchors.size() * 8, cudaMemcpyHostToDevice));
+      DGPP_CUDA_OK(cudaMemset(dout, 0x7F, out_n * 4));
+      dgpp::dspark_markov_bias_256(dbase + block_row * count, static_cast<int64_t>(block) * count, de,
+                                   reinterpret_cast<const uint32_t*>(dh), count, dtok, stride, groups, dout, nullptr);
+      std::vector<float> packed(static_cast<size_t>(groups) * count);
+      DGPP_CUDA_OK(cudaMemcpy(packed.data(), dout, packed.size() * 4, cudaMemcpyDeviceToHost));
+      for (int g = 0; g < groups; ++g)
+        require(std::memcmp(packed.data() + g * count, got.data() + g * rows_out * count, count * 4) == 0,
+                "packed Markov bias differs from the host-checked row");
+    }
+  }
   cudaFree(de); cudaFree(dh); cudaFree(dbase); cudaFree(dtok); cudaFree(dout); cudaFree(dmax);
 }
 
 DGPP_TEST(markov_bias_rank_256_coalesced_is_the_host_chain) { check(256, 32320, 32320, 64640, 2, 3); }
+DGPP_TEST(markov_pairs_single_partial_block_and_multiple_groups) {
+  for (int groups : {1, 3, 4, 5, 7, 8}) check(256, 288, 32, 320, groups, 1);
+  check(256, 38016, 38016, 76032, 4, 1);
+}
 DGPP_TEST(markov_bias_rank_64_short_slice) { check(64, 1000, 8, 2000, 3, 1); }
 DGPP_TEST(markov_bias_rank_512_two_units_a_lane) { check(512, 700, 0, 700, 1, 2); }
 DGPP_TEST(markov_bias_rank_252_per_thread_form) { check(252, 600, 100, 800, 2, 1); }

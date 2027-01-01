@@ -394,7 +394,7 @@ class FakeEngine : public SchedulerEngine {
     const uint64_t gen = pinned_gen_.at(slot);
     for (int64_t i = 0; i < position / block_tokens_; ++i) b.identities.push_back((gen << 32) | static_cast<uint64_t>(i));
     b.partial_identity = position % block_tokens_ != 0 ? ((gen << 32) | 0xffffu) : 0;
-    b.mtp_position = position;
+    b.mtp_position = std::max<int64_t>(0, prefix_mtp_position(slot));
     return b;
   }
   void disk_spill_begin(const dgpp::sched::SchedulerEngine::DiskSpill& sp) override {
@@ -2745,6 +2745,84 @@ DGPP_TEST(scheduler_prefixCache_mtpLookaheadRejectsAnEditExactlyAtTheCut) {
   }
   require(sched.meters().prefix_hits == 1 && sched.meters().prefix_tokens_saved == 24,
           "entries with distinct lookahead tokens coexist; a later tail edit reuses the right one");
+}
+
+DGPP_TEST(scheduler_prefixCache_promptEndpointSkipsOnlyAnExactRepeat) {
+  class EndpointEngine : public ChunkFakeEngine {
+   public:
+    EndpointEngine() : ChunkFakeEngine(4096) {}
+    PrefixInfo prefix_info() const override {
+      auto info = ChunkFakeEngine::prefix_info();
+      info.prompt_endpoint = true;
+      return info;
+    }
+  } engine;
+  engine.set_prefix_arena(12, 2, 512);
+  engine.prefill_lookahead_ = true;
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefill_budget_tokens = 16;
+  Scheduler sched(&engine, {}, 0, policy);
+  auto prompt = counted_prompt(1024);
+  for (int i = 0; i < 3; ++i) {
+    if (i == 2) prompt.back() += 1;
+    engine.arm(0, {10, 11}, 2);
+    sched.submit(make_cached_request(std::to_string(i), prompt, {}, 2));
+    sched.run_to_completion();
+    require(sched.meters().prefix_tokens_saved == (i == 0 ? 0 : i == 1 ? 1024 : 1536),
+            "exact repeat restores all tokens, tail edit restores the preceding chunk");
+  }
+}
+
+DGPP_TEST(scheduler_prefixCache_wideComputeKeepsThePlannedSnapshotBoundary) {
+  class WideEngine : public ChunkFakeEngine {
+   public:
+    WideEngine() : ChunkFakeEngine(4096) {}
+    int64_t prefill_chunk_limit() const override { return 2048; }
+    PrefixInfo prefix_info() const override {
+      auto info = ChunkFakeEngine::prefix_info();
+      info.chunk_tokens = 2048;
+      info.cache_chunk_tokens = 512;
+      info.prompt_endpoint = true;
+      return info;
+    }
+  };
+  for (int budget : {16, 2048}) {
+    WideEngine engine;
+    engine.set_prefix_arena(12, 2, 512);
+    engine.prefill_lookahead_ = true;
+    dgpp::sched::AdmissionPolicy policy;
+    policy.prefill_budget_tokens = budget;
+    Scheduler sched(&engine, {}, 0, policy);
+    engine.arm(0, {10, 11}, 2);
+    sched.submit(make_cached_request("wide", counted_prompt(1024), {}, 2));
+    sched.run_to_completion();
+    require(engine.last_boundaries == std::vector<int64_t>{512},
+            "a single forward and a resumable prefill both declare the inner snapshot");
+    engine.arm(0, {10, 11}, 2);
+    auto disabled = make_cached_request("disabled", counted_prompt(1024), {}, 2);
+    disabled.no_cache = true;
+    engine.last_boundaries.clear();
+    sched.submit(std::move(disabled));
+    sched.run_to_completion();
+    require(engine.last_boundaries == std::vector<int64_t>{512} && sched.meters().prefix_tokens_saved == 0,
+            "opting out retains the same cuts without attaching");
+  }
+}
+
+DGPP_TEST(prefixCache_promptEndpointIsDistinctFromRollingAndLookaheadState) {
+  using dgpp::sched::PrefixCache;
+  PrefixCache cache({4, 4, 8});
+  auto ids = counted_prompt(17);
+  const auto hash = PrefixCache::hash_prefix(ids.data(), 8);
+  const int endpoint = cache.insert(ids.data(), 8, cache.take_free_slot(), 1, {}, PrefixCache::kPromptEnd);
+  require(endpoint >= 0 && cache.lookup(ids, {8}, {hash}) < 0, "endpoint cannot supply a lookahead cut");
+  require(cache.whole(ids).entry < 0, "an endpoint cannot supply a continuation off the cut grid");
+  const int rolling = cache.insert(ids.data(), 8, cache.take_free_slot(), 2);
+  require(rolling >= 0 && cache.lookup(ids, {8}, {hash}) == rolling, "rolling entry coexists with endpoint");
+  require(cache.whole(ids).entry == rolling, "an earlier endpoint cannot shadow an eligible rolling entry");
+  require(cache.find_exact(ids.data(), 8, hash, {}, PrefixCache::kPromptEnd) == endpoint, "exact endpoint hit");
+  ++ids[7];
+  require(cache.find_exact(ids.data(), 8, hash, {}, PrefixCache::kPromptEnd) < 0, "hash collision checks tokens");
 }
 
 DGPP_TEST(prefixCache_lookaheadAndRollingEntriesDedupeSafely) {
@@ -5766,6 +5844,206 @@ DGPP_TEST(scheduler_prefixCache_roomIsMadeAroundTheEntryARequestOpensInside) {
   }
 }
 
+// ---- the hit on a whole entry that ends at no cut (2026-12-28) -------------------
+namespace {
+// An engine that opens an entry at its own position only. The first request
+// reads 41 tokens and answers `answer`; its entry stands at the answer's end.
+struct WholeWorld : WithinWorld {
+  explicit WholeWorld(bool key = true) : WithinWorld(key, /*engine_can=*/false) {}
+  std::vector<int64_t> answered() {
+    engine.arm(0, {10, 11, 12, kEos}, 8);
+    sched->submit(make_cached_request("a", counted_prompt(41), {40}, 8));
+    sched->run_to_completion();
+    auto next = counted_prompt(41);
+    next.insert(next.end(), {10, 11, 12, kEos});
+    return next;
+  }
+};
+}  // namespace
+
+DGPP_TEST(scheduler_prefixCache_aNextTurnOpensBehindAnAnswerThatEndsAtNoCut) {
+  // The template writes no marker behind the answer, so no cut of the next
+  // prompt stands there. The answer's entry still holds the prompt's first
+  // 44 tokens: the turn opens on it. The walk stops where it did before.
+  for (const bool key : {true, false}) {
+    WholeWorld w(key);
+    auto next = w.answered();
+    for (int64_t i = 0; i < 20; ++i) next.push_back(500 + i);
+    w.run("b", next, {40});
+    const Scheduler::Meters m = w.sched->meters();
+    const std::string ops = w.engine.op_stream();
+    require(attach_slot_of(ops, key ? "X:0:44@" : "X:0:40@") >= 0 &&
+                m.prefix_tokens_saved == (key ? 44 : 40) && m.prefix_hits == 1 &&
+                m.prefix_partial_hits == 0,
+            std::string(key ? "the turn opens behind the answer" : "the key off: at the cut") +
+                ": " + ops);
+    require(w.engine.last_boundaries == std::vector<int64_t>{40},
+            "the lookup adds no stop to the walk");
+  }
+}
+
+DGPP_TEST(scheduler_prefixCache_aWholeEntryIsOpenedOnlyWhenThePromptHoldsAllOfIt) {
+  // An answer the client changed, or one it cut short, leaves the cut.
+  for (const bool edited : {true, false}) {
+    WholeWorld w;
+    auto next = w.answered();
+    if (edited)
+      next[42] += 100000;
+    else
+      next.resize(43);
+    for (int64_t i = 0; i < 20; ++i) next.push_back(500 + i);
+    w.run("b", next, {40});
+    require(attach_slot_of(w.engine.op_stream(), "X:0:40@") >= 0 &&
+                w.sched->meters().prefix_tokens_saved == 40,
+            std::string(edited ? "a changed" : "a shortened") +
+                " answer opens at the cut: " + w.engine.op_stream());
+  }
+  // A prompt that ends where the entry does has no token left to read.
+  WholeWorld w;
+  auto same = w.answered();
+  same.resize(44);
+  w.run("b", same, {40});
+  require(attach_slot_of(w.engine.op_stream(), "X:0:40@") >= 0,
+          "an entry as long as the prompt is passed over");
+}
+
+DGPP_TEST(scheduler_prefixCache_aWholeEntryNeedsNeitherACutNorAFullBlock) {
+  // Three tokens of four-token blocks, and no cut to fall back to.
+  WholeWorld w;
+  w.engine.arm(0, {10, kEos}, 8);
+  w.sched->submit(make_cached_request("a", counted_prompt(2), {}, 8));
+  w.sched->run_to_completion();
+  auto next = counted_prompt(2);
+  next.insert(next.end(), {10, kEos, 500, 501});
+  w.run("b", next, {});
+  require(attach_slot_of(w.engine.op_stream(), "X:0:3@") >= 0 &&
+              w.sched->meters().prefix_tokens_saved == 3,
+          "the turn opens on the short entry: " + w.engine.op_stream());
+}
+
+DGPP_TEST(prefix_cache_whole_takes_the_deepest_entry_the_prompt_starts_with) {
+  using dgpp::sched::PrefixCache;
+  PrefixCache cache({8, 1, 64});
+  const auto ids = counted_prompt(60);
+  const auto add = [&](const std::vector<int64_t>& of, int64_t position, int64_t next = -1) {
+    const int e = cache.insert(of.data(), position, cache.take_free_slot(), 1, {}, next);
+    require(e >= 0, "the entry is new");
+    return e;
+  };
+  require(cache.whole(ids).entry < 0, "an empty cache holds nothing");
+  const int shallow = add(ids, 10);
+  const int deep = add(ids, 30);
+  add(parting_at(ids, 35), 40);  // parts from the prompt inside the entry
+  add(ids, 45, /*next=*/7);      // its draft consumed another token
+  add(ids, 60);                  // the whole prompt
+  require(cache.whole(ids).entry == deep && cache.whole(ids).position == 30,
+          "the deepest that fits");
+  const int matching = add(ids, 50, /*next=*/ids[50]);
+  require(cache.whole(ids).entry == matching && cache.whole(ids).position == 50,
+          "the draft's token agrees");
+  require(cache.whole(counted_prompt(20)).entry == shallow,
+          "a shorter prompt takes the shallower entry");
+}
+
+DGPP_TEST(prefix_cache_whole_matches_lookup_with_every_position_marked) {
+  // An independent oracle for the memory scan, including ties after
+  // eviction and reuse of a slot. The indexed lookup already knows how
+  // to check image identity, shifted draft tokens and endpoint tags.
+  using Cache = dgpp::sched::PrefixCache;
+  Cache cache({12, 1, 64});
+  std::mt19937 rng(269);
+  for (int round = 0; round < 5000; ++round) {
+    auto ids = counted_prompt(2 + rng() % 48);
+    if (rng() % 2) ++ids[rng() % ids.size()];
+    Cache::Images images;
+    if (rng() % 2) {
+      const int offset = rng() % ids.size();
+      images = cache.image_keys({{offset, 1, 1, 1, std::vector<uint8_t>(3, rng() % 2)}});
+    }
+    std::vector<int64_t> cuts;
+    std::vector<uint64_t> hashes;
+    uint64_t hash = Cache::kSeed;
+    for (int64_t i = 1; i < static_cast<int64_t>(ids.size()); ++i) {
+      hash = Cache::extend_hash(hash, ids[i - 1]);
+      cuts.push_back(i);
+      hashes.push_back(Cache::with_images(hash, i, images));
+    }
+    const int expected = cache.lookup(ids, cuts, hashes, images);
+    const auto hit = cache.whole(ids, images);
+    require(hit.entry == expected && hit.position == (expected < 0 ? 0 : cache.entry(expected).position),
+            "whole lookup diverged at round " + std::to_string(round));
+
+    const int64_t pos = 1 + rng() % (ids.size() - 1);
+    const int64_t tags[] = {Cache::kPromptEnd, -1, ids[pos], ids[pos] + 1};
+    const int slot = cache.acquire_slot();
+    if (cache.insert(ids.data(), pos, slot, round, images, tags[rng() % 4]) < 0)
+      cache.give_back_slot(slot);
+  }
+}
+
+DGPP_TEST(scheduler_prefixCache_wholeEntryCompetesWithDiskByDepth) {
+  // Memory whole-entry lookup and NVMe disk cut lookup compete purely by
+  // depth: a deeper disk cut beats a shallower memory whole entry, and a
+  // deeper memory whole entry beats a shallower disk cut.
+  auto make_disk_world = [&]() {
+    auto engine = std::make_unique<FakeEngine>(/*slots=*/1, /*total_blocks=*/400, /*block_tokens=*/4);
+    engine->set_prefix_arena(/*slots=*/2, /*align=*/1);
+    engine->set_attach_within(false);
+    engine->set_disk(/*pages=*/128, /*blob_pages=*/1, /*min_tokens=*/0, /*latency=*/1);
+    dgpp::sched::AdmissionPolicy pol;
+    pol.prefix_partial_hits = true;
+    pol.prefix_min_tokens = 0;
+    auto sched = std::make_unique<Scheduler>(engine.get(), std::vector<int64_t>{kEos}, 0, pol);
+    return std::pair(std::move(engine), std::move(sched));
+  };
+  // Case 1: disk holds a deeper cut (60) than memory's whole entry (44) -> disk restore wins.
+  {
+    auto [engine, sched] = make_disk_world();
+    auto short_prompt = counted_prompt(41);
+    auto both = short_prompt;
+    both.insert(both.end(), {10, 11, 12, kEos});
+    while (both.size() < 65) both.push_back(900 + static_cast<int64_t>(both.size()));
+    engine->arm(0, {10}, 1);
+    sched->submit(make_cached_request("seed60", both, {60}, 1));
+    settle(*sched, *engine);
+    // Evict seed60 from the 2-slot memory arena while keeping its disk copy,
+    // and populate memory with the 44-token whole entry (cut at 40 + answer to 44).
+    engine->arm(0, {10, 11, 12, kEos}, 8);
+    sched->submit(make_cached_request("mem44", short_prompt, {40}, 8));
+    settle(*sched, *engine);
+    auto probe = both;
+    probe.push_back(7777);
+    const int64_t restores_before = sched->meters().disk_restores;
+    engine->arm(0, {10}, 1);
+    sched->submit(make_cached_request("probe_disk", probe, {60}, 1));
+    settle(*sched, *engine);
+    require(sched->meters().disk_restores > restores_before &&
+                attach_slot_of(engine->op_stream(), "X:0:60@") >= 0,
+            "a deeper disk cut beats a shallower memory whole entry: " + engine->op_stream());
+  }
+  // Case 2: memory holds a deeper whole entry (44) than disk's cut (20) -> memory whole entry wins.
+  {
+    auto [engine, sched] = make_disk_world();
+    auto short_prompt = counted_prompt(41);
+    engine->arm(0, {10}, 1);
+    sched->submit(make_cached_request("seed20", short_prompt, {20}, 1));
+    settle(*sched, *engine);
+    // Evict seed20 from memory while keeping its disk copy, leaving mem44 in memory.
+    engine->arm(0, {10, 11, 12, kEos}, 8);
+    sched->submit(make_cached_request("mem44", short_prompt, {40}, 8));
+    settle(*sched, *engine);
+    auto probe = short_prompt;
+    probe.insert(probe.end(), {10, 11, 12, kEos, 500, 501});
+    const int64_t restores_before = sched->meters().disk_restores;
+    engine->arm(0, {10}, 1);
+    sched->submit(make_cached_request("probe_mem", probe, {20}, 1));
+    settle(*sched, *engine);
+    require(sched->meters().disk_restores == restores_before &&
+                attach_slot_of(engine->op_stream(), "X:0:44@") >= 0,
+            "a deeper memory whole entry beats a shallower disk cut: " + engine->op_stream());
+  }
+}
+
 // ---- randomized workloads on a fake with the real pool's bookkeeping (2026-11-13) ----
 namespace {
 // Every arena slot's token ids and blocks, every open request's ids and
@@ -5790,6 +6068,11 @@ class LedgerEngine : public FakeEngine {
   int64_t behind_snapshots = 0;
   int64_t attaches = 0, within_attaches = 0;
   int64_t pool_blocks_in_use() const override { return in_use_; }
+  int64_t prefix_mtp_position(int slot) const override {
+    if (!lookahead_) return -1;
+    const Snapshot& s = arena_.at(slot);
+    return s.position - (s.next < 0);
+  }
 
   int32_t prefill(int req, const std::vector<int64_t>& prompt) override {
     const int32_t token = FakeEngine::prefill(req, prompt);
@@ -5821,16 +6104,18 @@ class LedgerEngine : public FakeEngine {
       }
       ++attaches;
       Row row;
-      for (int64_t i = 0; i < p / kBlock; ++i) row.blocks.push_back(share(s.blocks[static_cast<size_t>(i)]));
-      if (p % kBlock != 0) row.blocks.push_back(acquire("an attach's copy of the block its position falls in"));
+      const bool catchup = lookahead_ && p == s.position && s.next < 0;
+      for (int64_t i = 0; i < (p - catchup) / kBlock; ++i)
+        row.blocks.push_back(share(s.blocks[static_cast<size_t>(i)]));
+      if (p % kBlock != 0 || catchup) row.blocks.push_back(acquire("an attach's writable block"));
       rows_[req] = std::move(row);
     }
     const int32_t token = FakeEngine::prefill_cached(req, prompt, plan);
-    if (plan->snap_taken) take(req, plan->snap_slot, plan->snap_position, /*cut=*/true);
-    if (plan->body_snap_taken) take(req, plan->body_snap_slot, plan->body_snap_position, /*cut=*/true);
-    if (plan->head_snap_taken) take(req, plan->head_snap_slot, plan->head_snap_position, /*cut=*/true);
+    if (plan->snap_taken) take(req, plan->snap_slot, plan->snap_position, /*consumed_next=*/true);
+    if (plan->body_snap_taken) take(req, plan->body_snap_slot, plan->body_snap_position, /*consumed_next=*/true);
+    if (plan->head_snap_taken) take(req, plan->head_snap_slot, plan->head_snap_position, /*consumed_next=*/true);
     if (plan->tools_snap_taken)
-      take(req, plan->tools_snap_slot, plan->tools_snap_position, /*cut=*/true);
+      take(req, plan->tools_snap_slot, plan->tools_snap_position, /*consumed_next=*/true);
     return token;
   }
   void reserve(int req, int64_t tokens) override {
@@ -5845,12 +6130,14 @@ class LedgerEngine : public FakeEngine {
     row.ids.insert(row.ids.end(), out.begin(), out.end());
     const auto result = hop_results_.find(req);
     if (armed && result != hop_results_.end() && result->second.status == PrefixHopStatus::kStored)
-      take(req, hop.first, hop.second, /*cut=*/false);
+      take(req, hop.first, hop.second, /*consumed_next=*/false);
     return out;
   }
   void prefix_snapshot(int req, int slot, int64_t position) override {
     FakeEngine::prefix_snapshot(req, slot, position);
-    take(req, slot, position, /*cut=*/false);
+    // A normal graph step embeds the pending token. Leave the snapshot
+    // before the first step one row behind, as for a one-token completion.
+    take(req, slot, position, /*consumed_next=*/position > rows_.at(req).prompt);
   }
   // Behind the position: the entry's tokens are the request's first
   // `position` (the ledger's row holds every token the steps returned, the
@@ -5859,7 +6146,7 @@ class LedgerEngine : public FakeEngine {
   bool prefix_snapshot_behind(int req, int slot, int64_t position, int rows_behind) override {
     drop(slot);
     if (!FakeEngine::prefix_snapshot_behind(req, slot, position, rows_behind)) return false;
-    take(req, slot, position, /*cut=*/false);
+    take(req, slot, position, /*consumed_next=*/false);
     ++behind_snapshots;
     return true;
   }
@@ -5896,7 +6183,7 @@ class LedgerEngine : public FakeEngine {
     std::vector<int> blocks;  // the whole blocks, by reference
     int partial = -1;         // its own copy
     int64_t position = 0;
-    int64_t next = -1;        // the token a prefill cut's draft row consumed
+    int64_t next = -1;        // the token the snapshot's draft row consumed
   };
   int acquire(const char* what) {
     require(in_use_ < total_, std::string("ledger: the pool is overdrawn by ") + what);
@@ -5925,7 +6212,7 @@ class LedgerEngine : public FakeEngine {
     if (it->second.partial >= 0) unref(it->second.partial);
     arena_.erase(it);
   }
-  void take(int req, int slot, int64_t position, bool cut) {
+  void take(int req, int slot, int64_t position, bool consumed_next) {
     const Row& row = rows_.at(req);
     require(position > 0 && position < static_cast<int64_t>(row.ids.size()),
             "ledger: a snapshot at " + std::to_string(position) + " past the request's committed tokens");
@@ -5934,7 +6221,7 @@ class LedgerEngine : public FakeEngine {
     Snapshot s;
     s.position = position;
     s.ids.assign(row.ids.begin(), row.ids.begin() + position);
-    if (cut && lookahead_ && position < row.prompt) s.next = row.ids[static_cast<size_t>(position)];
+    if (consumed_next && lookahead_) s.next = row.ids[static_cast<size_t>(position)];
     for (int64_t i = 0; i < position / kBlock; ++i) s.blocks.push_back(share(row.blocks[static_cast<size_t>(i)]));
     if (position % kBlock != 0) s.partial = acquire("a snapshot's copy of its partial block");
     arena_[slot] = std::move(s);
@@ -5947,6 +6234,50 @@ class LedgerEngine : public FakeEngine {
   std::map<int, Snapshot> arena_;
 };
 }  // namespace
+
+DGPP_TEST(scheduler_prefixCache_rollingDraftChecksThePendingTokenAtAndBetweenCuts) {
+  for (bool cut : {false, true}) {
+    for (bool match : {false, true}) {
+      LedgerEngine engine(1, 64, 6, /*lookahead=*/true, 1, /*attach_within=*/false);
+      dgpp::sched::AdmissionPolicy policy;
+      policy.prefix_partial_hits = true;
+      Scheduler sched(&engine, {}, 0, policy);
+      auto prompt = counted_prompt(17);
+      engine.arm(0, {10, 11, 12, 13}, 4);
+      sched.submit(make_cached_request("seed", prompt, {16}, 4));
+      sched.run_to_completion();
+      prompt.insert(prompt.end(), {10, 11, 12, match ? 13 : 14, 15});
+      std::vector<int64_t> cuts{16};
+      if (cut) cuts.push_back(20);
+      engine.arm(0, {16}, 1);
+      sched.submit(make_cached_request("follow", prompt, cuts, 1));
+      sched.run_to_completion();
+      require(sched.meters().prefix_tokens_saved == (match ? 20 : 16),
+              "only the saved draft's pending token can resume at 20: " + engine.op_stream());
+      engine.audit();
+    }
+  }
+}
+
+DGPP_TEST(scheduler_prefixCache_admissionChargesTheAlignedDraftCopy) {
+  // The seed pins two blocks. The continuation reserves three, sharing
+  // only the first, and needs one rolling block. At four we must evict.
+  for (int blocks : {4, 5}) {
+    LedgerEngine engine(1, blocks, 4, /*lookahead=*/true, 1, /*attach_within=*/false);
+    dgpp::sched::AdmissionPolicy policy;
+    policy.prefix_partial_hits = true;
+    Scheduler sched(&engine, {}, 0, policy);
+    engine.arm(0, {10}, 1);
+    sched.submit(make_cached_request("seed", counted_prompt(8), {}, 1));
+    sched.run_to_completion();
+    engine.arm(0, {11}, 1);
+    sched.submit(make_cached_request("follow", counted_prompt(10), {}, 1));
+    sched.run_to_completion();
+    require(sched.meters().prefix_tokens_saved == (blocks == 4 ? 0 : 8),
+            "only attach when the private draft block fits: " + engine.op_stream());
+    engine.audit();
+  }
+}
 
 DGPP_TEST(scheduler_prefixCache_rechecksCapacityAfterEvictingTheTools) {
   // Seven blocks for the request, two partial copies at 17 and 21, and one
@@ -6093,7 +6424,7 @@ DGPP_TEST(scheduler_prefixCache_randomConversationsWhoseAnswersEndInsideSteps) {
   // (no attach inside one) and whose steps return one to four tokens: the
   // EOS falls anywhere in a step, with tokens behind it that the scheduler
   // drops. A next turn carries the earlier answer through its EOS (the
-  // marker a template writes there, a boundary of the new prompt) and a new
+  // marker most templates write there, a boundary of the new prompt) and a new
   // tail. Beside them repeats, edits, cancels, opt-outs, capped answers,
   // one to three slots, small arenas and pools. The ledger holds every
   // token the steps returned, so a snapshot behind a step at the wrong
@@ -6113,12 +6444,14 @@ DGPP_TEST(scheduler_prefixCache_randomConversationsWhoseAnswersEndInsideSteps) {
     const int slots = pick(1, 3);
     const bool lookahead = rng() % 2 != 0;
     const int step_tokens = pick(1, 4);
+    const bool marks_answers =
+        seed % 2 != 0;             // else the template writes no marker behind an answer
     const int reach = pick(1, 3);  // the rows behind its position the engine reaches when it declares any
     LedgerEngine engine(slots, slots * 70 + pick(0, 60), pick(4, 12), lookahead, step_tokens, /*attach_within=*/false,
                         declared ? reach : 0);
     dgpp::sched::AdmissionPolicy policy;
     policy.prefix_tail_snapshots = key;
-    policy.prefix_partial_hits = rng() % 2 != 0;  // nothing to attach inside: the engine does not declare it
+    policy.prefix_partial_hits = rng() % 2 != 0;  // whole entries only
     policy.prefix_head_snapshots = rng() % 2 != 0;
     policy.prefix_min_tokens = rng() % 2 != 0 ? 8 : 0;
     Scheduler sched(&engine, {kEos}, 0, policy);
@@ -6157,14 +6490,15 @@ DGPP_TEST(scheduler_prefixCache_randomConversationsWhoseAnswersEndInsideSteps) {
         const Scheduler::Result* r = sched.find(earlier.id);
         if (kind >= 5 && r != nullptr && !r->generated.empty()) {
           // The answer as a template writes it back: its tokens, then the
-          // turn's end where the EOS stood (a capped answer gets one too).
+          // turn's end where the EOS stood (a capped answer gets one too), on
+          // half the seeds without a cut there.
           // Now and then the client returns only a part of it.
           size_t take = r->generated.size();
           if (rng() % 8 == 0) take = rng() % (r->generated.size() + 1);
           prompt.insert(prompt.end(), r->generated.begin(), r->generated.begin() + static_cast<long>(take));
           if (take == r->generated.size()) {
             if (prompt.back() != kEos) prompt.push_back(kEos);
-            boundaries.push_back(static_cast<int64_t>(prompt.size()) - 1);
+            if (marks_answers) boundaries.push_back(static_cast<int64_t>(prompt.size()) - 1);
           }
         }
       }
@@ -6292,14 +6626,32 @@ DGPP_TEST(prefix_cache_image_identity_and_partial_prefixes) {
   require(cache.find_exact(ids.data(), 9, hash(9, repeated), repeated) == inside,
           "a snapshot inside an image retains its whole identity");
   require(cache.find_exact(ids.data(), 8, hash(8, repeated), repeated) == at, "image-start hit");
+  require(cache.whole(ids, repeated).entry == after, "a whole entry holds the same image");
+  require(cache.whole(ids).entry == before, "a whole entry with an image needs the image");
+  // An image starting at the entry's exact position participates in whole() identity.
+  const std::vector<int64_t> to_nine(ids.begin(), ids.begin() + 9);
+  require(cache.whole(to_nine, repeated).entry == at,
+          "a whole entry ending at an image start matches with the same image");
+  require(cache.whole(to_nine).entry == before,
+          "a whole entry ending at an image start misses without the image");
+  const int plain_at = cache.insert(ids.data(), 8, cache.take_free_slot(), 5, {});
+  require(plain_at >= 0, "text-only entry at image start is distinct");
+  require(cache.whole(to_nine).entry == plain_at,
+          "a prompt without an image matches the text-only entry at 8");
+  require(cache.whole(to_nine, repeated).entry == at,
+          "a prompt with an image at 8 matches the image entry, not the text-only entry");
   images[0].rgb.back() ^= 1;
   auto changed = cache.image_keys(images);
   require(cache.lookup(ids, {4, 8, 9, 16}, {hash(4, changed), hash(8, changed), hash(9, changed), hash(16, changed)},
                        changed) == before, "changed pixels reuse only the earlier text prefix");
+  require(cache.whole(ids, changed).entry == before,
+          "changed pixels at an entry's end are not the entry's");
   // Deliberately collide the image hashes: byte comparison must still refuse.
   changed[0].hash = red[0].hash;
   require(cache.find_exact(ids.data(), 16, hash(16, changed), changed) < 0,
           "image hash collisions cannot produce a cache hit");
+  require(cache.whole(ids, changed).entry == before,
+          "image hash collisions cannot produce a whole-entry hit");
   images[0].rgb.back() ^= 1;
   std::swap(images[0].width, images[0].height);
   auto reshaped = cache.image_keys(images);
@@ -6318,7 +6670,7 @@ DGPP_TEST(prefix_cache_image_identity_and_partial_prefixes) {
   const int occupied = cache.take_free_slot();
   require(cache.insert(ids.data(), 16, occupied, 5, repeated) < 0, "same image entry deduplicates");
   cache.give_back_slot(occupied);
-  for (int i = 0; i < 4; ++i) require(cache.evict_lru() >= 0, "image entries remain evictable");
+  for (int i = 0; i < 5; ++i) require(cache.evict_lru() >= 0, "image entries remain evictable");
   require(cache.live_entries() == 0 && red[0].input->rgb.back() == 123,
           "eviction releases entries without invalidating a request's image key");
 }

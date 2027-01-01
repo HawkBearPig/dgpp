@@ -45,6 +45,28 @@ DGPP_TEST(verify_schedule_drawn_uses_only_previously_tested_prefixes) {
   for (float v : fresh) require(std::isfinite(v), "unobserved probabilities are finite");
 }
 
+DGPP_TEST(verify_schedule_wide_feeds_keep_the_three_draft_packed_grid) {
+  constexpr int options[] = {0, 1, 2, 3, 4, 5, 6, 7};
+  require(dgpp::verify_finish_limit(options, 7, 1) == 0, "a pending target needs no extra draft");
+  require(dgpp::verify_finish_limit(options, 7, 3) == 2, "finish the remaining three tokens");
+  require(dgpp::verify_finish_limit(options, 3, 9) == 3, "a fresh feed has three valid drafts");
+  require(dgpp::verify_finish_limit(options, 7, 0) == 7, "unknown output budget");
+
+  for (int depth : {5, 6, 7}) {
+    for (bool reuse : {false, true}) {
+      int shared = 0;
+      const int count = dgpp::scheduled_graph_variants(8, depth, 8 * (1 + depth), depth + 1,
+                                                        true, &shared, reuse, true, 3);
+      int packed = 0;
+      for (int k : {1, 2, 3, 4, 6, 8})
+        packed += static_cast<int>(dgpp::verify_rows_totals(k, 3, 32).size());
+      const int copies = reuse ? 1 : 2;
+      require(shared == copies * packed, "size every packed three-draft executable");
+      require(count - shared == copies * (8 * (depth + 2) + 6), "reserve one hold-width graph per scalar slot");
+    }
+  }
+}
+
 DGPP_TEST(verify_schedule_three_drafts_pack_uneven_requests_and_restore_the_full_block) {
   for (int k : {2, 3, 4, 6, 8}) {
     const auto totals = dgpp::verify_rows_totals(k, 3, 32);
@@ -703,6 +725,24 @@ DGPP_TEST(verify_schedule_degenerate_block) {
   std::vector<float> c(1, logit(0.99));
   require(dgpp::scheduled_verify_depth(c.data(), 1, 9.0f, lam) == 1,
           "a single confident draft is worth verifying");
+}
+
+DGPP_TEST(verify_schedule_sparse_finish_keeps_the_first_graph_that_can_finish) {
+  const std::vector<int> depths{0, 2, 5, 7};
+  const int expected[] = {7, 0, 2, 2, 5, 5, 5, 7, 7, 7};
+  std::array<float, 7> logits;
+  logits.fill(30.f);
+  const float* conf = logits.data();
+  for (int left = 0; left <= 9; ++left) {
+    const int cap = dgpp::verify_finish_limit(depths, 7, left);
+    const int best = dgpp::scheduled_verify_best_option(&conf, 1, 7, 9.5f, .02f, nullptr, depths, 0, cap);
+    require(best >= 0 && depths[best] == expected[left], "wrong finish graph for sparse depths");
+  }
+  require(dgpp::verify_finish_limit(depths, 4, 4) == 4, "never authorize an unavailable draft");
+  logits.fill(-30.f);
+  const int cap = dgpp::verify_finish_limit(depths, 7, 5);
+  require(dgpp::scheduled_verify_best_option(&conf, 1, 7, 9.5f, .02f, nullptr, depths, 0, cap) == 0,
+          "a weak prefix may still choose a cheaper graph");
 }
 
 DGPP_TEST(verify_schedule_solo_budget_and_batch_handoff) {

@@ -38,6 +38,12 @@ slices and projection formats. Nano selects experts by adding the routing
 bias after the sigmoid. Its draft reads a separately normalized shortcut
 from the residual before attention.
 
+On Flash TP4, [optional long-prompt precision settings](docs/nemochonk_plan.md#optional-precision-for-long-text-prefill)
+let a single text pass use MXFP8 projections and a blocked GDP recurrence.
+The WY build compiles the [FlashInfer b12x GDP prepare and recurrence kernels](https://github.com/local-inference-lab/flashinfer/blob/2aedcc95d37a518792762a38cb3b4ab0b090b892/flashinfer/experimental/b12x/sequence/gdp_prefill/_cute_kernels.py).
+dgpp supplies the single-sequence tile tables, convolution history and
+checkpoint placement. Both settings can affect subsequent generation.
+
 The attention, weight-placement and state examples below describe
 GLM-5.3-Flash unless another family is named. Qwen's GDN/QSA/GR/PLE
 operators are documented in [its architecture study](docs/qwen38_flash_next_plan.md),
@@ -1921,7 +1927,7 @@ bitwise comparisons.
 
 ## 8. Prefix cache
 
-The prefix cache reuses exact session snapshots at valid prefill cuts.
+The prefix cache reuses saved session state for matching token prefixes.
 `src/sched/prefix_cache.*` tracks token prefixes, ownership and eviction;
 `src/engine/prefix_arena.hpp` stores model snapshots. Each model supplies
 snapshot, attach and release operations, so snapshot size and cache
@@ -1944,10 +1950,18 @@ into the request's slot and shares the immutable blocks.
 structural boundaries in prompt token IDs. Prefill cuts at their
 pool-aligned positions and at the regular chunk boundaries. For GLM's
 `kpool=4`, a boundary at `b` maps to
-`floor(b / kpool) * kpool`. Lookup considers only the new prompt's valid
-cuts. An attach followed by suffix prefill therefore uses the same chunk
-sequence as a cold prefill, preserving its arithmetic. Merely matching
-token IDs at an arbitrary position would not establish that property.
+`floor(b / kpool) * kpool`. Lookup considers the new prompt's valid
+cuts. With `engine.prefix_partial_hits` off, suffix prefill always starts
+at a cut. An exact repeat can also use a saved prompt endpoint to recover
+logits without any suffix prefill. Only the exact repeat can use that entry.
+
+With `engine.prefix_partial_hits` on (the default), families whose cached
+state consists of KV rows alone can open inside a longer memory entry
+(`PrefixCache::shared`). Other families can reuse a whole memory entry
+when the prompt extends it, even if its end falls between cuts
+(`PrefixCache::whole`). This happens when a template places a tool result
+directly after an answer. Both paths can change suffix chunk boundaries
+and hence the arithmetic of prefill.
 
 **Snapshot lifecycle.** A cold prefill saves its deepest reusable cut.
 Prompts of at least four regular chunks also save one earlier chunk cut,
@@ -1983,10 +1997,14 @@ conversation to three such probes per turn, and lost none with the floor.
 DeepSeek's bounded prefill retains the original policy too: saving an extra
 state would run another decoder span and change its computation.
 
-MTP prefill snapshots also depend on the token immediately after their cut,
-because the shifted draft input has already consumed it. The index checks
-that token before attaching or deduplicating a prefill entry. Decode snapshots
-have no such constraint: their lagging draft state catches up on resume.
+The saved MTP row count determines whether a rolling snapshot at position
+`P` depends on token `ids[P]`. A draft with `P` rows has already consumed
+that token, just as at an intermediate prefill cut. The index checks it
+before attaching or deduplicating the entry. A draft with `P - 1` rows
+catches up on resume using the new suffix's first token. Each reader needs
+a private copy of the block containing row `P - 1` for this write, even
+when the block is full. Admission and NVMe restore reserve the same copy.
+
 Both synchronous and resumable prefill retain ownership of an earlier
 snapshot if later work fails, so cancellation/unwinding can release its blocks.
 
@@ -1999,11 +2017,10 @@ reasoning/template content.
 Cancellation may retain an existing rolling snapshot only when its position
 is within the committed response prefix (prompt plus generated tokens,
 excluding the pending last token). It does not take a fresh retirement
-snapshot. A client that received fewer tokens or changed the rendered
-history still has to match the stored prefix and a valid cut. Retained
-entries use the ordinary arena, block accounting and eviction policy. They
-remain in memory only: cancellation must not start an NVMe spill that pins
-their blocks and prevents live requests from reclaiming capacity.
+snapshot. The same prefix and lookahead checks apply to the history
+that the client actually returns. Retained entries use the ordinary arena,
+block accounting and eviction policy. They remain in memory so live requests
+can reclaim their blocks without waiting for an NVMe spill.
 
 MTP can commit past an aligned position in one step. The scheduler can
 arm a post-row snapshot for that position; the engine reconstructs it

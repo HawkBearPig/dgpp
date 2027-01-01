@@ -217,7 +217,7 @@ shapes: the first prompt after a boot walks its ramp from
 and get smaller chunks each. A cache hit at one of the prompt's cuts
 reproduces the walk that made the entry, which is why a restored entry
 answers like the in-memory one. A
-[hit inside an entry](prefix-cache.md#hits-inside-an-entry) starts its
+[hit past the prompt's cuts](prefix-cache.md#hits-inside-an-entry) starts its
 suffix at the attach position, so its chunks differ from the cold walk's.
 
 A transcript comparison across boots, restarts or concurrent clients is

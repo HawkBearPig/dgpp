@@ -291,6 +291,9 @@ struct DFlash2Weights {
     Exl3Matrix head;
     int64_t head_row0 = 0;
     const int32_t* d2t = nullptr;
+    // Ergo's rank-256 Markov successors in head-row order, packed
+    // [head.rows/32,128,32] BF16 pairs in place of succ_codebook.
+    const uint32_t* succ_pairs = nullptr;
   };
   Exl3 x;
   void* arena = nullptr;

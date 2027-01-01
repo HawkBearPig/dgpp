@@ -176,6 +176,28 @@ void check_padded_slices() {
   }
 }
 
+void check_projection_groups() {
+  using namespace dgpp::nemo;
+  const int32_t lengths[] = {32, 33, 43, 31, 42, 32, 34};
+  dgpp::RowRun run{};
+  run.span_lens = lengths;
+  run.num_spans = 7;
+  run.T = 247;
+  const ProjectionGroups groups(run, flash);
+  check(groups.split() && groups.wide.size() == 3 && groups.rows == 152, "wide row count");
+  const auto& r = groups.wide;
+  check(r[0].first == 32 && r[0].count == 76 && r[0].packed == 0 &&
+        r[1].first == 139 && r[1].count == 42 && r[1].packed == 76 &&
+        r[2].first == 213 && r[2].count == 34 && r[2].packed == 118, "wide projection offsets");
+  check(!ProjectionGroups(run, Config::flash_config(3)).split(), "three-rank projection groups");
+  run.decode_spans = 1;
+  check(!ProjectionGroups(run, flash).split(), "mixed verification keeps its spans");
+  run.decode_spans = 0;
+  run.num_spans = 4;
+  run.T = 139;
+  check(!ProjectionGroups(run, flash).split(), "already adjacent readers");
+}
+
 void check_index_plan(int world) {
   using namespace dgpp::nemo;
   struct Stripes : dgpp::BoundaryReducer {
@@ -285,6 +307,49 @@ void check_message_order(const dgpp::serve::NemoChonkFrontend& frontend) {
   reject({user, calls, a, b, user, a}, "messages[5]");
   reject({reply, user}, "messages[0]");
   reject({user, reply}, "final user message or tool result");
+}
+
+void check_reasoning(const dgpp::serve::NemoChonkFrontend& frontend) {
+  using dgpp::minijson::parse;
+  const auto tokens_of = [&](const char* json) { return frontend.prepare_chat(parse(json).root).tokens; };
+  const auto plain = tokens_of(
+      R"({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":"Hello."},{"role":"user","content":"Next"}]})");
+  check(tokens_of(R"({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","reasoning_content":"","content":"Hello."},{"role":"user","content":"Next"}]})") ==
+            plain,
+        "empty reasoning_content must not emit [THINK][/THINK]");
+  check(tokens_of(R"({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","reasoning_content":null,"content":"Hello."},{"role":"user","content":"Next"}]})") ==
+            plain,
+        "null reasoning_content must not emit [THINK][/THINK]");
+  // Splitting a single Tekken token across parts must not change the prompt.
+  const auto with_array = tokens_of(R"({"messages":[
+    {"role":"user","content":"Hi"},
+    {"role":"assistant","reasoning_content":"Plan.","content":[
+      {"type":"text","text":"Hel"},{"type":"text","text":""},{"type":"text","text":"lo."}]},
+    {"role":"user","content":"Next"}]})");
+  const auto with_string = tokens_of(
+      R"({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","reasoning_content":"Plan.","content":"Hello."},{"role":"user","content":"Next"}]})");
+  check(with_array == with_string, "split assistant text must tokenize as a single string");
+  const auto reasoning_only = tokens_of(
+      R"({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","reasoning_content":"Plan.","content":""},{"role":"user","content":"Next"}]})");
+  check(std::find(reasoning_only.begin(), reasoning_only.end(), 34) != reasoning_only.end() &&
+            std::find(reasoning_only.begin(), reasoning_only.end(), 35) != reasoning_only.end(),
+        "reasoning-only turn emits [THINK]...[/THINK]");
+  bool rejected = false;
+  try {
+    (void)tokens_of(
+        R"({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","reasoning_content":123,"content":"Hello."},{"role":"user","content":"Next"}]})");
+  } catch (const std::invalid_argument& e) {
+    rejected = std::string_view(e.what()).find("messages[1]") != std::string_view::npos;
+  }
+  check(rejected, "non-string reasoning_content must be refused");
+  bool bad_part = false;
+  try {
+    (void)tokens_of(
+        R"({"messages":[{"role":"user","content":"Hi"},{"role":"assistant","content":[{"type":"image_url","image_url":{"url":"x"}}]},{"role":"user","content":"Next"}]})");
+  } catch (const std::invalid_argument& e) {
+    bad_part = std::string_view(e.what()).find("messages[1]") != std::string_view::npos;
+  }
+  check(bad_part, "non-text assistant content part must be refused");
 }
 
 // Mirror GenerationService::parse_chat(): parse raw OpenAI string arguments
@@ -464,6 +529,7 @@ int main(int argc, char** argv) try {
     check_nano_layout();
     return 0;
   }
+  check_projection_groups();
   check_index_plan(2);
   check_index_plan(3);
   check_index_plan(4);
@@ -477,20 +543,99 @@ int main(int argc, char** argv) try {
   static_assert(Flash::last_chain_requests(3, 8, 32) == 8);
   static_assert(Flash::last_chain_requests(3, 4, 12) == 4);
   static_assert(Flash::last_chain_requests(3, 1, 3) == 1);
+  static_assert(Flash::next_solo_depth(5, 0) == 2);
+  static_assert(Flash::next_solo_depth(5, 2) == 3);
+  static_assert(Flash::next_solo_depth(7, 6) == 7);
+  static_assert(Flash::batch_chain_limit(dgpp::nemo::Config::flash_config(4), 7) == 3);
+  static_assert(Flash::batch_chain_limit(dgpp::nemo::Config::flash_config(4), 2) == 2);
+  static_assert(Flash::batch_chain_limit(dgpp::nemo::Config::flash_config(3), 5) == 5);
+  static_assert(Flash::greedy_row_ms(131071, 2.2f) == 2.2f);
+  static_assert(Flash::greedy_row_ms(131072, 2.2f) == 6.5f);
+  static_assert(Flash::greedy_row_ms(524288, 7.f) == 7.f);
+  static_assert(Flash::grow_solo_chain(false, 1, 1, 131071));
+  static_assert(!Flash::grow_solo_chain(false, 7, 7, 131072));
+  static_assert(!Flash::grow_solo_chain(false, 10, 5, 524288));
+  static_assert(Flash::grow_solo_chain(false, 10, 6, 524288));
+  static_assert(Flash::grow_solo_chain(false, 8, 5, 131072));
+  static_assert(Flash::grow_solo_chain(true, 7, 3, 524288));
+  static_assert(!Flash::grow_solo_chain(false, 0, 0));
+  static_assert(!Flash::grow_solo_chain(false, 24, 7));
+  static_assert(Flash::grow_solo_chain(false, 18, 11));
+  static_assert(!Flash::grow_solo_chain(true, 6, 6));
+  static_assert(!Flash::grow_solo_chain(true, 7, 2));
+  static_assert(Flash::grow_solo_chain(true, 7, 3));
+  static_assert(Flash::grow_solo_chain(true, 8, 4));
+  static_assert(!Flash::grow_solo_chain(true, 10, 4));
+  static_assert(Flash::sampled_chain_limit(2, {}, {}) == 2);
+  static_assert(Flash::sampled_chain_limit(7, {}, {}) == 3);
+  static_assert(Flash::sampled_chain_limit(7, {16, 16, 16, 15, 1}, {16, 15, 15, 14, 0}) == 5);
+  static_assert(Flash::sampled_chain_limit(4, {16, 16, 16, 15, 1}, {16, 15, 15, 14, 0}) == 4);
+  static_assert(Flash::sampled_chain_limit(7, {16, 16, 16, 15, 1}, {16, 15, 11, 4, 0}) == 4);
+  static_assert(Flash::sampled_chain_limit(7, {16, 16, 8, 8, 8, 8}, {16, 15, 8, 7, 5, 4}) == 7);
+  using dgpp::nemo::Prefill;
+  static_assert(!Prefill::eligible(2048) && !Prefill::eligible(4095) && !Prefill::eligible(8193));
+  static_assert(Prefill::eligible(4096) && Prefill::eligible(12288) && Prefill::eligible(16384));
+  static_assert(!Prefill::eligible(20480));
+  const auto cfg4 = dgpp::nemo::Config::flash_config();
+  check(Prefill::bytes({}, cfg4, 8192) == 0, "no extra default prefill memory");
+  const auto mx_bytes = Prefill::bytes({.mxfp8 = true}, cfg4, 8192);
+  check(Prefill::bytes({.mxfp8 = true}, cfg4, 16384) == mx_bytes + size_t{2} * 8192 * 5632 * 33 / 32,
+        "independent MXFP8 activation buffers");
+  for (auto cfg : {dgpp::nemo::Config::flash_config(3), dgpp::nemo::Config::nano_config(4)}) {
+    try {
+      (void)Prefill::bytes({.mxfp8 = true}, cfg, 8192);
+      throw std::runtime_error("MXFP8 prefill accepted unsupported model");
+    } catch (const std::invalid_argument&) {}
+  }
+  if (!Prefill::wy_available()) {
+    try {
+      (void)Prefill::bytes({.wy = true}, cfg4, 8192);
+      throw std::runtime_error("WY accepted without build support");
+    } catch (const std::invalid_argument&) {}
+  }
   const int chunk = Flash::prefill_chunk_tokens();
-  for (int size : {1024, 2048, 3072, 4096}) {
+  for (int size : {1024, 2048, 3072, 4096, 8192, 16384}) {
     Flash::set_prefill_chunk_tokens(size);
     check(Flash::prefill_chunk_tokens() == size, "prefill planning width");
+    check(Flash::prefix_chunk_tokens() == std::min(4096, size), "cache cut independent of wide compute");
   }
-  for (int size : {0, 512, 1152, 5120}) {
+  for (int size : {0, 512, 1152, 17408}) {
     try {
       Flash::set_prefill_chunk_tokens(size);
       throw std::runtime_error("invalid prefill width accepted");
     } catch (const std::invalid_argument&) {
-      check(Flash::prefill_chunk_tokens() == 4096, "invalid width changed planning");
+      check(Flash::prefill_chunk_tokens() == 16384, "invalid width changed planning");
     }
   }
   Flash::set_prefill_chunk_tokens(chunk);
+  {
+    Flash::PrefillCursor cursor{};
+    cursor.end = 8192;
+    cursor.cuts = {4096};
+    check(Flash::can_checkpoint(cursor, 8192), "retain the middle cut inside a full final pass");
+    check(!Flash::can_checkpoint(cursor, 4096), "a smaller budget must yield at the cut");
+    cursor.next = 4096;
+    cursor.end = 12288;
+    cursor.cuts = {8192};
+    check(!Flash::can_checkpoint(cursor, 8192), "respect a fixed budget grid after attachment");
+    cursor.relative_budget = true;
+    check(Flash::can_checkpoint(cursor, 8192), "use the full relative budget after attachment");
+    cursor.next = 0;
+    cursor.end = 8192;
+    cursor.cuts = {4096, 6144};
+    check(!Flash::can_checkpoint(cursor, 8192), "do not bypass another boundary");
+    cursor.next = 16384;
+    cursor.end = 32768;
+    cursor.cuts = {4096, 28672};
+    cursor.cut_index = 1;
+    check(Flash::can_checkpoint(cursor, 16384), "checkpoint after a previous pass");
+    ++cursor.end;
+    check(!Flash::can_checkpoint(cursor, 16384), "unaligned end");
+    --cursor.end;
+    std::vector<dgpp::ImageInput> images(1);
+    cursor.images = &images;
+    check(!Flash::can_checkpoint(cursor, 16384), "keep the image walk separate");
+  }
   namespace nemo = dgpp::nemo;
   std::string error;
   const bool nano = argc == 3 && std::string_view(argv[2]) == "--nano";
@@ -549,9 +694,10 @@ int main(int argc, char** argv) try {
     check(tok.decode(got, false) == doc.root.at("rendered").as_string(), "wrong prompt decode");
     ++count;
   }
-  check(count >= 16, "empty or incomplete Tekken fixture");
+  check(count >= 19, "empty or incomplete Tekken fixture");
   check_opening(frontend);
   check_message_order(frontend);
+  check_reasoning(frontend);
   check_call_text(frontend, tok);
   check_tools(tok);
   return 0;

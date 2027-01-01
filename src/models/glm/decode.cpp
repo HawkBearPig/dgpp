@@ -8,6 +8,7 @@
 #include "common/cuda_check.hpp"
 #include "common/log.hpp"
 #include "engine/pool_exhausted.hpp"
+#include "engine/prefix_blocks.hpp"
 #include "engine/graph_batch_mapping.hpp"
 #include "kernels/dsa.hpp"
 #include "kernels/glm_mhc_launch.hpp"
@@ -572,9 +573,8 @@ GlmDiagnosticModel::Outputs GlmDiagnosticModel::session_prefill_resume(
   for (int64_t id : suffix_ids)
     if (id < 0 || id >= cfg_.vocab_size)
       throw std::invalid_argument("session_prefill_resume: token id out of range");
-  // A close-time snapshot leaves the draft block one row behind (row P0-1
-  // wants tok_{P0}, the suffix's first token): catch it up through the
-  // decode-path draft, whose row is exactly that one.
+  // A draft one row behind needs the first suffix token. Attach gave
+  // this request a private block for the catch-up write to row P0-1.
   if (mtp_ && mtp_pos_[static_cast<size_t>(req)] == P0 - 1) {
     stage_image_embeddings(P0, P0 + 1);
     (void)session_draft(req, std::vector<int64_t>{suffix_ids[0]});
@@ -792,20 +792,7 @@ void GlmDiagnosticModel::session_attach(int req, const void* src,
       DGPP_CUDA_OK(cudaMemcpyAsync(dstt, d, tail_bytes, cudaMemcpyDeviceToDevice, stream_));
       d += tail_bytes;
     }
-    const int64_t block_tokens = dsa_cfg_.block_tokens;
-    const int64_t n_full = meta.position / block_tokens;
-    if (static_cast<int64_t>(meta.full_blocks.size()) != n_full)
-      throw std::invalid_argument("session_attach: block list does not match the position");
-    if (!pool_.share_blocks_into(req, meta.full_blocks.data(), n_full, stream_))
-      throw std::runtime_error("session_attach: could not share the prefix blocks");
-    if (meta.position % block_tokens != 0) {
-      if (meta.partial_block < 0)
-        throw std::invalid_argument("session_attach: the snapshot lacks its partial block");
-      if (!pool_.ensure_request_blocks(req, meta.position, stream_))
-        throw std::runtime_error("session_attach: cache pool exhausted");
-      const int32_t* row = pool_.request_table_row(req);
-      pool_.copy_block_contents(meta.partial_block, row[n_full], stream_);
-    }
+    attach_prefix_blocks(pool_, req, meta, dsa_cfg_.block_tokens, mtp_, stream_);
   }
   session_pos_[static_cast<size_t>(req)] = meta.position;
   push_position(req);
