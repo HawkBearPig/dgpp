@@ -58,6 +58,7 @@
 #include "engine/decode_outputs.hpp"
 #include "engine/logits_storage.hpp"
 #include "engine/pool_exhausted.hpp"
+#include "engine/prefix_blocks.hpp"
 #include "engine/prefill_batch.hpp"
 #include "engine/graph_batch_mapping.hpp"
 #include "engine/prefill_cursor.hpp"
@@ -1331,9 +1332,8 @@ typename SessionModel<D>::Outputs SessionModel<D>::session_prefill_resume(
     if (id < 0 || id >= vocab_size_) throw std::invalid_argument("session_prefill_resume: token id out of range");
   if (derived().has_pool() && !derived().pool().ensure_request_blocks(req, P0 + n, stream_))
     throw std::runtime_error("session_prefill_resume: the cache pool cannot cover the prompt");
-  // A close-time snapshot leaves the draft block one row behind (row P0-1
-  // wants tok_{P0}, the suffix's first token): catch it up through the
-  // decode-path draft, whose row is exactly that one.
+  // A draft one row behind needs the first suffix token. Attach gave
+  // this request a private block for the catch-up write to row P0-1.
   if (mtp_ && mtp_pos_[static_cast<size_t>(req)] == P0 - 1) (void)session_draft(req, std::vector<int64_t>{suffix_ids[0]});
   if (mtp_ && mtp_pos_[static_cast<size_t>(req)] != P0)
     throw std::logic_error("session_prefill_resume: the draft block's row counter is not at the attach position");
@@ -1700,21 +1700,8 @@ void SessionModel<D>::session_attach(int req, const void* src, const SessionSnap
     mtp_pos_[static_cast<size_t>(req)] = meta.mtp_position;
     push_mtp_position(req);
   }
-  if (derived().has_pool()) {
-    auto& pool = derived().pool();
-    const int64_t n_full = meta.position / block_tokens_;
-    if (static_cast<int64_t>(meta.full_blocks.size()) != n_full)
-      throw std::invalid_argument("session_attach: block list does not match the position");
-    if (!pool.share_blocks_into(req, meta.full_blocks.data(), n_full, stream_))
-      throw std::runtime_error("session_attach: could not share the prefix blocks");
-    if (meta.position % block_tokens_ != 0) {
-      if (meta.partial_block < 0) throw std::invalid_argument("session_attach: the snapshot lacks its partial block");
-      if (!pool.ensure_request_blocks(req, meta.position, stream_))
-        throw std::runtime_error("session_attach: cache pool exhausted");
-      const int32_t* row = pool.request_table_row(req);
-      pool.copy_block_contents(meta.partial_block, row[n_full], stream_);
-    }
-  }
+  if (derived().has_pool())
+    attach_prefix_blocks(derived().pool(), req, meta, block_tokens_, mtp_, stream_);
   if constexpr (requires { derived().attach_windows(req, meta.position, meta.window_blocks); })
     derived().attach_windows(req, meta.position, meta.window_blocks);
   session_pos_[static_cast<size_t>(req)] = meta.position;

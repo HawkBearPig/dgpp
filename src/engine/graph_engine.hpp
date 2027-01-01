@@ -1955,6 +1955,7 @@ class GraphEngineAdapter final : public sched::SchedulerEngine {
   int64_t prefix_position(int slot) const override {
     return arena_.filled(slot) ? arena_.position(slot) : -1;
   }
+  int64_t prefix_mtp_position(int slot) const override { return arena_.mtp_position(slot); }
   sched::SchedulerEngine::PrefixEngineStats prefix_engine_stats() const override {
     sched::SchedulerEngine::PrefixEngineStats st;
     st.snapshots = arena_.snapshots();

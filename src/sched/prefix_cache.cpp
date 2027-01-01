@@ -194,6 +194,30 @@ PrefixCache::Shared PrefixCache::shared(const std::vector<int64_t>& prompt, cons
   return best;
 }
 
+PrefixCache::Shared PrefixCache::whole(const std::vector<int64_t>& prompt,
+                                       const Images& images) const {
+  Shared best;
+  for (size_t i = 0; i < entries_.size(); ++i) {
+    const Entry& e = entries_[i];
+    // As in find_exact, take the first compatible entry in index order.
+    // Prompt endpoints belong only to the exact-repeat logits path.
+    if (!e.live || e.next_token == kPromptEnd || e.position <= best.position ||
+        e.position >= static_cast<int64_t>(prompt.size()))
+      continue;
+    // Reject diverging entries in O(1) before comparing the shared prefix from token 0.
+    if (e.ids.back() != prompt[static_cast<size_t>(e.position - 1)]) continue;
+    if (e.next_token >= 0 && e.next_token != prompt[static_cast<size_t>(e.position)]) continue;
+    if (!std::equal(e.ids.begin(), e.ids.end(), prompt.begin())) continue;
+    // An image that starts at the position counts, as in find_exact.
+    if (e.images.size() != image_count(images, e.position) ||
+        !std::equal(e.images.begin(), e.images.end(), images.begin(), same_image_key))
+      continue;
+    best.entry = static_cast<int>(i);
+    best.position = e.position;
+  }
+  return best;
+}
+
 PrefixCache::Nearest PrefixCache::nearest(const std::vector<int64_t>& prompt, const Images& images) const {
   Nearest best;
   for (size_t i = 0; i < entries_.size(); ++i) {

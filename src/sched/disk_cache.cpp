@@ -612,7 +612,10 @@ DiskCache::Adopted DiskCache::restore(
     const int64_t n_full = cfg_.block_tokens > 0 ? position / cfg_.block_tokens : 0;
     const bool partial = cfg_.block_tokens > 0 && position % cfg_.block_tokens != 0;
     const int64_t run = cfg_.blob_pages + static_cast<int64_t>(ids_pages);
-    bool ok = position > 0 && static_cast<int64_t>(block_pages.size()) == n_full && partial == (partial_page >= 0) &&
+    // Older rolling snapshots could contain a shifted draft row without
+    // recording its input. Its token cannot be recovered from the prefix.
+    bool ok = position > 0 && !(mtp_position == position && next_token < 0) &&
+              static_cast<int64_t>(block_pages.size()) == n_full && partial == (partial_page >= 0) &&
               static_cast<int>(ids_pages) == ids_pages_for(position) && in_range(blob_page) &&
               blob_page + run <= cfg_.pages;
     // The pages this entry claims, against the index so far AND against

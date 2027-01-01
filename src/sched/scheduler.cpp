@@ -1,6 +1,7 @@
 #include "sched/scheduler.hpp"
 
 #include "engine/pool_exhausted.hpp"
+#include "engine/prefix_blocks.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -304,17 +305,22 @@ Scheduler::PrefixPlan Scheduler::plan_prefix(const Request& r) const {
   // prefilled cold beside an entry that shared 1.7K to 12.4K of their first
   // tokens, 37 % of all the prompt tokens it computed; the prompts parted
   // from the entries inside a message). Deeper than the cut's entry, and at
-  // least one block: below that nothing comes by reference.
-  if (policy_.prefix_partial_hits && prefix_info_.attach_within) {
+  // least one block inside an entry: below that nothing comes by reference.
+  // An engine that opens an entry at its own position only can still take a
+  // whole one that ends at no cut: the end of an answer, where the template
+  // writes no marker behind it. Looking there adds no stop to the walk.
+  if (policy_.prefix_partial_hits) {
+    const bool within = prefix_info_.attach_within;
     const uint64_t inserts = cache_.inserts();
     const int64_t evictions = cache_.stats().evictions;
     if (r.shared_inserts != inserts ||
         (r.shared_evictions != evictions && r.shared.entry >= 0 && !cache_.entry(r.shared.entry).live))
-      r.shared = cache_.shared(r.spec.prompt, r.cache_images);
+      r.shared = within ? cache_.shared(r.spec.prompt, r.cache_images)
+                        : cache_.whole(r.spec.prompt, r.cache_images);
     r.shared_inserts = inserts;
     r.shared_evictions = evictions;
     if (r.shared.entry >= 0 && r.shared.position > plan.attach_position &&
-        r.shared.position >= std::max<int64_t>(1, prefix_info_.block_tokens)) {
+        (!within || r.shared.position >= std::max<int64_t>(1, prefix_info_.block_tokens))) {
       plan.attach_entry = r.shared.entry;
       plan.attach_position = r.shared.position;
     }
@@ -453,8 +459,10 @@ bool Scheduler::ensure_free_blocks(int64_t need, const std::string& id) {
 int64_t Scheduler::new_blocks(const Request& r, const PrefixPlan& plan) const {
   int64_t blocks = reserve_blocks(r);
   const int64_t bt = prefix_info_.block_tokens;
-  if (plan.attach_entry >= 0 && bt > 0)
-    blocks -= plan.attach_position / bt;  // the full blocks come shared
+  if (plan.attach_entry >= 0 && bt > 0) {
+    const int slot = cache_.entry(plan.attach_entry).slot;
+    blocks -= shared_prefix_blocks(plan.attach_position, bt, engine_->prefix_mtp_position(slot));
+  }
   // The pool blocks the cache takes on top of the reservation (the soak's
   // sweep of 2026-09-05 found the admission one block short of them): the
   // cut entry's private partial-block copy, and one block of headroom for
@@ -877,10 +885,10 @@ void Scheduler::admit(int arrival) {
     }
   } else {
     // The prefix cache's plan (M7): attach to the deepest matching entry at
-    // one of the prompt's cuts, or deeper inside an entry the prompt shares
-    // more with, and save the deepest cut plus an earlier document cut for
-    // long prompts. The deepest cut gets an arena slot first; a full arena
-    // may skip the extra snapshot.
+    // one of the prompt's cuts, or deeper: inside an entry the prompt shares
+    // more with, or at the end of a whole one it starts with. Save the
+    // deepest cut plus an earlier document cut for long prompts. The deepest
+    // cut gets an arena slot first; a full arena may skip the extra snapshot.
     const PrefixPlan plan = plan_prefix(r);
     auto cuts = cut_boundaries(r);
     SchedulerEngine::PrefixPrefill pp;
@@ -1632,7 +1640,12 @@ void Scheduler::retire(int arrival, Result::Status status,
       if (gen > 0)
         ids.insert(ids.end(), r.generated.begin(), r.generated.begin() + gen);
       if (static_cast<int64_t>(ids.size()) == position) {
-        const int e = cache_.insert(ids.data(), position, slot, ticks_, r.cache_images, -1, r.spec.cache_key);
+        // A graph step can advance the draft through the pending token.
+        // Use the saved counter, including when we kept an older rolling
+        // snapshot. A lagging draft will take the new suffix's first token.
+        const int64_t next_token = engine_->prefix_mtp_position(slot) == position
+                                       ? r.generated.at(static_cast<size_t>(gen)) : -1;
+        const int e = cache_.insert(ids.data(), position, slot, ticks_, r.cache_images, next_token, r.spec.cache_key);
         if (e >= 0) {
           kept = true;
           ++cache_.stats().close_entries;
@@ -2450,16 +2463,23 @@ void Scheduler::free_arena_slot(int slot) {
   cache_.give_back_slot(slot);
 }
 
-// An attach inside an entry, at INFO beside the miss it replaces: where the
-// request opened and how deep the entry it opened on stands.
+// An attach past the prompt's cuts — inside an entry or on a whole off-cut
+// entry — at INFO beside the miss it replaces.
 void Scheduler::log_prefix_within(const Request& r, const PrefixPlan& plan) const {
   if (plan.attach_entry < 0) return;
   const PrefixCache::Entry& e = cache_.entry(plan.attach_entry);
-  if (plan.attach_position >= e.position) return;
-  DGPP_LOG_INFO(
-      "sched: request '{}' prefix cache hit inside an entry — opened at {} of the prompt's {} "
-      "tokens on the entry at position {}",
-      r.spec.id, plan.attach_position, r.spec.prompt.size(), e.position);
+  if (plan.attach_position < e.position) {
+    DGPP_LOG_INFO(
+        "sched: request '{}' prefix cache hit inside an entry — opened at {} of the prompt's {} "
+        "tokens on the entry at position {}",
+        r.spec.id, plan.attach_position, r.spec.prompt.size(), e.position);
+  } else if (e.next_token != PrefixCache::kPromptEnd &&
+             !std::binary_search(r.cuts.begin(), r.cuts.end(), plan.attach_position)) {
+    DGPP_LOG_INFO(
+        "sched: request '{}' prefix cache hit off-cut — opened at {} of the prompt's {} "
+        "tokens on the whole entry",
+        r.spec.id, plan.attach_position, r.spec.prompt.size());
+  }
 }
 
 // A miss, explained at INFO: the live log of an agent session
@@ -2658,7 +2678,8 @@ bool Scheduler::start_restore(int disk_entry, Request& r) {
   const int64_t need = n_full + (bt > 0 && position % bt != 0 ? 1 : 0);
   // The request must be admissible once attached: its reservation less
   // the full blocks the entry shares, beside the entry's own blocks.
-  if (need + std::max<int64_t>(0, reserve_blocks(r) - n_full) + 1 > engine_->pool_blocks_total()) return false;
+  const int64_t shared = shared_prefix_blocks(position, bt, mtp_position);
+  if (need + std::max<int64_t>(0, reserve_blocks(r) - shared) + 1 > engine_->pool_blocks_total()) return false;
   const int slot = acquire_arena_slot(r.spec.id);
   if (slot < 0) {
     ++cache_.stats().skipped_no_slot;

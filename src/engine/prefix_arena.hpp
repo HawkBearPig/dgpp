@@ -69,6 +69,11 @@ class PrefixArena {
       throw std::logic_error("PrefixArena: slot " + std::to_string(slot) + " is empty");
     return metas_[static_cast<size_t>(slot)].position;
   }
+  int64_t mtp_position(int slot) const {
+    if constexpr (requires { model_->mtp_enabled(); meta(slot).mtp_position; })
+      if (model_->mtp_enabled()) return meta(slot).mtp_position;
+    return -1;
+  }
 
   // A live session's state at its current (pool-aligned) position into
   // `slot`, replacing what the slot held. `expected_position` (>= 0) is

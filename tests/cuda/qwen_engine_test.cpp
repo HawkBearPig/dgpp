@@ -466,6 +466,47 @@ DGPP_TEST(qwen_engines_world_of_one_request_bound_preserves_mtp_and_slot_reuse) 
   check_qwen_request_bound(dgpp::LatentFormat::kBf16);
 }
 
+DGPP_TEST(qwen_engines_rolling_mtp_prefix_requires_the_pending_token) {
+  const auto cfg = qwenfx::test_config();
+  const std::string dir = "qwen_engine_rolling_prefix_fixture";
+  qwenfx::write_fixture_for(cfg, dir);
+  auto buses = start_world(1, kPort + 23);
+  QwenModel model(cfg, dir, 128, 1024, QwenResidency::Resident, nullptr, 0, 1, 2, true, 8);
+  uint16_t* scratch = nullptr;
+  DGPP_CUDA_OK(cudaHostAlloc(&scratch, sizeof(uint16_t) * dgpp::kPickScratchElems(1), cudaHostAllocDefault));
+  {
+    GraphEngineAdapter<QwenModel> graph(&model, buses[0].get(), 0, 1, scratch,
+        cfg.vocab_size, wait_timeout_ms(), 2, nullptr, nullptr, 0, nullptr, 8, 1);
+    // A multi-token budget lets the graph prepare a draft. Make every
+    // first pick an EOS so retirement saves exactly those 16 target rows.
+    std::vector<int64_t> eos;
+    for (int i = 0; i < cfg.vocab_size; ++i) eos.push_back(i);
+    dgpp::sched::AdmissionPolicy policy;
+    policy.prefix_partial_hits = true;
+    dgpp::sched::Scheduler sched(&graph, eos, 0, policy);
+    dgpp::sched::SchedulerRequest request;
+    request.id = "seed";
+    request.prompt = smoke_tokens(cfg, 16, 17);
+    request.max_steps = 5;
+    sched.submit(request);
+    sched.run_to_completion();
+    const auto pending = sched.find("seed")->generated.at(0);
+    request.max_steps = 1;
+    request.prompt.insert(request.prompt.end(), {(pending + 1) % cfg.vocab_size, 11});
+    request.id = "changed";
+    sched.submit(request);
+    sched.run_to_completion();
+    require(sched.meters().prefix_hits == 0, "the cached draft consumed a different token");
+    request.prompt[16] = pending;
+    request.id = "matched";
+    sched.submit(request);
+    sched.run_to_completion();
+    require(sched.meters().prefix_tokens_saved == 16, "a matching draft allows the off-cut hit");
+    graph.drain();
+  }
+  DGPP_CUDA_OK(cudaFreeHost(scratch));
+}
+
 DGPP_TEST(qwen_engines_fp8_attention_preserves_mtp_graph_and_slot_reuse) {
   struct RestoreAttention {
     ~RestoreAttention() { QwenModel::set_native_attention(false, false); }
@@ -1113,6 +1154,7 @@ DGPP_TEST(qwen_engines_loopback_world_2_wide_mtp_slot_reuse_and_continuation) {
         graph.reserve(1, 17);
         require(model.session_draft_position(1) == 15, "prefix completion ran an extra draft");
         graph.prefix_snapshot(1, 0, 16);
+        require(graph.prefix_mtp_position(0) == 15, "the snapshot lost the draft lag");
         graph.close(1);
         graph.configure_output_budget(1, kSteps + 1);
         std::vector<int32_t> resumed{graph.prefill_cached(1, long_prompt, &plan)};
