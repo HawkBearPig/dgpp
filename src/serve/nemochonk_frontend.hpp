@@ -2,6 +2,7 @@
 
 #include "serve/generation_service.hpp"
 #include "serve/image_inputs.hpp"
+#include "text/call_text.hpp"
 #include "text/chat_template.hpp"
 #include "text/tokenizer.hpp"
 
@@ -181,7 +182,7 @@ class NemoChonkFrontend final : public ModelFrontend {
             } else {
               if (!args.is_object())
                 throw std::invalid_argument("NemoChonk tool arguments require an object");
-              literal(text::Value::from_minijson(args).to_json(false));
+              literal(text::format_call_arguments(args, /*compact=*/false));
             }
           }
         }

@@ -285,6 +285,7 @@ an equal value, the template receives the model's own text for it. Key order,
 spacing and escapes do not matter. If the client changes a value, the
 template formats the client's arguments. The server skips both storage
 and lookup when a number would round to a different value in the key.
+In that case the prompt keeps the client's original digits for that number.
 
 The memory lives on rank 0, holds up to 8 MiB of calls and forgets the least
 recently used first. A restart empties it. Amazon Ergo and NemoChonk

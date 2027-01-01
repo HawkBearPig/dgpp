@@ -7,6 +7,41 @@
 #include "text/json_grammar.hpp"
 
 namespace dgpp::text {
+namespace {
+
+void append_argument(std::string& out, const minijson::Value& v, bool compact) {
+  if (!v.is_object() && !v.is_array()) {
+    if (!v.double_spelling().empty() && !json_numbers_round_trip(v))
+      out += v.double_spelling();
+    else
+      out += json_text_of(v);
+    return;
+  }
+  const char* separator = compact ? "," : ", ";
+  out += v.is_object() ? '{' : '[';
+  bool first = true;
+  for (const auto& member : v.members()) {
+    if (!first) out += separator;
+    first = false;
+    out += Value::string_value(member.key).to_json(false);
+    out += compact ? ":" : ": ";
+    append_argument(out, member.value, compact);
+  }
+  for (const auto& item : v.items()) {
+    if (!first) out += separator;
+    first = false;
+    append_argument(out, item, compact);
+  }
+  out += v.is_object() ? '}' : ']';
+}
+
+}  // namespace
+
+std::string format_call_arguments(const minijson::Value& arguments, bool compact) {
+  std::string out;
+  append_argument(out, arguments, compact);
+  return out;
+}
 
 CallTextMemory::CallTextMemory(size_t max_bytes) : max_bytes_(max_bytes) {}
 

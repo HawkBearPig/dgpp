@@ -461,6 +461,10 @@ void check_call_text(const dgpp::serve::NemoChonkFrontend& frontend, const dgpp:
       return Value::make_object({Member{"messages", Value::make_array({std::move(user), std::move(assistant), std::move(tool)})}});
     };
     const auto unrecalled_tokens = frontend.prepare_chat(build_turn(client_args.root)).tokens;
+    const auto precise = parse(R"({"id":18446744073709551614,"v":[0.10000000000000001,1.00e1]})");
+    check(frontend.render_chat(build_turn(precise.root)).find(
+              R"([ARGS]{"id": 18446744073709551614, "v": [0.10000000000000001, 10.0]})") != std::string::npos,
+          "unrecalled arguments retain exact numbers and normal mapping spacing");
     check(std::search(unrecalled_tokens.begin(), unrecalled_tokens.end(), emitted.begin(), emitted.end()) ==
               unrecalled_tokens.end(),
           "without recall, reordered client arguments diverge from emitted tokens");

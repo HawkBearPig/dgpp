@@ -3,6 +3,7 @@
 #include <stdexcept>
 #include <utility>
 
+#include "text/call_text.hpp"
 #include "text/chat_template.hpp"
 #include "text/tokenizer.hpp"
 
@@ -157,18 +158,16 @@ void turn(Builder* b, std::string_view role, const JValue* message, std::string_
         if (!name_value.is_defined()) refuse("Ergo tool call has no name");
         const JValue* arguments = function->find("arguments");
         b->control(ErgoPrompt::Control::kCallOpen);
-        if (arguments != nullptr && arguments->is_string() && !arguments->as_string().empty()) {
-          // The arguments as the client's own JSON text.
-          b->text("{\"name\":" + name_value.to_json(/*ensure_ascii=*/false) + ",\"arguments\":" +
-                  std::string(arguments->as_string()) + "}");
+        std::string args;
+        if (arguments && arguments->is_string() && !arguments->as_string().empty()) {
+          args = arguments->as_string();
+        } else if (arguments && arguments->is_object()) {
+          args = format_call_arguments(*arguments, /*compact=*/true);
         } else {
-          TValue args = arguments ? TValue::from_minijson(*arguments) : TValue::undefined();
-          if (!args.truthy()) args = TValue::map_value({});
-          TValue::Members body;
-          body.emplace_back("name", name_value);
-          body.emplace_back("arguments", std::move(args));
-          b->text(TValue::map_value(std::move(body)).to_json(kCompact));
+          const auto value = arguments ? TValue::from_minijson(*arguments) : TValue::undefined();
+          args = value.truthy() ? value.to_json(kCompact) : "{}";
         }
+        b->text("{\"name\":" + name_value.to_json(false) + ",\"arguments\":" + args + "}");
         b->control(ErgoPrompt::Control::kCallClose);
       }
   } else {

@@ -319,6 +319,10 @@ DGPP_TEST(ergo_history_call_with_the_models_own_arguments_is_the_reply_again) {
   // writes a mapping compactly.
   require(shared(next_prompt(R"({"n":2,"is":"the"})")) == through_reply.size(),
           "a mapping in the model's own key order writes the reply's tokens again");
+  const auto precise = next_prompt(R"({"n":18446744073709551614,"v":[0.10000000000000001,1.00e1]})");
+  require(tok.decode(precise, false).find(R"("arguments":{"n":18446744073709551614,"v":[0.10000000000000001,10.0]})") !=
+              std::string::npos,
+          "the compact mapping preserves numbers that would otherwise round");
 
   // A call the model wrote with other spacing is not what the template
   // writes from its arguments, so the parser hands out no text for it.
