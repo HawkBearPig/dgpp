@@ -34,6 +34,32 @@ void check_snapshots(Model& model, int vocab) {
   const std::vector<int64_t> cuts{block, hop, block + 16};
   const std::vector<int64_t> peer(prompt.begin(), prompt.begin() + 8);
 
+  // At a block boundary a one-row draft lag puts catch-up in the last
+  // full block. A second reader must not rewrite the first one's draft KV.
+  const std::vector<int64_t> aligned(prompt.begin(), prompt.begin() + block);
+  const auto resume = [&](bool with_peer, bool caught_up) {
+    (void)model.session_prefill(0, aligned);
+    if (caught_up) (void)model.session_draft(0, {8});
+    arena.snapshot(0, 0, block);
+    model.session_close(0);
+    arena.attach(0, 0);
+    if (with_peer) arena.attach(1, 0);
+    require(model.kv_blocks_in_use() == (caught_up ? 1 : with_peer ? 3 : 2),
+            "only a writable final block needs a private copy per reader");
+    arena.release(0);
+    (void)model.session_prefill_resume(0, {8, 9, 10, 11}, {});
+    if (with_peer) (void)model.session_prefill_resume(1, {caught_up ? 8 : 7, 9, 10, 11}, {});
+    auto draft = model.session_draft(0, {42});
+    model.session_close(0);
+    if (with_peer) model.session_close(1);
+    require(model.kv_blocks_in_use() == 0, "aligned attach leaked a block");
+    return draft.logits;
+  };
+  for (const bool caught_up : {false, true}) {
+    const auto solo = resume(false, caught_up);
+    require(bitwise(solo, resume(true, caught_up)), "peer changed the first reader's draft logits");
+  }
+
   // At the first block boundary, the snapshot pins an existing block. The
   // two later partial-block copies must be skipped when the peer holds the
   // other half of the pool. Both failures must unwind the full-block pin.

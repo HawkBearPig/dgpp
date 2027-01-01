@@ -1,6 +1,7 @@
 #include "sched/scheduler.hpp"
 
 #include "engine/pool_exhausted.hpp"
+#include "engine/prefix_blocks.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -458,8 +459,10 @@ bool Scheduler::ensure_free_blocks(int64_t need, const std::string& id) {
 int64_t Scheduler::new_blocks(const Request& r, const PrefixPlan& plan) const {
   int64_t blocks = reserve_blocks(r);
   const int64_t bt = prefix_info_.block_tokens;
-  if (plan.attach_entry >= 0 && bt > 0)
-    blocks -= plan.attach_position / bt;  // the full blocks come shared
+  if (plan.attach_entry >= 0 && bt > 0) {
+    const int slot = cache_.entry(plan.attach_entry).slot;
+    blocks -= shared_prefix_blocks(plan.attach_position, bt, engine_->prefix_mtp_position(slot));
+  }
   // The pool blocks the cache takes on top of the reservation (the soak's
   // sweep of 2026-09-05 found the admission one block short of them): the
   // cut entry's private partial-block copy, and one block of headroom for
@@ -2675,7 +2678,8 @@ bool Scheduler::start_restore(int disk_entry, Request& r) {
   const int64_t need = n_full + (bt > 0 && position % bt != 0 ? 1 : 0);
   // The request must be admissible once attached: its reservation less
   // the full blocks the entry shares, beside the entry's own blocks.
-  if (need + std::max<int64_t>(0, reserve_blocks(r) - n_full) + 1 > engine_->pool_blocks_total()) return false;
+  const int64_t shared = shared_prefix_blocks(position, bt, mtp_position);
+  if (need + std::max<int64_t>(0, reserve_blocks(r) - shared) + 1 > engine_->pool_blocks_total()) return false;
   const int slot = acquire_arena_slot(r.spec.id);
   if (slot < 0) {
     ++cache_.stats().skipped_no_slot;

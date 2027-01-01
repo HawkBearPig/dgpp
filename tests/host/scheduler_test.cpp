@@ -6068,8 +6068,10 @@ class LedgerEngine : public FakeEngine {
       }
       ++attaches;
       Row row;
-      for (int64_t i = 0; i < p / kBlock; ++i) row.blocks.push_back(share(s.blocks[static_cast<size_t>(i)]));
-      if (p % kBlock != 0) row.blocks.push_back(acquire("an attach's copy of the block its position falls in"));
+      const bool catchup = lookahead_ && p == s.position && s.next < 0;
+      for (int64_t i = 0; i < (p - catchup) / kBlock; ++i)
+        row.blocks.push_back(share(s.blocks[static_cast<size_t>(i)]));
+      if (p % kBlock != 0 || catchup) row.blocks.push_back(acquire("an attach's writable block"));
       rows_[req] = std::move(row);
     }
     const int32_t token = FakeEngine::prefill_cached(req, prompt, plan);
@@ -6218,6 +6220,26 @@ DGPP_TEST(scheduler_prefixCache_rollingDraftChecksThePendingTokenAtAndBetweenCut
               "only the saved draft's pending token can resume at 20: " + engine.op_stream());
       engine.audit();
     }
+  }
+}
+
+DGPP_TEST(scheduler_prefixCache_admissionChargesTheAlignedDraftCopy) {
+  // The seed pins two blocks. The continuation reserves three, sharing
+  // only the first, and needs one rolling block. At four we must evict.
+  for (int blocks : {4, 5}) {
+    LedgerEngine engine(1, blocks, 4, /*lookahead=*/true, 1, /*attach_within=*/false);
+    dgpp::sched::AdmissionPolicy policy;
+    policy.prefix_partial_hits = true;
+    Scheduler sched(&engine, {}, 0, policy);
+    engine.arm(0, {10}, 1);
+    sched.submit(make_cached_request("seed", counted_prompt(8), {}, 1));
+    sched.run_to_completion();
+    engine.arm(0, {11}, 1);
+    sched.submit(make_cached_request("follow", counted_prompt(10), {}, 1));
+    sched.run_to_completion();
+    require(sched.meters().prefix_tokens_saved == (blocks == 4 ? 0 : 8),
+            "only attach when the private draft block fits: " + engine.op_stream());
+    engine.audit();
   }
 }
 
@@ -6393,7 +6415,7 @@ DGPP_TEST(scheduler_prefixCache_randomConversationsWhoseAnswersEndInsideSteps) {
                         declared ? reach : 0);
     dgpp::sched::AdmissionPolicy policy;
     policy.prefix_tail_snapshots = key;
-    policy.prefix_partial_hits = rng() % 2 != 0;  // nothing to attach inside: the engine does not declare it
+    policy.prefix_partial_hits = rng() % 2 != 0;  // whole entries only
     policy.prefix_head_snapshots = rng() % 2 != 0;
     policy.prefix_min_tokens = rng() % 2 != 0 ? 8 : 0;
     Scheduler sched(&engine, {kEos}, 0, policy);
