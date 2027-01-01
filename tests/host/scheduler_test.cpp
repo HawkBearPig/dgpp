@@ -394,7 +394,7 @@ class FakeEngine : public SchedulerEngine {
     const uint64_t gen = pinned_gen_.at(slot);
     for (int64_t i = 0; i < position / block_tokens_; ++i) b.identities.push_back((gen << 32) | static_cast<uint64_t>(i));
     b.partial_identity = position % block_tokens_ != 0 ? ((gen << 32) | 0xffffu) : 0;
-    b.mtp_position = position;
+    b.mtp_position = std::max<int64_t>(0, prefix_mtp_position(slot));
     return b;
   }
   void disk_spill_begin(const dgpp::sched::SchedulerEngine::DiskSpill& sp) override {
@@ -6032,6 +6032,11 @@ class LedgerEngine : public FakeEngine {
   int64_t behind_snapshots = 0;
   int64_t attaches = 0, within_attaches = 0;
   int64_t pool_blocks_in_use() const override { return in_use_; }
+  int64_t prefix_mtp_position(int slot) const override {
+    if (!lookahead_) return -1;
+    const Snapshot& s = arena_.at(slot);
+    return s.position - (s.next < 0);
+  }
 
   int32_t prefill(int req, const std::vector<int64_t>& prompt) override {
     const int32_t token = FakeEngine::prefill(req, prompt);
@@ -6068,11 +6073,11 @@ class LedgerEngine : public FakeEngine {
       rows_[req] = std::move(row);
     }
     const int32_t token = FakeEngine::prefill_cached(req, prompt, plan);
-    if (plan->snap_taken) take(req, plan->snap_slot, plan->snap_position, /*cut=*/true);
-    if (plan->body_snap_taken) take(req, plan->body_snap_slot, plan->body_snap_position, /*cut=*/true);
-    if (plan->head_snap_taken) take(req, plan->head_snap_slot, plan->head_snap_position, /*cut=*/true);
+    if (plan->snap_taken) take(req, plan->snap_slot, plan->snap_position, /*consumed_next=*/true);
+    if (plan->body_snap_taken) take(req, plan->body_snap_slot, plan->body_snap_position, /*consumed_next=*/true);
+    if (plan->head_snap_taken) take(req, plan->head_snap_slot, plan->head_snap_position, /*consumed_next=*/true);
     if (plan->tools_snap_taken)
-      take(req, plan->tools_snap_slot, plan->tools_snap_position, /*cut=*/true);
+      take(req, plan->tools_snap_slot, plan->tools_snap_position, /*consumed_next=*/true);
     return token;
   }
   void reserve(int req, int64_t tokens) override {
@@ -6087,12 +6092,14 @@ class LedgerEngine : public FakeEngine {
     row.ids.insert(row.ids.end(), out.begin(), out.end());
     const auto result = hop_results_.find(req);
     if (armed && result != hop_results_.end() && result->second.status == PrefixHopStatus::kStored)
-      take(req, hop.first, hop.second, /*cut=*/false);
+      take(req, hop.first, hop.second, /*consumed_next=*/false);
     return out;
   }
   void prefix_snapshot(int req, int slot, int64_t position) override {
     FakeEngine::prefix_snapshot(req, slot, position);
-    take(req, slot, position, /*cut=*/false);
+    // A normal graph step embeds the pending token. Leave the snapshot
+    // before the first step one row behind, as for a one-token completion.
+    take(req, slot, position, /*consumed_next=*/position > rows_.at(req).prompt);
   }
   // Behind the position: the entry's tokens are the request's first
   // `position` (the ledger's row holds every token the steps returned, the
@@ -6101,7 +6108,7 @@ class LedgerEngine : public FakeEngine {
   bool prefix_snapshot_behind(int req, int slot, int64_t position, int rows_behind) override {
     drop(slot);
     if (!FakeEngine::prefix_snapshot_behind(req, slot, position, rows_behind)) return false;
-    take(req, slot, position, /*cut=*/false);
+    take(req, slot, position, /*consumed_next=*/false);
     ++behind_snapshots;
     return true;
   }
@@ -6138,7 +6145,7 @@ class LedgerEngine : public FakeEngine {
     std::vector<int> blocks;  // the whole blocks, by reference
     int partial = -1;         // its own copy
     int64_t position = 0;
-    int64_t next = -1;        // the token a prefill cut's draft row consumed
+    int64_t next = -1;        // the token the snapshot's draft row consumed
   };
   int acquire(const char* what) {
     require(in_use_ < total_, std::string("ledger: the pool is overdrawn by ") + what);
@@ -6167,7 +6174,7 @@ class LedgerEngine : public FakeEngine {
     if (it->second.partial >= 0) unref(it->second.partial);
     arena_.erase(it);
   }
-  void take(int req, int slot, int64_t position, bool cut) {
+  void take(int req, int slot, int64_t position, bool consumed_next) {
     const Row& row = rows_.at(req);
     require(position > 0 && position < static_cast<int64_t>(row.ids.size()),
             "ledger: a snapshot at " + std::to_string(position) + " past the request's committed tokens");
@@ -6176,7 +6183,7 @@ class LedgerEngine : public FakeEngine {
     Snapshot s;
     s.position = position;
     s.ids.assign(row.ids.begin(), row.ids.begin() + position);
-    if (cut && lookahead_ && position < row.prompt) s.next = row.ids[static_cast<size_t>(position)];
+    if (consumed_next && lookahead_) s.next = row.ids[static_cast<size_t>(position)];
     for (int64_t i = 0; i < position / kBlock; ++i) s.blocks.push_back(share(row.blocks[static_cast<size_t>(i)]));
     if (position % kBlock != 0) s.partial = acquire("a snapshot's copy of its partial block");
     arena_[slot] = std::move(s);
@@ -6189,6 +6196,30 @@ class LedgerEngine : public FakeEngine {
   std::map<int, Snapshot> arena_;
 };
 }  // namespace
+
+DGPP_TEST(scheduler_prefixCache_rollingDraftChecksThePendingTokenAtAndBetweenCuts) {
+  for (bool cut : {false, true}) {
+    for (bool match : {false, true}) {
+      LedgerEngine engine(1, 64, 6, /*lookahead=*/true, 1, /*attach_within=*/false);
+      dgpp::sched::AdmissionPolicy policy;
+      policy.prefix_partial_hits = true;
+      Scheduler sched(&engine, {}, 0, policy);
+      auto prompt = counted_prompt(17);
+      engine.arm(0, {10, 11, 12, 13}, 4);
+      sched.submit(make_cached_request("seed", prompt, {16}, 4));
+      sched.run_to_completion();
+      prompt.insert(prompt.end(), {10, 11, 12, match ? 13 : 14, 15});
+      std::vector<int64_t> cuts{16};
+      if (cut) cuts.push_back(20);
+      engine.arm(0, {16}, 1);
+      sched.submit(make_cached_request("follow", prompt, cuts, 1));
+      sched.run_to_completion();
+      require(sched.meters().prefix_tokens_saved == (match ? 20 : 16),
+              "only the saved draft's pending token can resume at 20: " + engine.op_stream());
+      engine.audit();
+    }
+  }
+}
 
 DGPP_TEST(scheduler_prefixCache_rechecksCapacityAfterEvictingTheTools) {
   // Seven blocks for the request, two partial copies at 17 and 21, and one

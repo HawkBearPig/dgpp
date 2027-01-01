@@ -1637,7 +1637,12 @@ void Scheduler::retire(int arrival, Result::Status status,
       if (gen > 0)
         ids.insert(ids.end(), r.generated.begin(), r.generated.begin() + gen);
       if (static_cast<int64_t>(ids.size()) == position) {
-        const int e = cache_.insert(ids.data(), position, slot, ticks_, r.cache_images, -1, r.spec.cache_key);
+        // A graph step can advance the draft through the pending token.
+        // Use the saved counter, including when we kept an older rolling
+        // snapshot. A lagging draft will take the new suffix's first token.
+        const int64_t next_token = engine_->prefix_mtp_position(slot) == position
+                                       ? r.generated.at(static_cast<size_t>(gen)) : -1;
+        const int e = cache_.insert(ids.data(), position, slot, ticks_, r.cache_images, next_token, r.spec.cache_key);
         if (e >= 0) {
           kept = true;
           ++cache_.stats().close_entries;

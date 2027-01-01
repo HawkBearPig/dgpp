@@ -143,6 +143,30 @@ DGPP_TEST(disk_cache_aborts_release_records_and_dedupes_identical_entries) {
   require(threw, "identities must cover every full block");
 }
 
+DGPP_TEST(disk_cache_restart_rejects_only_drafts_missing_a_consumed_token) {
+  const auto prompt = counted(10);
+  for (const int64_t draft : {7, 8}) {
+    for (const int64_t next : {-1, 108}) {
+      DiskCache old(config(16)), fresh(config(16));
+      const auto plan = old.begin_spill(prompt.data(), 8, next, {}, draft, identities(2, 100), 0, 1, 1, 0);
+      require(plan.ok, "record written");
+      old.commit_spill(plan.entry);
+      const auto got = fresh.restore(old.serialize(), [&](int64_t, int64_t, void* dst) {
+        std::memcpy(dst, prompt.data(), 8 * sizeof(int64_t));
+        return true;
+      });
+      const bool unsafe = draft == 8 && next < 0;
+      require(got.dropped == unsafe && got.entries == !unsafe, "reject ambiguous shifted draft on restart");
+      const auto hash = PrefixCache::hash_prefix(prompt.data(), 8);
+      require((fresh.lookup(prompt, {8}, {hash}) >= 0) == !unsafe, "safe record survives restart");
+      auto edited = prompt;
+      ++edited[8];
+      require((fresh.lookup(edited, {8}, {hash}) >= 0) == (draft == 7 && next < 0),
+              "an unconstrained lagging draft accepts another continuation");
+    }
+  }
+}
+
 DGPP_TEST(disk_cache_adoption_round_trips_the_committed_index) {
   // Two committed entries sharing two block records (one pinned), a third
   // still spilling: the bytes carry the first two with their pages and

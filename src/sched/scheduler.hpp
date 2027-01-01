@@ -311,6 +311,10 @@ class SchedulerEngine {
     (void)slot;
     throw std::logic_error("SchedulerEngine: this engine has no prefix cache");
   }
+  // Saved MTP row count, or -1 without MTP. A draft level with the
+  // target has embedded the next token. One row behind, it needs to
+  // write that row when the request resumes.
+  virtual int64_t prefix_mtp_position(int /*slot*/) const { return -1; }
   // The prefill with the cache: `boundaries` (absolute positions, ascending)
   // are the request's structural cut positions — the cold chunking cuts at
   // every chunk multiple and at the aligned image of each; attach_slot >= 0
