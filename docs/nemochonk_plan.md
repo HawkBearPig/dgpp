@@ -115,8 +115,8 @@ MoEs and each draft pass.
 
 ## Collectives and compute
 
-The four-rank template uses the write transport over two rails. Like
-DeepSeek-V4.1-Flash-1214 it can wait on the message trailer and switch
+Both four-rank templates use the write transport over two rails. Like
+DeepSeek-V4.1-Flash-1214 they can wait on the message trailer and switch
 wide reductions to reduce-scatter followed by a gather. The bulk path
 pairs segments across rails as in the DeepSeek and Ergo deployments.
 The stream-ordered reducer can start a prefill transfer as soon as the
@@ -362,9 +362,10 @@ groups listed above. Both options preserve the draft head.
 
 ## Adaptive verification
 
-A greedy pass can check up to three proposals after the pending
-token on three ranks and up to seven on four ranks. The scheduler estimates prefix survival from the product of the
-draft probabilities. An extra verification row is worthwhile when its
+In the shipped templates, a greedy pass can check up to three proposals
+after the pending token on three ranks and up to seven on four ranks.
+The scheduler estimates prefix survival from the product of the draft
+probabilities. An extra verification row is worthwhile when its
 expected token gain exceeds what the engine could generate in the same
 time. The template starts with 46.5 ms plus 2.2 ms per target row.
 Each rank updates its rate from the same committed token count and
@@ -381,9 +382,17 @@ the one-draft graph is available.
 
 When the maximum exceeds three, a scalar graph that checks three
 proposals can prepare either three or four for the next pass. A
-greedy request grows to four once at least half of its completed
-three-proposal trials have accepted the whole prefix. A sampled
-request can prepare the fourth after seven completed trials if one
+greedy request normally grows to four once at least half of its
+completed three-proposal trials have accepted the whole prefix.
+From position 131,072, a solo greedy chain on four ranks needs eight
+such trials and 60% acceptance before preparing the fourth. The
+marginal verification cost for choosing depth also has a 6.5 ms floor
+there. A longer draft chain scans the sparse attention index for each
+additional proposal. This policy keeps a single lucky opening from
+making the whole continuation pay for deep speculation. It applies to
+adaptive per-request chains wider than three with history lookup off.
+
+A sampled request can prepare the fourth after seven completed trials if one
 more successful trial would bring its acceptance to at least half.
 This lets the next verification use it immediately if eligible.
 The extra graph needs one free bus ID per slot and graph copy.
@@ -562,9 +571,10 @@ key with its scale. Prefill through 2,048 tokens uses every causal key.
 Rows beyond that threshold use the sparse selector. In decode the
 normalization kernel gates the two BF16 index projections when all
 queries fit the dense prefix. Index keys are written at every position.
-The FP8 selector scores 16 keys against eight heads in each warp. Up to
-four consecutive queries from one request share each index tile. A
-second kernel selects from the score keys and radix histograms, with
+The FP8 selector scores 16 keys against eight heads in each warp.
+Five to eight consecutive queries from one request can share an index
+tile in a small verification batch. Larger Flash groups share tiles
+across up to four rows. Selection uses score keys and radix histograms, with
 the original token position breaking ties. Refinement uses one block
 per query, with 1,024 threads through eight rows, 512 through 32 and
 256 for larger groups. Prefill scores up to 96 queries per launch.
@@ -574,6 +584,15 @@ The eight-head selector stores the inverted sortable FP32 score in
 pass restores that position as the low bits of the comparison key in
 registers. At 96 rows and 1,048,576 positions this saves 384 MiB per
 rank. The 32- and 64-head paths retain their full comparison keys.
+
+With at most eight queries and at least 131,072 visible positions, the
+selector uses the score histogram to find the bin containing the last
+required key. When at most a quarter of the keys lie in that bin or a
+better one, multiple blocks copy those candidates into unused workspace
+rows. Refinement then scans this shorter list. Each entry carries its
+original position for tie breaking. Setting bits by position restores
+ascending output order regardless of which block finished first. Broad
+ties and shorter contexts retain the dense scan.
 
 ### Distributed index selection
 

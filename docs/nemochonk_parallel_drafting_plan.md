@@ -7,8 +7,10 @@ for page selection and synthetic training workloads on the four GB10 nodes.
 
 **Goal.** Improve sampled decode throughput on code, chat, tool calls and long
 agent sessions while preserving the target distribution, native precision and
-1,048,576-token context. Keep the existing [adaptive three-token MTP deployment](../deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json)
-as the baseline and fallback. The main opportunity is to commit more tokens
+1,048,576-token context. The [original baseline](https://github.com/HawkBearPig/dgpp/blob/4552114f39c34422e97839e3ed9d42d220efba88/deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json)
+used three sequential MTP proposals. For new comparisons use the
+[current standard deployment](../deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json)
+with up to seven sequential proposals for a single request. The main opportunity is to commit more tokens
 per expensive target pass by proposing up to seven tokens in parallel.
 
 **Agreed architecture.** Use **eight KV heads** and dynamically selected

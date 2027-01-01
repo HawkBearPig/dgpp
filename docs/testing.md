@@ -608,6 +608,17 @@ a miniature consolidated FFN and compares its intermediate activations
 and outputs with a scalar reference for every rank at one, two and four
 nodes.
 
+The eight-head selector tests compare scores and selected positions
+against a padded 32-head reference. A 512K case checks shared index
+loads, parallel filtering and an all-tied row that retains the full scan.
+
+The Flash CUDA test compares the native GDP checkpoint, live state and
+output bit for bit with separate reference passes. It also checks MXFP8
+activation codes and scale layout. With the [optional WY kernels](nemochonk_plan.md#building-the-optional-wy-kernels),
+it compares an 8,192-token pass and the state at 4,096 tokens with the
+native recurrence. The relative L2 error on output and both state matrices
+must stay below 1%. The convolution histories must match exactly.
+
 With the Nano snapshot available, `nemochonk_nano_test` checks the
 architecture and Tekken prompt format. `nemochonk_nano_forward_test`
 loads the one-node weights and checks prediction, scalar and speculative
