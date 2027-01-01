@@ -14,6 +14,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include <cuda_runtime.h>
@@ -453,40 +454,61 @@ void test_four_groups() {
   }
 }
 
+template <typename T, typename Launch>
+void test_prefill_shape(Rng& rng, const Shape& s, Launch launch) {
+  constexpr int m = 2048 + 37;
+  const auto h = dgpp::exl3_random_matrix(rng, s.n, s.k, s.bits, 0.03f, 1.0f);
+  Device d;
+  d.tiles = upload(h.tiles);
+  d.suh = upload(h.suh);
+  d.svh = upload(h.svh);
+  const auto w = view_of(h, d);
+  const size_t a_stride = s.k + 8, stride = s.n + 32;
+  d.act = upload(make_act(rng, m, s.k, a_stride, 1.0f));
+  // Exercise the production QKV workspace (640 rotated rows), the
+  // split-only fallback and an odd tail. Poison the stride padding too.
+  constexpr bool fp32 = std::is_same_v<T, float>;
+  d.ws_bytes = fp32 ? dgpp::exl3_gemm_ws_bytes(8192, 8192, 2)
+                    : dgpp::exl3_gemm_ws_bytes_for(s.n, s.k) + size_t(m) * s.k * 2;
+  DGPP_CUDA_OK(cudaMalloc(&d.ws, d.ws_bytes));
+  DGPP_CUDA_OK(cudaMemset(d.ws, 0, d.ws_bytes));
+  std::vector<T> ref(m * stride), got(m * stride);
+  T* out = upload(ref);
+  if constexpr (fp32)
+    d.out_f32 = out;
+  else
+    d.out_bf16 = out;
+  const size_t bytes = ref.size() * sizeof(T);
+  auto evaluate = [&](int limit, std::vector<T>& values) {
+    DGPP_CUDA_OK(cudaMemset(out, 0xa5, bytes));
+    for (int r = 0; r < m; r += limit)
+      launch(d.act + r * a_stride, a_stride, w, out + r * stride, std::min(m - r, limit),
+             s.n, s.k, stride, nullptr, d.ws, d.ws_bytes);
+    DGPP_CUDA_OK(cudaMemcpy(values.data(), out, bytes, cudaMemcpyDeviceToHost));
+  };
+  auto check = [&] {
+    evaluate(128, ref);
+    for (int rows : {16, 17, 32, m}) {
+      evaluate(rows, got);
+      if (std::memcmp(ref.data(), got.data(), bytes) != 0)
+        throw std::runtime_error(std::string(s.what) + " disagrees with 128 rows at " + std::to_string(rows));
+    }
+  };
+  check();
+  if constexpr (fp32) {
+    d.ws_bytes = dgpp::exl3_gemm_ws_bytes(s.n, s.k, 1);
+    check();
+  }
+}
+
 void test_prefill() {
   Rng rng(0xd351);
-  constexpr int m = 2048 + 37;
   const Shape shapes[] = {{1024, 4096, 6, "wo_a"}, {1280, 5120, 5, "wq_a"}, {512, 5120, 5, "wkv"},
-                          {5120, 4096, 5, "wo_b"}, {16384, 1280, 5, "wq_b"}};
-  for (const Shape& s : shapes) {
-    const auto h = dgpp::exl3_random_matrix(rng, s.n, s.k, s.bits, 0.03f, 1.0f);
-    Device d;
-    d.tiles = upload(h.tiles);
-    d.suh = upload(h.suh);
-    d.svh = upload(h.svh);
-    const auto w = view_of(h, d);
-    const size_t a_stride = s.k + 8, stride = s.n + 32;
-    d.act = upload(make_act(rng, m, s.k, a_stride, 1.0f));
-    d.ws_bytes = dgpp::exl3_gemm_ws_bytes_for(s.n, s.k) + size_t(m) * s.k * 2;
-    DGPP_CUDA_OK(cudaMalloc(&d.ws, d.ws_bytes));
-    DGPP_CUDA_OK(cudaMemset(d.ws, 0, d.ws_bytes));
-    std::vector<uint16_t> ref(m * stride), got(m * stride);
-    d.out_bf16 = upload(ref);
-    auto evaluate = [&](int limit, std::vector<uint16_t>& values) {
-      DGPP_CUDA_OK(cudaMemset(d.out_bf16, 0xa5, values.size() * 2));
-      for (int r = 0; r < m; r += limit)
-        dgpp::launch_exl3_gemm_bf16(d.act + r * a_stride, a_stride, w, d.out_bf16 + r * stride,
-                                   std::min(m - r, limit), s.n, s.k, stride, nullptr, d.ws, d.ws_bytes);
-      DGPP_CUDA_OK(cudaMemcpy(values.data(), d.out_bf16, values.size() * 2, cudaMemcpyDeviceToHost));
-    };
-    evaluate(128, ref);
-    for (int rows : {16, 32}) {
-      evaluate(rows, got);
-      if (ref != got) throw std::runtime_error(std::string("short decode disagrees with 128 rows: ") + s.what);
-    }
-    evaluate(m, got);
-    if (ref != got) throw std::runtime_error(std::string("prefill disagrees with split decode: ") + s.what);
-  }
+                          {5120, 4096, 5, "wo_b"}, {16384, 1280, 5, "wq_b"},
+                          {8192, 2048, 5, "Ergo O5"}, {8192, 2048, 6, "Ergo O6"}};
+  for (const Shape& s : shapes) test_prefill_shape<uint16_t>(rng, s, dgpp::launch_exl3_gemm_bf16);
+  for (int bits : {5, 6})
+    test_prefill_shape<float>(rng, {2560, 8192, bits, "Ergo QKV"}, dgpp::launch_exl3_gemm_f32);
 }
 
 void test_parity() {

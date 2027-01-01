@@ -48,10 +48,14 @@ inline size_t bus_latency_slot_elems(const net::CollectiveBus& bus) {
 }
 
 struct BusBoundaryReducer final : BoundaryReducer {
-  explicit BusBoundaryReducer(net::CollectiveBus& bus, int timeout_ms = 60000)
+  // A wide replay graph can require a larger physical slot than is useful
+  // for eager folds. Limit the eager chunk consistently for staging,
+  // chunking and the two-chunk crossover to bulk (including gathers).
+  explicit BusBoundaryReducer(net::CollectiveBus& bus, int timeout_ms = 60000,
+                              size_t latency_chunk_bytes = SIZE_MAX)
       : bus_(bus),
         timeout_ms_(timeout_ms),
-        max_elems_(bus_latency_slot_elems(bus)) {}
+        max_elems_(std::min(bus_latency_slot_elems(bus), latency_chunk_bytes / sizeof(uint16_t))) {}
   ~BusBoundaryReducer() override {
     if (probe_buf_) cudaFree(probe_buf_);
   }
@@ -265,7 +269,7 @@ struct BusBoundaryReducer final : BoundaryReducer {
 
   net::CollectiveBus& bus_;
   int timeout_ms_ = 60000;
-  size_t max_elems_ = 0;        // one latency slot, in bf16
+  size_t max_elems_ = 0;        // eager latency chunk in bf16, at most one physical slot
   cudaStream_t stream_ = nullptr;  // the model's stream, when it bound one
   uint16_t* staged_ = nullptr;  // held pre-stage handout, if any
   uint64_t async_id_ = 0;       // the outstanding asynchronous fold, if any

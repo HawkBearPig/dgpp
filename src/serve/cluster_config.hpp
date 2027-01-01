@@ -451,6 +451,9 @@ struct ClusterConfig {
     std::string model_alias = "";  // the served model name: listed, reported and required of requests (empty: the model id)
     int prefill_idle_budget_tokens = 0;  // auto busy: up to 4096 for grouped prefill; explicit busy: same budget
     int prefill_chunk_tokens = 0;        // the most prompt tokens one forward takes; 0: the family's own
+    bool nemochonk_prefill_checkpoint = false;  // keep a 4K cut inside the last Flash TP4 pass
+    bool nemochonk_prefill_wy = false;
+    bool nemochonk_prefill_mxfp8 = false;
     bool decode_attention_runs = true;   // a request's decode rows walk its keys together (the families with that form)
     bool expert_parallel = false;        // whole routed experts per rank (Ergo EP mode)
     int decode_gap_target_ms = sched::kDefaultDecodeGapTargetMs;

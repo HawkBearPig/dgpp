@@ -1096,6 +1096,17 @@ DGPP_TEST(cluster_config_accepts_seven_draft_block) {
               .engine.mtp_schedule_drawn,
           "the schedule for drawn drafts must survive deployment parsing");
   require(c.engine.prefill_chunk_tokens == 0, "the prefill chunk is the family's own unless asked for");
+  require(!c.engine.nemochonk_prefill_wy && !c.engine.nemochonk_prefill_mxfp8, "lossy prefill defaults off");
+  const auto wy = dgpp::serve::parse_cluster_config(engine_json(R"({"nemochonk_prefill_wy":true})"), "wy");
+  const auto mx = dgpp::serve::parse_cluster_config(engine_json(R"({"nemochonk_prefill_mxfp8":true})"), "mx");
+  require(wy.engine.nemochonk_prefill_wy && !wy.engine.nemochonk_prefill_mxfp8 &&
+          mx.engine.nemochonk_prefill_mxfp8 && !mx.engine.nemochonk_prefill_wy, "independent prefill options");
+  require(!refusal(engine_json(R"({"nemochonk_prefill_wy":1})")).empty() &&
+          !refusal(engine_json(R"({"nemochonk_prefill_mxfp8":"true"})")).empty(), "lossy flags must be boolean");
+  require(!c.engine.nemochonk_prefill_checkpoint, "NemoChonk prefill checkpoints default off");
+  require(dgpp::serve::parse_cluster_config(engine_json(R"({"nemochonk_prefill_checkpoint":true})"), "cut")
+              .engine.nemochonk_prefill_checkpoint, "enable the in-pass checkpoint");
+  require(!refusal(engine_json(R"({"nemochonk_prefill_checkpoint":1})")).empty(), "checkpoint must be boolean");
   require(c.engine.decode_attention_runs, "a request's decode rows walk its keys together unless turned off");
   require(!dgpp::serve::parse_cluster_config(engine_json(R"({"decode_attention_runs":false})"), "runs")
                .engine.decode_attention_runs,

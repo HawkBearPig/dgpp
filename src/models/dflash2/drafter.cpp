@@ -1168,10 +1168,16 @@ void DFlash2Drafter::markov_select(int slots, const int* reqs, bool capture) {
     // vocab_begin on: a table that starts at succ_row0 is addressed from
     // where its row 0 would be.
     if (!h_.zero_contributor) {
-      dsv41_dspark_markov_bias(df_logits_, static_cast<int64_t>(QR) * V, step + offset, w_.pred_codebook,
-                               w_.succ_codebook - static_cast<ptrdiff_t>(w_.succ_row0) * rank, rank, h_.vocab_begin, V,
-                               step == 0 ? df_tokens_ : df_markov_prev_, step == 0 ? QR : 1, slots,
-                               df_markov_logits_, V, 1, h_.stream);
+      const auto* tokens = step == 0 ? df_tokens_ : df_markov_prev_;
+      const int stride = step == 0 ? QR : 1;
+      if (w_.x.succ_pairs) {
+        dspark_markov_bias_256(df_logits_ + static_cast<size_t>(step + offset) * V, static_cast<int64_t>(QR) * V,
+                               w_.pred_codebook, w_.x.succ_pairs, V, tokens, stride, slots, df_markov_logits_, h_.stream);
+      } else {
+        dsv41_dspark_markov_bias(df_logits_, static_cast<int64_t>(QR) * V, step + offset, w_.pred_codebook,
+                                 w_.succ_codebook - static_cast<ptrdiff_t>(w_.succ_row0) * rank, rank, h_.vocab_begin, V,
+                                 tokens, stride, slots, df_markov_logits_, V, 1, h_.stream);
+      }
       dflash2_topk_f32(df_markov_logits_, df_markov_ids_, df_markov_scores_, V, slots, K, h_.stream,
                        df_topk_ws_, df_topk_ws_bytes_);
     }

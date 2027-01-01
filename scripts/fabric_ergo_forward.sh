@@ -33,7 +33,7 @@ scope=()
 tuning=0
 for arg in "$@"; do
   case "$arg" in
-    --tune-prefetch|--tune-exl3-slots|--tune-exl3-groups|--tune-decode)
+    --verify-replay|--tune-prefetch|--tune-exl3-slots|--tune-exl3-groups|--tune-decode)
       if (( tuning )); then echo "choose one tuning sweep" >&2; exit 2; fi
       tuning=1
       mode=${arg#--tune-}
@@ -110,7 +110,11 @@ if (( tuning && rc == 0 )); then
   else
     echo "WARN: incomplete RoCE snapshots, counter deltas unavailable" >&2
   fi
-  python3 "$ROOT/scripts/spark_tune.py" "$OUT" --world "$WORLD" --mode "$mode" --json-out "$OUT/$mode.json" || rc=1
+  if [[ "$mode" == --verify-replay ]]; then
+    python3 "$ROOT/scripts/forward_check_report.py" "$OUT" "$WORLD" --replay "$@" || rc=1
+  else
+    python3 "$ROOT/scripts/spark_tune.py" "$OUT" --world "$WORLD" --mode "$mode" --json-out "$OUT/$mode.json" || rc=1
+  fi
 fi
 # A forward's report: the cross-rank digests must agree, and the merged
 # argmax is the per-position best over the ranks' vocabulary slices.

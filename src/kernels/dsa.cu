@@ -1283,7 +1283,7 @@ constexpr size_t select_tail_bytes(bool wide, int select_k) {
 constexpr int kIndexWarpBytes = 16 * kE4Stride;
 // If the upper four heads are zero, the two halves of the MMA can
 // score independent queries. Each query still uses its own four weights.
-template <bool Paired>
+template <bool Paired, bool Wide>
 __global__ void score_eight_kernel(const uint8_t* q, const float* weights, const int32_t* ids, const int64_t* pos,
                                    int rows, const int32_t* tables, int pages, const uint8_t* index, const float* scales,
                                    int block, int topk, uint32_t* scores, int64_t stride, int32_t* histograms) {
@@ -1291,7 +1291,7 @@ __global__ void score_eight_kernel(const uint8_t* q, const float* weights, const
   const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   const int group = lane / 4, pair = lane % 4;
   constexpr int queries = Paired ? 2 : 1;
-  constexpr int groups = 4, kIndexGroup = groups * queries;
+  constexpr int groups = Wide ? 8 : 4, kIndexGroup = groups * queries;
   // Consecutive queries of the same request divide up its stripes.
   // Share each load of the index, even across a partially padded prefix.
   const int row0 = blockIdx.y;
@@ -1341,7 +1341,7 @@ __global__ void score_eight_kernel(const uint8_t* q, const float* weights, const
   for (int base = start + warp * 16; base < visible; base += gridDim.x * n * 128) {
     const int first = table[base / block] * block + base % block;
     uint32_t fragments[4][4];
-    if constexpr (Paired) {
+    if constexpr (Paired || Wide) {
       // Load the four 8 by 16 quadrants directly in ldmatrix order.
       // This leaves shared memory for eight independent histograms.
       const auto* src = reinterpret_cast<const uint32_t*>(index + int64_t(first + group) * 128) + pair;
@@ -1404,7 +1404,7 @@ __global__ void score_eight_kernel(const uint8_t* q, const float* weights, const
         }
       }
     }
-    if constexpr (!Paired) __syncwarp();
+    if constexpr (!Paired && !Wide) __syncwarp();
   }
   __syncthreads();
   for (int j = 0; j < n; ++j) {
@@ -1414,7 +1414,46 @@ __global__ void score_eight_kernel(const uint8_t* q, const float* weights, const
   }
 }
 
-template <bool kRelu, bool kWide = false, bool kEight = false>
+// For a few long queries the single refinement block would reread
+// hundreds of thousands of keys per radix digit. Use the score histogram
+// to keep just the bins up to and including the one containing rank K.
+// A later digit can only discard more of these keys. Preserve the full
+// key, including the pool id, so arrival order cannot affect a tie.
+constexpr int kCompactQueries = 8;
+constexpr int kCompactMin = 131072;
+
+__global__ void compact_eight_kernel(const int64_t* pos, int select_k, uint32_t* scores,
+                                     int64_t stride, int32_t* histograms, uint32_t* bitmaps,
+                                     int64_t bitmap_stride) {
+  dgpp_pdl_wait();
+  const int row = blockIdx.y;
+  const int64_t visible = pos[row] + 1;
+  if (visible < kCompactMin || visible <= select_k) return;
+  __shared__ int hist[kSelectHistBins], bin, below;
+  for (int i = threadIdx.x; i < kSelectHistBins; i += blockDim.x)
+    hist[i] = histograms[row * kSelectHistBins + i];
+  __syncthreads();
+  select_find_bin(hist, select_k, &bin, &below);
+  // A large tie or a flat distribution favors the original dense scan.
+  if (bin < 0 || below + hist[bin] > visible / 4) return;
+  // There is room in unused score and histogram rows for a compact
+  // array of 64-bit keys and one counter per query.
+  auto* keys = reinterpret_cast<uint64_t*>(scores + kCompactQueries * stride) + row * stride;
+  auto* count = histograms + kCompactQueries * kSelectHistBins + row;
+  const int start = blockIdx.x * blockDim.x + threadIdx.x;
+  const int step = gridDim.x * blockDim.x;
+  for (int p = start; p < (visible + 31) / 32; p += step)
+    bitmaps[row * bitmap_stride + p] = 0;
+  for (int p = start; p < visible; p += step) {
+    const uint32_t score = scores[row * stride + p];
+    if (int(score >> (32 - kSelectRadixBits)) <= bin) {
+      const int i = atomicAdd(count, 1);
+      keys[i] = (uint64_t(score) << kIdxBits) | uint64_t(p);
+    }
+  }
+}
+
+template <bool kRelu, bool kWide = false, bool kEight = false, bool kCompact = false>
 __global__ __launch_bounds__(kEight ? 1024 : 256) void select_decode_kernel(
     const uint8_t* q_fp8, const float* w_folded, const int32_t* req_ids,
     const int64_t* pos, int rows, const int32_t* block_tables,
@@ -1806,9 +1845,13 @@ __global__ __launch_bounds__(kEight ? 1024 : 256) void select_decode_kernel(
       n_sel = int(visible);
       __syncthreads();
     } else {
-      // For eight heads the token ID is implicit in the offset. Restore
-      // the complete tie-break key in registers on every radix pass.
+      // Compact keys already include their original pool ids. For the
+      // dense eight-head scan reconstruct that field from the offset.
+      const int compact = kCompact && visible >= kCompactMin
+                              ? hist_ws[kCompactQueries * kSelectHistBins + r] : 0;
+      const int64_t scan = compact ? compact : visible;
       const auto load_key = [&](int64_t p) -> uint64_t {
+        if (compact) return keys_ws[(kCompactQueries / 2 + r) * keys_stride + p];
         const int64_t i = int64_t(r) * keys_stride + p;
         if constexpr (kEight)
           return (uint64_t(reinterpret_cast<const uint32_t*>(keys_ws)[i]) << kIdxBits) | uint64_t(p);
@@ -1849,16 +1892,16 @@ __global__ __launch_bounds__(kEight ? 1024 : 256) void select_decode_kernel(
         // iteration made every one a memory round trip of its own, and the
         // row's one block spent a pass over the keys per radix digit that
         // way — 35 us of a launch at 32K tokens, linear in the context).
-        for (int64_t p0 = threadIdx.x; p0 < visible; p0 += int64_t(blockDim.x) * kSelectScan) {
+        for (int64_t p0 = threadIdx.x; p0 < scan; p0 += int64_t(blockDim.x) * kSelectScan) {
           uint64_t key[kSelectScan];
 #pragma unroll
           for (int u = 0; u < kSelectScan; ++u) {
             const int64_t p = p0 + int64_t(u) * blockDim.x;
-            key[u] = p < visible ? load_key(p) : 0ull;
+            key[u] = p < scan ? load_key(p) : 0ull;
           }
 #pragma unroll
           for (int u = 0; u < kSelectScan; ++u) {
-            if (p0 + int64_t(u) * blockDim.x < visible && (key[u] >> pshift) == prefix)
+            if (p0 + int64_t(u) * blockDim.x < scan && (key[u] >> pshift) == prefix)
               atomicAdd(&hist[select_digit(key[u], shift, bits)], 1);
           }
         }
@@ -1869,8 +1912,8 @@ __global__ __launch_bounds__(kEight ? 1024 : 256) void select_decode_kernel(
       // index is the pool id), so the keys below the boundary bin are one
       // ballot — one word, written by its warp alone; the bin's keys go to
       // the candidate array, whose `remaining` smallest add their bits.
-      // Every word below the row's visible pools is written here before it
-      // is read, so the bitmap carries nothing from an earlier launch (a
+      // The filter or this gather initializes every visible word so the
+      // bitmap carries nothing from an earlier launch (a
       // 62,600 in a 2,119-token context faulted the listed attention on
       // the fabric when a fill left shared memory's leftovers in the list);
       // a fill that disagrees with the histogram is recorded
@@ -1890,19 +1933,19 @@ __global__ __launch_bounds__(kEight ? 1024 : 256) void select_decode_kernel(
         // kSelectScan words a warp an iteration, their keys asked for
         // together (the candidates' order in their array is their arrival's
         // and does not matter: they are ranked).
-        for (int64_t base0 = int64_t(gwarp) * 32; base0 < visible; base0 += int64_t(blockDim.x) * kSelectScan) {
+        for (int64_t base0 = int64_t(gwarp) * 32; base0 < scan; base0 += int64_t(blockDim.x) * kSelectScan) {
           uint64_t key[kSelectScan];
 #pragma unroll
           for (int u = 0; u < kSelectScan; ++u) {
             const int64_t p = base0 + int64_t(u) * blockDim.x + glane;
-            key[u] = p < visible ? load_key(p) : 0ull;
+            key[u] = p < scan ? load_key(p) : 0ull;
           }
 #pragma unroll
           for (int u = 0; u < kSelectScan; ++u) {
             const int64_t base = base0 + int64_t(u) * blockDim.x;
-            if (base >= visible) break;  // uniform across the warp
+            if (base >= scan) break;  // uniform across the warp
             bool below = false;
-            if (base + glane < visible) {
+            if (base + glane < scan) {
               const uint64_t top = key[u] >> shift;
               below = top < prefix;
               if (top == prefix) {
@@ -1914,7 +1957,14 @@ __global__ __launch_bounds__(kEight ? 1024 : 256) void select_decode_kernel(
               }
             }
             const uint32_t word = __ballot_sync(0xffffffffu, below);
-            if (glane == 0) sel[base >> 5] = word;
+            if (compact) {
+              // Compact entries arrive out of order. Set bits by the
+              // original position into the bitmap cleared by the filter.
+              if (below) {
+                const unsigned pool = unsigned(key[u] & kIdxMask);
+                atomicOr(&sel[pool >> 5], 1u << (pool & 31));
+              }
+            } else if (glane == 0) sel[base >> 5] = word;
           }
         }
       }
@@ -4996,25 +5046,39 @@ void dsa_select_decode(const void* q_fp8, const float* w_folded,
   const int64_t bitmap_stride = select_bitmap_words(ws_max_pools);
   if (heads == 8) {
     const int stripes = std::max(1, 96 / rows);
-    select_counter_reset_kernel<<<rows * 4, 256, 0, stream>>>(counter_ws, hist_ws, rows * kSelectHistBins);
-    const auto score = [&]<bool Paired>() {
-      score_eight_kernel<Paired><<<dim3(stripes, rows), 256, 0, stream>>>(
+    static_assert(3 * kCompactQueries <= kSelectLayoutRows);
+    const bool filter = rows <= kCompactQueries && ws_max_pools >= kCompactMin;
+    const int words = filter ? kCompactQueries * kSelectHistBins + rows : rows * kSelectHistBins;
+    select_counter_reset_kernel<<<(words + 255) / 256, 256, 0, stream>>>(counter_ws, hist_ws, words);
+    const auto score = [&]<bool Paired, bool Wide>() {
+      score_eight_kernel<Paired, Wide><<<dim3(stripes, rows), 256, 0, stream>>>(
           static_cast<const uint8_t*>(q_fp8), w_folded, req_ids, pos, rows, block_tables, blocks_per_request,
           static_cast<const uint8_t*>(index_k), index_scale, pools_per_block, select_k,
           static_cast<uint32_t*>(select_ws), ws_max_pools, hist_ws);
     };
-    // Small groups cannot always fill both halves of the instruction.
-    if (four_active_heads && rows >= 32) score.template operator()<true>();
-    else score.template operator()<false>();
+    // A scalar verification can cover five to eight consecutive queries.
+    // Share the index read across the entire group in that case.
+    if (four_active_heads && rows >= 32) score.template operator()<true, false>();
+    else if (rows > 4 && rows <= 8) score.template operator()<false, true>();
+    else score.template operator()<false, false>();
+    if (filter)
+      compact_eight_kernel<<<dim3(96, rows), 256, 0, stream>>>(
+          pos, select_k, static_cast<uint32_t*>(select_ws), ws_max_pools, hist_ws, bitmap_ws, bitmap_stride);
     const size_t smem = select_tail_bytes(false, select_k);
     // Refinement scans the score keys with one block per query. Small
     // batches need more warps per block to keep those reads in flight.
     const int threads = rows <= 8 ? 1024 : rows <= 32 ? 512 : 256;
-    select_decode_kernel<true, false, true><<<dim3(1, rows), threads, smem, stream>>>(
-        static_cast<const uint8_t*>(q_fp8), w_folded, req_ids, pos, rows,
-        block_tables, blocks_per_request, static_cast<const uint8_t*>(index_k), index_scale,
-        pools_per_block, heads, select_k, kpool, max_selected, topk_out, out_counts,
-        keys_ws, ws_max_pools, hist_ws, bitmap_ws, bitmap_stride, counter_ws);
+    // Keep the compact-key branch out of the bulk prefill scan. The
+    // launch shape and workspace are fixed even under graph capture.
+    const auto refine = [&]<bool Compact>() {
+      select_decode_kernel<true, false, true, Compact><<<dim3(1, rows), threads, smem, stream>>>(
+          static_cast<const uint8_t*>(q_fp8), w_folded, req_ids, pos, rows,
+          block_tables, blocks_per_request, static_cast<const uint8_t*>(index_k), index_scale,
+          pools_per_block, heads, select_k, kpool, max_selected, topk_out, out_counts,
+          keys_ws, ws_max_pools, hist_ws, bitmap_ws, bitmap_stride, counter_ws);
+    };
+    if (filter) refine.template operator()<true>();
+    else refine.template operator()<false>();
     DGPP_CUDA_OK(cudaGetLastError());
     return;
   }

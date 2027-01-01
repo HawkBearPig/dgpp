@@ -53,17 +53,56 @@ void dense_matrices(const Layout& l, const Config& cfg, const Fn& fn) {
   }
 }
 
+// On four-rank Flash the sparse Q buffer is wide enough for both
+// recurrent Q and the output gate. K and V use the same total space.
+constexpr bool packed_gdp(const Config& cfg) {
+  return !cfg.nano && cfg.ranks == 4 && cfg.sparse_heads * 256 >= cfg.heads * (128 + 64);
+}
+
 struct Weights {
   Storage data, views;
+  bool packed_sparse = false;
   std::unordered_map<std::string, const B*> by_name;
   const B* operator[](const std::string& name) const { return by_name.at(name); }
   void upload(int layer, const Layout& layout, const void* src, const Config& cfg) {
     const int heads = cfg.heads, hidden = cfg.hidden, inner = cfg.inner, latent = cfg.latent;
     data = allocate_bytes(layout.bytes);
-    DGPP_CUDA_OK(cudaMemcpy(data.get(), src, layout.bytes, cudaMemcpyHostToDevice));
-    for (const auto& b : layout.tensors)
-      if (!b.name.starts_with("experts.") || b.name.starts_with("experts.0."))
-        by_name.emplace(b.name, reinterpret_cast<const B*>(data.get() + b.offset));
+    // Keep the checkpoint and resident image layout. Make the four
+    // large input matrices consecutive on device without an extra copy.
+    const bool recurrent = packed_gdp(cfg) && layer < cfg.layers && cfg.pattern[layer] == 'M';
+    packed_sparse = !cfg.nano && cfg.ranks == 4 && layer < cfg.layers && cfg.pattern[layer] == '*';
+    if (recurrent || packed_sparse) {
+      size_t offset = 0;
+      for (bool first : {true, false}) {
+        for (const auto& b : layout.tensors) {
+          // Moving the filters before QKV keeps gate, beta and decay
+          // adjacent. In sparse layers put the index key just after V.
+          const bool front = recurrent ? b.name.ends_with("_conv1d.weight") :
+              b.name == "attention.wq.weight" || b.name == "attention.wk.weight" ||
+              b.name == "attention.wv.weight" || b.name == "attention.indexer.wk.weight";
+          if (front != first) continue;
+          if (offset + b.bytes() > layout.bytes) throw std::logic_error("NemoChonk: invalid projection layout");
+          DGPP_CUDA_OK(cudaMemcpy(data.get() + offset, static_cast<const uint8_t*>(src) + b.offset,
+                                  b.bytes(), cudaMemcpyHostToDevice));
+          by_name.emplace(b.name, reinterpret_cast<const B*>(data.get() + offset));
+          offset = (offset + b.bytes() + 15) & ~size_t(15);
+        }
+      }
+      const auto* q = by_name.at("attention.wq.weight");
+      const int nq = recurrent ? heads * 128 : cfg.sparse_heads * 256;
+      const int nk = recurrent ? heads * 384 : 256;
+      const int nv = recurrent ? heads * 192 : 256;
+      if (q + nq * hidden != by_name.at("attention.wk.weight") ||
+          q + (nq + nk) * hidden != by_name.at("attention.wv.weight") ||
+          q + (nq + nk + nv) * hidden != by_name.at(recurrent ? "attention.wo_gate.weight" :
+                                                               "attention.indexer.wk.weight"))
+        throw std::logic_error("NemoChonk: noncontiguous input matrices");
+    } else {
+      DGPP_CUDA_OK(cudaMemcpy(data.get(), src, layout.bytes, cudaMemcpyHostToDevice));
+      for (const auto& b : layout.tensors)
+        if (!b.name.starts_with("experts.") || b.name.starts_with("experts.0."))
+          by_name.emplace(b.name, reinterpret_cast<const B*>(data.get() + b.offset));
+    }
     if (layer < cfg.layers && cfg.pattern[layer] == 'M' &&
         (by_name.at("attention.w_beta.weight") != by_name.at("attention.wo_gate.weight") + heads * 64 * hidden ||
          by_name.at("attention.w_decay.weight") != by_name.at("attention.w_beta.weight") + 3 * heads * hidden))
@@ -142,7 +181,11 @@ struct Work {
     qk = take<float>(n * heads * 512);
     m = take<float>(n * splits * sparse_heads);
     l = take<float>(n * splits * sparse_heads);
-    c_floats = std::max(n * splits * sparse_heads * 256, max_decode * cfg.vocab_slice(0).size);
+    // Long spans use warp attention. Each coalesced short span needs
+    // at most 127 split rows per slot plus any mixed decode rows.
+    const size_t split_rows = std::min(n, std::max<size_t>(4096, 127 * size_t(slots) + max_decode));
+    c_floats = std::max({split_rows * splits * sparse_heads * 256,
+                         max_decode * cfg.vocab_slice(0).size, n * heads * 4});
     c = take<float>(c_floats);
     context_out = take<float>(n * sparse_heads * 256);
     q8 = take<uint8_t>(n * 8 * 128);
@@ -208,6 +251,7 @@ void Pool::copy_block_contents(int32_t src, int32_t dst, cudaStream_t stream) {
 struct Model::Impl {
   std::vector<Weights> weights;
   Vision vision;
+  std::unique_ptr<Prefill> prefill;
   const std::vector<ImageInput>* images = nullptr;
   CublasLtGemm gemm;
   Bf12Companions packed;
@@ -316,7 +360,8 @@ struct Model::Impl {
   }
 };
 
-MemoryPlan Model::plan_memory(int rows, int64_t tokens, int slots, int decode, bool mtp, const Config& cfg) {
+MemoryPlan Model::plan_memory(int rows, int64_t tokens, int slots, int decode, bool mtp,
+                              const Config& cfg, PrefillOptions options) {
   const int hidden = cfg.hidden, vocab_count = cfg.vocab_slice(0).size;
   if (tokens < rows || tokens % block || rows <= 0 || slots <= 0)
     throw std::invalid_argument("NemoChonk: invalid workspace or pool size");
@@ -337,6 +382,7 @@ MemoryPlan Model::plan_memory(int rows, int64_t tokens, int slots, int decode, b
       dense_matrices(layout(i, cfg), cfg, [&](const auto&, int n, int k) { bytes += Bf12Companions::planned_bytes(n, k); });
     p.add("lossless BF16 decode copies", bytes, size_t(vocab_count) * hidden * 4);
   }
+  if (const auto bytes = Prefill::bytes(options, cfg, rows)) p.add("optional Flash prefill", bytes);
   p.add("checkpoint staging", 0, staging_bytes(cfg));
   p.add("FP8 K/V and index", size_t(tokens) * (cfg.sparse_layers + mtp) * cache_bytes + Pool::table_bytes(slots, tokens / block));
   p.add("GDP states, rollback and scratch", Work(nullptr, rows, tokens, slots, decode, cfg).bytes);
@@ -347,9 +393,9 @@ MemoryPlan Model::plan_memory(int rows, int64_t tokens, int slots, int decode, b
 }
 
 Model::Model(const std::string& checkpoint, int rank, BoundaryReducer* reducer, int rows,
-             int64_t tokens, int slots, int decode, bool mtp, const Config& cfg) : cfg_(cfg) {
+             int64_t tokens, int slots, int decode, bool mtp, const Config& cfg, PrefillOptions options) : cfg_(cfg) {
   const int hidden = cfg.hidden, ranks = cfg.ranks;
-  (void)plan_memory(rows, tokens, slots, decode, mtp, cfg);
+  (void)plan_memory(rows, tokens, slots, decode, mtp, cfg, options);
   SessionParams sp;
   sp.max_tokens = rows;
   sp.max_cache_tokens = tokens;
@@ -372,6 +418,7 @@ Model::Model(const std::string& checkpoint, int rank, BoundaryReducer* reducer, 
   init_session(sp);
   if (reducer) reducer->bind_stream(stream_);
   impl_ = std::make_unique<Impl>(rows, tokens, slots, decode, cfg);
+  if (options.wy || options.mxfp8) impl_->prefill = std::make_unique<Prefill>(options, rows, gemm_bytes);
   if (const char* trace = std::getenv("DGPP_NEMO_ROUTE_COUNTS"); !rank && trace && *trace == '1') {
     impl_->counters = allocate_bytes(sizeof(Impl::Counts));
     DGPP_CUDA_OK(cudaMemset(impl_->counters.get(), 0, sizeof(Impl::Counts)));
@@ -381,6 +428,7 @@ Model::Model(const std::string& checkpoint, int rank, BoundaryReducer* reducer, 
   load(checkpoint, rank, resident_image_dir(), [&](int layer, const Layout& l, const void* data) {
     auto& r = impl_->weights[layer];
     r.upload(layer, l, data, cfg);
+    if (impl_->prefill) impl_->prefill->pack(layer, r.by_name, stream_);
     if (layer <= cfg.draft && Bf12Companions::enabled()) {
       const auto start = std::chrono::steady_clock::now();
       dense_matrices(l, cfg, [&](const Binding& b, int n, int k) {
@@ -454,7 +502,43 @@ Model::PrefillCursor Model::session_prefill_begin(int req, const std::vector<int
 }
 bool Model::session_prefill_advance(PrefillCursor& cursor, int64_t chunk) {
   Images scope(impl_->images, cursor.images);
-  return Base::session_prefill_advance(cursor, chunk);
+  const int64_t budget = chunk ? chunk : cursor.budget_tokens;
+  if (!prefill_checkpoint_ || cfg_.nano || cfg_.ranks != 4 || !can_checkpoint(cursor, budget))
+    return Base::session_prefill_advance(cursor, chunk);
+
+  // A single request owns this walk. The final chunk fits the current
+  // budget, including the last cache interval. Keep the original cut
+  // for the cache and take its recurrent state inside the GDP kernels.
+  const int64_t cut = cursor.span_end();
+  const int prefix = static_cast<int>(cut - cursor.next);
+  ++cursor.cut_index;
+  checkpoint_rows_ = prefix;
+  try {
+    Base::session_prefill_advance(cursor, chunk);
+  } catch (...) {
+    checkpoint_rows_ = 0;
+    --cursor.cut_index;
+    throw;
+  }
+  checkpoint_rows_ = 0;
+  for (auto* snap = cursor.snap; snap; snap = snap->next) {
+    if (snap->taken || snap->position != cut) continue;
+    PrefillBatch<Base>::take_snapshot(*this, cursor.req, *snap, 4096, prefix - 1);
+  }
+  DGPP_CUDA_OK(cudaStreamSynchronize(stream_));
+  return true;
+}
+
+void Model::write_prefill_snapshot(int req, const SnapshotRequest& snap, int suffix, int last_prefix_row) {
+  if (!prefill_checkpoint_ || suffix != 4096 || last_prefix_row < 0 || last_prefix_row >= max_tokens_)
+    throw std::logic_error("NemoChonk: invalid prefill checkpoint");
+  auto* dst = static_cast<uint8_t*>(snap.dst);
+  write_state_snapshot(req, dst, 0);
+  // The MTP ring now holds the end of the prompt. The normalized
+  // target hidden rows are still intact, including the one at the cut.
+  if (mtp_)
+    DGPP_CUDA_OK(cudaMemcpyAsync(dst + cfg_.state_bytes(), h_ + size_t(last_prefix_row) * cfg_.hidden,
+                                cfg_.hidden * sizeof(B), cudaMemcpyDeviceToDevice, stream_));
 }
 
 void Model::apply_images(B* dst, int64_t start, int n) {
@@ -474,6 +558,23 @@ void Model::apply_images(B* dst, int64_t start, int n) {
     }
   }
 }
+Model::Outputs Model::resume_prompt_logits(int req) {
+  const int64_t pos = session_position(req);
+  if (!supports_prompt_endpoint() || pos <= 0 || mtp_pos_[req] != pos - 1)
+    throw std::logic_error("NemoChonk: invalid prompt endpoint");
+  // write_snapshot saves precisely the normalized row used for the
+  // original head. Preserve the one-row lag until the new first pick.
+  const auto* source = mtp_window(req) + ((pos - 1) % max_decode_rows_) * cfg_.hidden;
+  DGPP_CUDA_OK(cudaMemcpyAsync(h_, source, cfg_.hidden * sizeof(B), cudaMemcpyDeviceToDevice, stream_));
+  impl_->gemm.matmul(h_, impl_->weights[cfg_.layers]["output.weight"], logits_, 1, lm_vocab_count_,
+                     cfg_.hidden, DType::BF16, GemmOut::F32, cfg_.hidden, impl_->w.gemm, gemm_bytes, stream_);
+  RowRun row{};
+  row.req = req;
+  row.T = 1;
+  row.pos0 = pos - 1;
+  return finish_run(row, Outputs{});
+}
+
 void Model::graph_prepare() { dsa_prepare_kernel_smem(); }
 void Model::reset_slot_state(int req) {
   pool_.release_request_blocks(req, stream_);
@@ -528,7 +629,7 @@ void routed(const Weights& layer, const Work& w, const Batch& b, B* out, cudaStr
 template <class Matmul>
 void sparse(const Weights& r, const Work& w, Batch b, const SparseCache& p, IGemm& gemm, const Matmul& matmul,
             bool select, bool fill_only, RowRun run, cudaStream_t s, int draft_groups = 0,
-            const IndexPlan& plan = {}) {
+            const IndexPlan& plan = {}, bool mx = false) {
   const int n = b.rows, hidden = w.cfg.hidden, sparse_heads = w.cfg.sparse_heads;
   // The three narrow K/V and index projections share the query launch.
   // Keep the per-span dispatch for mixed prefill and skip Q on cache fills.
@@ -542,7 +643,15 @@ void sparse(const Weights& r, const Work& w, Batch b, const SparseCache& p, IGem
     // of each prefix feeds either query, the index weights or the residual.
     gather_draft_inputs(b, w.shortcut, w.x, w.ids, w.draft_pos, w.residual, w.extra, draft_groups, s, hidden);
   }
-  if (w.cfg.nano) {
+  // The packed rows extend into the adjacent K scratch. The append
+  // reads K and V in place, and the index norm still writes dense rows.
+  const bool joined = r.packed_sparse && !run.decode && !run.num_spans && n >= 2048;
+  const int q_cols = sparse_heads * 256;
+  const int pitch = joined ? q_cols + 512 + (mx ? 0 : 128) : q_cols;
+  if (joined) {
+    matmul(w.x, projections[0].weight, w.q, pitch);
+    if (mx) matmul(w.x, projections[3].weight, w.idx_k, 128);
+  } else if (w.cfg.nano) {
     // The sparse Q/K/V share one dynamic activation conversion. The
     // index key is a separate BF16 product, even in an MXFP8 layer.
     launch_mxfp8_quantize_rows(w.x, hidden, n, hidden, w.mx.codes, w.mx.scales, s);
@@ -565,7 +674,8 @@ void sparse(const Weights& r, const Work& w, Batch b, const SparseCache& p, IGem
       matmul(proj.act, proj.weight, static_cast<B*>(proj.out), proj.n);
     }
   }
-  normalize(w.idx_k, r["attention.indexer.k_norm.weight"], r["attention.indexer.k_norm.bias"], w.idx_k, n, 128, s);
+  normalize(joined && !mx ? w.q + q_cols + 512 : w.idx_k, r["attention.indexer.k_norm.weight"],
+            r["attention.indexer.k_norm.bias"], w.idx_k, n, 128, s, joined && !mx ? pitch : 128);
   const int queries = draft_groups ? draft_groups : n;
   if (draft_groups > 32) throw std::logic_error("NemoChonk draft exceeds the compact query limit");
   if (select && !fill_only && w.cfg.nano) {
@@ -596,7 +706,9 @@ void sparse(const Weights& r, const Work& w, Batch b, const SparseCache& p, IGem
     matmul(w.x, r["attention.indexer.weights_proj.weight"], w.idx_w, 8);
   }
   const int stride = draft_groups ? n / draft_groups : 1;
-  append(b, p, {w.k, w.v, w.idx_k, w.idx_q, w.idx_w, w.q8, w.folded, stride, w.cfg.index_heads}, select && !fill_only, s);
+  append(b, p, {joined ? w.q + q_cols : w.k, joined ? w.q + q_cols + 256 : w.v,
+                w.idx_k, w.idx_q, w.idx_w, w.q8, w.folded, stride, w.cfg.index_heads,
+                joined ? pitch : 256}, select && !fill_only, s);
   if (fill_only) return;
   if (draft_groups) {
     b = {w.ids, w.draft_pos, nullptr, 0, draft_groups, 0};
@@ -637,7 +749,7 @@ void sparse(const Weights& r, const Work& w, Batch b, const SparseCache& p, IGem
   }
   attention_groups(w.cfg, run, w.c_floats, [&](int first, int rows, bool warp, int visible) {
     const int width = sparse_heads * 256;
-    const auto* q = w.q + first * width;
+    const auto* q = w.q + first * pitch;
     const auto* k = reinterpret_cast<const B*>(p.k);
     const auto* v = reinterpret_cast<const B*>(p.v);
     const auto* selected = w.selected + first * topk;
@@ -646,12 +758,12 @@ void sparse(const Weights& r, const Work& w, Batch b, const SparseCache& p, IGem
     if (visible) {
       // The previous group's combine has already consumed its split
       // partials on this stream. Borrow that space for this prefix.
-      staged_prefill(p, b.ids + first, visible, q, selected, counts, rows, sparse_heads, w.c, output, s);
+      staged_prefill(p, b.ids + first, visible, q, selected, counts, rows, sparse_heads, w.c, output, s, pitch);
     } else if (warp) {
-      qsa_attn_prefill_warp(q, width, k, v, b.ids + first, selected, topk, counts, rows,
+      qsa_attn_prefill_warp(q, pitch, k, v, b.ids + first, selected, topk, counts, rows,
                             sparse_heads, 1, block, p.table, p.blocks, 1.f / 16.f, output, s, p.ks, p.vs, true);
     } else {
-      qsa_attn_partial_gather(q, width, k, v, b.ids + first, selected, topk, counts, rows, splits,
+      qsa_attn_partial_gather(q, pitch, k, v, b.ids + first, selected, topk, counts, rows, splits,
                               sparse_heads, 1, 256, block, p.table, p.blocks, 1.f / 16.f, w.m, w.l, w.c,
                               s, 0, gather_heads_per_block(sparse_heads), 1, p.ks, p.vs, true);
       dsa_attn_combine(w.m, w.l, w.c, rows, splits, sparse_heads, 256, output, s);
@@ -705,7 +817,10 @@ struct Columns {
 template <class Matmul, class Stage, class Fold>
 B* ffn(const Weights& r, auto& model, const Batch& batch, const B* routed_input, const Matmul& matmul,
        const Stage& stage, const Fold& fold, cudaStream_t s, Columns columns, const B* prepared = nullptr,
-       int next_mixer = -1) {
+       int next_mixer = -1, bool* deferred_update = nullptr, MxRows mx = {}) {
+  // When requested, leave the final reduction for the caller to
+  // interleave with the residual update. mixer_ready fences the
+  // complete buffer in that case. A combined fold finishes here.
   // Decode carries the two TP partials in one message. Bulk prefill
   // can start the latent sum while the shared expert is still running.
   const auto& w = model.w;
@@ -740,12 +855,18 @@ B* ffn(const Weights& r, auto& model, const Batch& batch, const B* routed_input,
              batch.rows, hidden, width, stream);
   } else {
     matmul(w.x, r[prefix + "w1.weight"], mid, width, hidden, stream);
-    activate(mid, batch.rows * width, stream);
+    if (mx.codes) encode_mx(mid, batch.rows, width, mx, stream, true);
+    else activate(mid, batch.rows * width, stream);
     matmul(mid, r[prefix + "w2.weight"], update, hidden, width, stream);
   }
   if (split) model.join(s);
   if (!routed_input) {
-    fold(update, message);
+    if (deferred_update) {
+      DGPP_CUDA_OK(cudaEventRecord(model.mixer_ready, s));
+      *deferred_update = true;
+    } else {
+      fold(update, message);
+    }
     return update;
   }
   const int cols = columns.gather_output() ? columns.up_width() : hidden;
@@ -762,7 +883,9 @@ B* ffn(const Weights& r, auto& model, const Batch& batch, const B* routed_input,
   else fold(update, message);
   normalize(partial, r["routed_expert_norm.weight"], nullptr, w.down, batch.rows, latent, s);
   matmul(w.down, up, columns.gather_output() ? w.a + columns.rank * cols * batch.rows : w.extra, cols, latent);
-  if (overlap) {
+  if (overlap && deferred_update) {
+    *deferred_update = true;
+  } else if (overlap) {
     if (columns.bulk->begin_async_after(update, batch.rows, hidden, model.mixer_ready)) columns.bulk->end_async();
     else fold(update, hidden);
   }
@@ -779,6 +902,9 @@ B* ffn(const Weights& r, auto& model, const Batch& batch, const B* routed_input,
 }  // namespace
 
 Model::Outputs Model::run_rows(const RowRun& run) {
+  // The wide graph needs kernel-only lowering. Never let its storage
+  // ceiling change the prefill algorithm for a short prompt.
+  impl_->gemm.set_decode_rows(run.decode ? max_decode_rows_ : std::min(max_decode_rows_, projection_rows));
   const auto input = begin_run(run);
   const int n = run.T;
   const int hidden = cfg_.hidden, latent = cfg_.latent, layers = cfg_.layers;
@@ -793,11 +919,34 @@ Model::Outputs Model::run_rows(const RowRun& run) {
   bool select = run.decode;
   if (!run.num_spans) select |= run.pos0 + n > nemo::topk;
   for (int i = 0; i < run.num_spans; ++i) select |= run.span_pos0[i] + run.span_lens[i] > nemo::topk;
+  const ProjectionGroups groups(run, cfg_);
+  auto* prefill = impl_->prefill.get();
+  if (run.decode || run.capture || run.num_spans || run.req < 0 || !Prefill::eligible(n) ||
+      batch.count != 1 || batch.save || (impl_->images && !impl_->images->empty())) prefill = nullptr;
+  const bool mx = prefill && prefill->options.mxfp8;
+  const auto inputs = mx ? prefill->activations() : MxRows{};
   const auto matmul_on = [&](cudaStream_t stream, const B* x, const B* weight, auto* out, int cols, int width) {
     using Dst = std::remove_pointer_t<decltype(out)>;
     constexpr auto type = std::is_same_v<Dst, float> ? GemmOut::F32 : GemmOut::BF16;
+    if constexpr (type == GemmOut::BF16) {
+      if (mx && prefill->multiply(x, weight, out, n, cols, width, w.gemm, stream)) return;
+    }
+    // Split-attention scratch is idle during these projections. Avoid
+    // packing the small coefficient products and the FP32 router.
+    const bool pack = type == GemmOut::BF16 && groups.split() && cols >= 128 &&
+                      size_t(groups.rows) * (width + cols) <= 2 * w.c_floats;
+    if (pack) {
+      auto* input_rows = reinterpret_cast<B*>(w.c);
+      auto* output_rows = input_rows + groups.rows * width;
+      for (auto r : groups.wide)
+        copy_rows_bf16(input_rows + r.packed * width, x + r.first * width, r.count, width, stream);
+      impl_->project(input_rows, weight, output_rows, groups.rows, cols, width, type, stream);
+      for (auto r : groups.wide)
+        copy_rows_bf16(out + r.first * cols, output_rows + r.packed * cols, r.count, cols, stream);
+    }
     run.for_each_kernel_group(merge_projection_spans,
       [&](int start, int rows, bool, int) {
+        if (pack && rows > projection_rows) return;
         impl_->project(x + start * width, weight, out + start * cols, rows, cols, width, type, stream);
       });
   };
@@ -831,6 +980,8 @@ Model::Outputs Model::run_rows(const RowRun& run) {
   // At prefill widths one block per token is enough to retain all
   // three streams through the next read. Decode needs the wider grid.
   const bool fuse = n >= 128;
+  const bool pipeline = boundary_ && !cfg_.nano && cfg_.ranks == 4 && !run.decode &&
+                        !run.capture && n >= 4096 && boundary_->prefill_shards();
   const auto readers = [&](int i) -> std::pair<WideRead, WideRead> {
     if (i == layers) return {{globals["wide_residual_readout.read_logit"], globals["norm.weight"], h_}, {}};
     const auto& r = impl_->weights[i];
@@ -847,6 +998,7 @@ Model::Outputs Model::run_rows(const RowRun& run) {
     wide_read(w.residual, a.read, a.weight, a.out, n, s, b.read, b.weight, b.out, hidden);
   };
   read(0);
+  if (mx) encode_mx(w.x, n, hidden, inputs, s);
   for (int i = 0; i < layers; ++i) {
     const auto& r = impl_->weights[i];
     const char kind = pattern[i];
@@ -854,34 +1006,77 @@ Model::Outputs Model::run_rows(const RowRun& run) {
     const std::string branch = mixer ? "attention" : "ffn";
     B* update = nullptr;
     B* extra = nullptr;
+    bool deferred = false;
+    // The shortcut reads the previous layer. On a long single span
+    // its two products can run beside the recurrence. GDP needs the
+    // start of w.c for coefficients. Reserve a separate aligned
+    // workspace so the mixer output can use w.gemm concurrently.
+    const bool project_early = pipeline && kind == 'M' && pattern[i + 1] == 'E' && !run.num_spans &&
+                               n * heads * sizeof(float4) <= gemm_bytes &&
+                               w.c_floats * sizeof(float) >= 2 * gemm_bytes;
     if (mixer) {
       if (kind == 'M') {
-        // One launch over the four independent products when their
-        // lossless companions fit the grouped tensor-core path.
+        const bool joined = packed_gdp(cfg_) && !run.decode && !run.num_spans && n >= 512;
+        // For a single long prefill the four projections share one BF16
+        // GEMM. The packed rows span the adjacent Q, K and V scratch.
+        // Keep beta and decay separate to preserve their reduction order.
+        B* k = joined ? w.q + heads * 128 : w.k;
+        B* v = joined ? w.q + heads * 512 : w.v;
+        B* gate = joined ? w.q + heads * 704 : w.gate;
         B* coefficients = run.decode ? nullptr : w.gate + n * heads * 64;
-        const GemmProduct projections[] = {
-            {w.x, r["attention.wq.weight"], w.q, heads * 128},
-            {w.x, r["attention.wk.weight"], w.k, heads * 384},
-            {w.x, r["attention.wv.weight"], w.v, heads * 192},
-            {w.x, r["attention.wo_gate.weight"], w.gate, heads * (run.decode ? 68 : 64)}};
-        if (run.decode) {
-          gemm.matmul_group(projections, 4, n, hidden, GemmOut::BF16, hidden, w.gemm, gemm_bytes, s);
+        const bool overlap = joined && w.c_floats * sizeof(float) >= gemm_bytes;
+        if (joined) {
+          // The small products and the packed projection only share
+          // their input. Reuse split-attention space as a second GEMM
+          // workspace until GDP writes its update coefficients.
+          if (overlap) {
+            impl_->fork(s);
+            auto project = [&](const char* name, B* out, int cols) {
+              gemm.matmul(w.x, r[name], out, n, cols, hidden, DType::BF16, GemmOut::BF16,
+                          hidden, w.c, gemm_bytes, impl_->experts_stream);
+            };
+            project("attention.w_decay.weight", coefficients + n * heads * 3, heads);
+            project("attention.w_beta.weight", coefficients, heads * 3);
+          }
+          matmul(w.x, r["attention.wq.weight"], w.q, heads * 768);
+          if (overlap) impl_->join(s);
         } else {
-          for (const auto& p : projections) matmul(p.act, p.weight, static_cast<B*>(p.out), p.n);
-          // Preserve the prefill GEMM shapes and their reduction order.
+          const GemmProduct projections[] = {
+              {w.x, r["attention.wq.weight"], w.q, heads * 128},
+              {w.x, r["attention.wk.weight"], k, heads * 384},
+              {w.x, r["attention.wv.weight"], v, heads * 192},
+              {w.x, r["attention.wo_gate.weight"], gate, heads * (run.decode ? 68 : 64)}};
+          if (run.decode)
+            gemm.matmul_group(projections, 4, n, hidden, GemmOut::BF16, hidden, w.gemm, gemm_bytes, s);
+          else
+            for (const auto& p : projections) matmul(p.act, p.weight, static_cast<B*>(p.out), p.n);
+        }
+        if (coefficients && !overlap) {
           matmul(w.x, r["attention.w_decay.weight"], coefficients + n * heads * 3, heads);
           matmul(w.x, r["attention.w_beta.weight"], coefficients, heads * 3);
         }
-        Gdp g{w.q, w.k, w.v, w.gate, coefficients, r["attention.q_conv1d.weight"],
+        Gdp g{w.q, k, v, gate, coefficients, r["attention.q_conv1d.weight"],
               r["attention.k_conv1d.weight"], r["attention.v_conv1d.weight"], r["attention.decay.A_log"],
               r["attention.decay.dt_bias"], r["attention.o_norm.weight"], w.qk,
               w.state + cfg_.gdp_bytes() * rec, w.saved + cfg_.gdp_bytes() * rec,
-              w.extra, reinterpret_cast<float4*>(w.c)};
+              w.extra, reinterpret_cast<float4*>(w.c), joined, checkpoint_rows_};
         if (run.capture) impl_->prefetch(s, r["attention.wo.weight"], n, hidden, heads * 64, false);
-        gdp(batch, g, w.attn, s, heads);
+        if (project_early) impl_->fork(s);
+        if (prefill && prefill->options.wy) prefill->recurrence(batch, g, w.attn, run.req, s);
+        else gdp(batch, g, w.attn, s, heads);
+        if (project_early) {
+          const auto& next = impl_->weights[i + 1];
+          auto* tmp = w.c + gemm_bytes / sizeof(float);
+          gemm.matmul(w.shortcut, next["gate.weight"], w.logits, n, experts, hidden, DType::BF16,
+                      GemmOut::F32, hidden, tmp, gemm_bytes, impl_->experts_stream);
+          const auto* down = next["routed_expert_down_proj.weight"];
+          if (!mx || !prefill->multiply(w.shortcut, down, w.down, n, latent, hidden, tmp, impl_->experts_stream))
+            gemm.matmul(w.shortcut, down, w.down, n, latent, hidden, DType::BF16,
+                        GemmOut::BF16, hidden, tmp, gemm_bytes, impl_->experts_stream);
+        }
         ++rec;
       } else {
-        sparse(r, w, batch, pool_.view(idx++), gemm, matmul, select, false, run, s, 0, index_plan);
+        sparse(r, w, batch, pool_.view(idx++), gemm, matmul, select, false, run, s, 0, index_plan, mx);
       }
       update = stage(hidden);
       if (cfg_.nano && kind == '*')
@@ -907,15 +1102,23 @@ Model::Outputs Model::run_rows(const RowRun& run) {
         // the GPU continues with the experts on its original stream.
         DGPP_CUDA_OK(cudaEventRecord(impl_->mixer_ready, s));
         prepared = w.y + n * hidden;
-        experts_partial(impl_->weights[i + 1], w, batch, w.shortcut, prepared, matmul, s);
+        if (project_early) {
+          impl_->join(s);
+          routed(impl_->weights[i + 1], w, batch, prepared, s);
+        } else {
+          experts_partial(impl_->weights[i + 1], w, batch, w.shortcut, prepared, matmul, s);
+        }
         if (boundary_->begin_async_after(update, n, hidden, impl_->mixer_ready)) boundary_->end_async();
         else fold(update, hidden);
+      } else if (pipeline) {
+        DGPP_CUDA_OK(cudaEventRecord(impl_->mixer_ready, s));
+        deferred = true;
       } else {
         fold(update, hidden);
       }
     } else {
       update = ffn(r, *impl_, batch, kind == 'E' ? w.shortcut : nullptr, matmul, stage, fold, s, columns,
-                   prepared, i + 1);
+                   prepared, i + 1, pipeline ? &deferred : nullptr, inputs);
       prepared = nullptr;
       if (kind == 'E') extra = columns.gather_output() ? w.a : w.extra;
     }
@@ -923,7 +1126,34 @@ Model::Outputs Model::run_rows(const RowRun& run) {
     const auto* keep = r[branch + "_connection.writer.discount.retention_logit"];
     if (fuse) {
       const auto [a, b] = readers(i + 1);
-      wide_transition(w.residual, update, extra, write, keep, n, s, a, b, hidden);
+      const auto next = i + 1 < layers ? inputs : MxRows{};
+      if (deferred) {
+        // Only the shared or mixer output travels on the bus. The
+        // stream orders any latent projection before the first read.
+        // The next transfer can proceed while the previous rows
+        // update the residual and produce the next layer's inputs.
+        for (int first = 0; first < n;) {
+          // The TP4 two-rail bus stages 128 stripes of 256 KiB per
+          // segment. Fit a full segment, rounded down to 32 rows.
+          // A shared output starts with about half the segments
+          // to cover the latent projection. Absorb small tails.
+          constexpr int rows = (32 << 20) / (sizeof(B) * flash.hidden) / 32 * 32;
+          const int segments = extra && !first ? std::max(1, (n + rows) / (2 * rows)) : 1;
+          int count = segments * rows;
+          if (n - first < count + 1024) count = n - first;
+          auto* part = update + first * hidden;
+          if (boundary_->begin_async_after(part, count, hidden, impl_->mixer_ready))
+            boundary_->end_async();
+          else {
+            DGPP_CUDA_OK(cudaStreamSynchronize(s));
+            boundary_->reduce(part, count, hidden);
+          }
+          wide_transition(w.residual, update, extra, write, keep, n, s, a, b, hidden, first, count, next);
+          first += count;
+        }
+      } else {
+        wide_transition(w.residual, update, extra, write, keep, n, s, a, b, hidden, 0, n, next);
+      }
     } else {
       wide_write(w.residual, update, extra, write, keep, n, s, extra && columns.gather_output(), hidden, cfg_.ranks);
       read(i + 1);
@@ -954,6 +1184,7 @@ void Model::mtp_run_rows(int req, const int64_t* tokens, int64_t first_pos, int 
   const auto& r = impl_->weights[cfg_.draft];
   const auto& globals = impl_->weights[cfg_.layers];
   const auto s = stream_;
+  impl_->gemm.set_decode_rows(decode ? max_decode_rows_ : std::min(max_decode_rows_, projection_rows));
   if (!decode) stage_prefill_meta(req, first_pos, n);
   Batch b{decode ? d_req_ids_ : d_prefill_req_, decode ? d_step_pos_ : d_prefill_pos_, nullptr, 0, n, 0};
   const auto matmul = [&](const B* x, const B* weight, auto* out, int cols, int width = 0,
