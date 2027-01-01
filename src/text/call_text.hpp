@@ -35,7 +35,7 @@ class CallTextMemory {
   explicit CallTextMemory(size_t max_bytes = kDefaultBytes);
 
   // The key of a call. nullopt when `arguments` is not a JSON object or
-  // holds what the key cannot spell (a number outside the reader's range).
+  // contains a number that would change value in the key.
   static std::optional<std::string> key(std::string_view name, const minijson::Value& arguments);
 
   // Keeps `arguments_text`, the JSON object the model wrote as the call's

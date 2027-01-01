@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "text/chat_template.hpp"
+#include "text/json_grammar.hpp"
 
 namespace dgpp::text {
 
@@ -12,6 +13,9 @@ CallTextMemory::CallTextMemory(size_t max_bytes) : max_bytes_(max_bytes) {}
 std::optional<std::string> CallTextMemory::key(std::string_view name, const minijson::Value& arguments) {
   if (!arguments.is_object()) return std::nullopt;
   try {
+    // Both the model and the returning client can supply a number that
+    // would round to the key of a different call.
+    if (!json_numbers_round_trip(arguments)) return std::nullopt;
     Value::JsonStyle style;
     style.ensure_ascii = false;
     style.sort_keys = true;
@@ -35,8 +39,7 @@ void CallTextMemory::remember(std::string_view name, std::string_view arguments_
   const std::string text(arguments_text);
   std::optional<std::string> k;
   try {
-    const auto parsed = minijson::parse(text);
-    if (text.find_first_not_of(" \t\r\n", parsed.consumed) != std::string::npos) return;
+    const auto parsed = minijson::parse_document(text);
     k = key(name, parsed.root);
   } catch (const std::exception&) {
     return;

@@ -282,12 +282,13 @@ reuse it. With `engine.model_call_text` (`--model-call-text`) the
 server remembers each call the model writes, keyed by the tool's name and
 the value of its arguments. When a call in the history has the same name and
 an equal value, the template receives the model's own text for it. Key order,
-spacing and escapes do not matter. A call the client changed has another
-value and is written as the client sent it.
+spacing and escapes do not matter. If the client changes a value, the
+template formats the client's arguments. The server skips both storage
+and lookup when a number would round to a different value in the key.
 
 The memory lives on rank 0, holds up to 8 MiB of calls and forgets the least
-recently used first. A restart empties it. It applies to models whose
-template writes argument text as given, which is Amazon Ergo and NemoChonk today.
+recently used first. A restart empties it. Amazon Ergo and NemoChonk
+use this memory because their templates can write argument text verbatim.
 
 ## Hits inside an entry
 

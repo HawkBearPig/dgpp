@@ -276,6 +276,39 @@ DGPP_TEST(call_text_recalls_what_the_model_wrote) {
   require(recall(memory, "now", "{ }") == std::string("{}"), "an empty object recalls");
 }
 
+DGPP_TEST(call_text_does_not_substitute_a_rounded_number) {
+  const auto check_pair = [](const std::string& a, const std::string& b) {
+    const auto args = [](const std::string& n) { return R"({"p":[{"x":)" + n + R"(}],"id":4})"; };
+    CallTextMemory first, second;
+    first.remember("edit", args(a));
+    require(!recall(first, "edit", args(b)), a + " recalled for " + b);
+    second.remember("edit", args(b));
+    require(!recall(second, "edit", args(a)), b + " recalled for " + a);
+  };
+  check_pair("1.0000000000000001", "1.0");
+  check_pair("0.10000000000000001", "0.1");
+  check_pair("18446744073709551615", "18446744073709551614");
+  check_pair("-9223372036854775809", "-9223372036854775810");
+
+  // Perturb the last digit far enough past the decimal point that the
+  // values always land on the same double, across a range of magnitudes.
+  std::mt19937 rng(270);
+  for (int i = 0; i < 2000; ++i) {
+    const std::string sign = rng() % 2 ? "-" : "";
+    const std::string prefix = sign + std::to_string(1 + rng() % 9) + ".";
+    const std::string exponent = "e" + std::to_string(static_cast<int>(rng() % 601) - 300);
+    const std::string zeros(18 + rng() % 32, '0');
+    check_pair(prefix + zeros + std::to_string(1 + rng() % 9) + exponent, prefix + "0" + exponent);
+  }
+
+  CallTextMemory memory;
+  const std::string model = R"({"p":[{"x":1.00e-1}],"id":4})";
+  memory.remember("edit", model);
+  memory.remember("edit", R"({"p":[{"x":0.10000000000000001}],"id":4})");
+  require(recall(memory, "edit", R"({"id":4, "p":[{"x":0.1}]})") == model,
+          "a rounded number must not replace the text of an exactly matching call");
+}
+
 DGPP_TEST(call_text_forgets_the_least_recently_used_call_first) {
   CallTextMemory memory(4096);
   const auto text = [](int i) { return R"({"command":"echo )" + std::string(200, 'a' + static_cast<char>(i % 26)) + R"("})"; };
