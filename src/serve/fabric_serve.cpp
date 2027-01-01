@@ -964,13 +964,9 @@ JournalRecord decode_journal_line(std::string_view line) {
       s.prefill_early_admission = early->as_int() == -1 ? std::nullopt
                                                      : std::optional<bool>(early->as_int() == 1);
     }
+    s.prefill_sparse_cuts = optional_policy_integer(v, "psparse", 0, 1) != 0;
     // The prefix cache's entry policy (2026-09-28): records before it carry
     // neither key — no floor, no head cut, what such a rank 0 ran.
-    if (const auto* sparse = v.find("psparse")) {
-      if (!sparse->is_number() || (sparse->as_int() != 0 && sparse->as_int() != 1))
-        throw std::runtime_error("journal: settings record with a bad sparse-cuts flag");
-      s.prefill_sparse_cuts = sparse->as_int() == 1;
-    }
     if (const auto* pmin = v.find("pmin")) {
       if (!pmin->is_number() || pmin->as_int() < 0 || pmin->as_int() > (1 << 30))
         throw std::runtime_error("journal: settings record with a bad prefix entry floor");
@@ -1290,11 +1286,7 @@ JournalRecord decode_journal_line(std::string_view line) {
           throw std::runtime_error("journal: warm record with a bad early-prefill-admission flag");
         rec.admission.prefill_early_admission = early->as_int() == 1;
       }
-      if (const auto* sparse = v.find("psparse")) {
-        if (!sparse->is_number() || (sparse->as_int() != 0 && sparse->as_int() != 1))
-          throw std::runtime_error("journal: warm record with a bad sparse-cuts flag");
-        rec.admission.prefill_sparse_cuts = sparse->as_int() == 1;
-      }
+      rec.admission.prefill_sparse_cuts = optional_policy_integer(v, "psparse", 0, 1) != 0;
       if (const auto* pmin = v.find("pmin")) {
         if (!pmin->is_number() || pmin->as_int() < 0 || pmin->as_int() > (1 << 30))
           throw std::runtime_error("journal: warm record with a bad prefix entry floor");

@@ -804,6 +804,23 @@ void test_journal_codec() {
                 "absent legacy settings remain explicitly disabled, not automatic");
       }
     }
+    for (const auto& original : {dgpp::serve::encode_journal_settings(ws),
+                                 dgpp::serve::encode_journal_warm(entry_policy)}) {
+      const std::string key = R"("psparse":)";
+      const auto at = original.find(key);
+      require(at != original.npos, "sparse cuts enabled on the wire");
+      for (const std::string value : {"-0.5", "0.5", "1.5", "2", "1e40", "true", "null", R"("1")"}) {
+        auto line = original;
+        line.replace(at + key.size(), 1, value);
+        bool refused = false;
+        try {
+          (void)dgpp::serve::decode_journal_line(line);
+        } catch (const std::runtime_error& e) {
+          refused = std::string(e.what()).find("psparse") != std::string::npos;
+        }
+        require(refused, "invalid psparse must be rejected by name: " + value);
+      }
+    }
     for (const std::string value : {"-2", "2", "0.5", "true", "null", "\"auto\""}) {
       auto line = dgpp::serve::encode_journal_settings(ws);
       const auto at = line.find("\"pfearly\":1");
