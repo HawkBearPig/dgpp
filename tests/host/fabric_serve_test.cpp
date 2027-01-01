@@ -370,6 +370,9 @@ void test_settings_handshake() {
   sent.mtp_schedule_best_option = true;
   sent.mtp_schedule_drawn = true;
   sent.prefill_chunk_tokens = 2048;
+  sent.nemochonk_prefill_checkpoint = true;
+  sent.nemochonk_prefill_wy = true;
+  sent.nemochonk_prefill_mxfp8 = true;
   sent.decode_attention_runs = false;
   sent.memory_headroom_gib = 0.5;
   sent.prefill_dense = "streaming";
@@ -422,6 +425,9 @@ void test_settings_handshake() {
     require(got.mtp_schedule_best_option, "the expected-gain choice of depth must cross the wire");
     require(got.mtp_schedule_drawn, "the schedule for drawn drafts must cross the wire");
     require(got.prefill_chunk_tokens == 2048, "the prefill chunk must cross the wire");
+    require(got.nemochonk_prefill_checkpoint, "the prefill checkpoint must cross the wire");
+    require(got.nemochonk_prefill_wy, "prefill wy must cross the wire");
+    require(got.nemochonk_prefill_mxfp8, "prefill mxfp8 must cross the wire");
     require(!got.decode_attention_runs, "the decode attention's shared walk, turned off, must cross the wire");
     require(got.memory_headroom_gib == 0.5, "the memory plan's headroom must cross the wire");
     require(got.mtp_schedule && got.mtp_schedule_sampled_scale == 0.9,

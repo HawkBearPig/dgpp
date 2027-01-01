@@ -40,6 +40,9 @@ class PrefixCache {
     // (one tenant cannot pin the whole arena). 100: pins always protect.
     int pin_max_pct = 50;
   };
+  // Prompt endpoints hold the last prefill hidden row with a one-token
+  // draft lag. Never confuse them with a rolling or lookahead snapshot.
+  static constexpr int64_t kPromptEnd = -2;
   struct Entry {
     std::vector<int64_t> ids;   // the first `position` ids of the sequence
     Images images;             // immutable pixels shared across matching entries

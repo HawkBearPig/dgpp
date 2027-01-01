@@ -402,9 +402,16 @@ dgpp_set_common(dgpp_models_dory_layers)
 add_library(dgpp_models_nemochonk STATIC
   src/models/nemochonk/vision.cu
   src/models/nemochonk/loader.cpp
+  src/models/nemochonk/prefill.cpp
   src/models/nemochonk/forward.cpp)
 target_include_directories(dgpp_models_nemochonk PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(dgpp_models_nemochonk PUBLIC dgpp_loaders dgpp_kernels CUDA::cudart)
+set(DGPP_NEMOCHONK_WY_HEADER "" CACHE FILEPATH "GB10 header produced by scripts/prepare_nemochonk_gdp.py")
+if(DGPP_NEMOCHONK_WY_HEADER)
+  configure_file("${DGPP_NEMOCHONK_WY_HEADER}" "${CMAKE_CURRENT_BINARY_DIR}/generated/nemochonk_wy.hpp" COPYONLY)
+  target_include_directories(dgpp_models_nemochonk PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+  target_compile_definitions(dgpp_models_nemochonk PRIVATE DGPP_NEMOCHONK_WY=1)
+endif()
 dgpp_set_common(dgpp_models_nemochonk)
 
 add_library(dgpp_models_hy41 STATIC

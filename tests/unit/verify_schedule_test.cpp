@@ -45,6 +45,28 @@ DGPP_TEST(verify_schedule_drawn_uses_only_previously_tested_prefixes) {
   for (float v : fresh) require(std::isfinite(v), "unobserved probabilities are finite");
 }
 
+DGPP_TEST(verify_schedule_wide_feeds_keep_the_three_draft_packed_grid) {
+  constexpr int options[] = {0, 1, 2, 3, 4, 5, 6, 7};
+  require(dgpp::verify_finish_limit(options, 7, 1) == 0, "a pending target needs no extra draft");
+  require(dgpp::verify_finish_limit(options, 7, 3) == 2, "finish the remaining three tokens");
+  require(dgpp::verify_finish_limit(options, 3, 9) == 3, "a fresh feed has three valid drafts");
+  require(dgpp::verify_finish_limit(options, 7, 0) == 7, "unknown output budget");
+
+  for (int depth : {5, 6, 7}) {
+    for (bool reuse : {false, true}) {
+      int shared = 0;
+      const int count = dgpp::scheduled_graph_variants(8, depth, 8 * (1 + depth), depth + 1,
+                                                        true, &shared, reuse, true, 3);
+      int packed = 0;
+      for (int k : {1, 2, 3, 4, 6, 8})
+        packed += static_cast<int>(dgpp::verify_rows_totals(k, 3, 32).size());
+      const int copies = reuse ? 1 : 2;
+      require(shared == copies * packed, "size every packed three-draft executable");
+      require(count - shared == copies * (8 * (depth + 2) + 6), "reserve one hold-width graph per scalar slot");
+    }
+  }
+}
+
 DGPP_TEST(verify_schedule_three_drafts_pack_uneven_requests_and_restore_the_full_block) {
   for (int k : {2, 3, 4, 6, 8}) {
     const auto totals = dgpp::verify_rows_totals(k, 3, 32);

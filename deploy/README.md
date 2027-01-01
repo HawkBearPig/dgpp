@@ -26,11 +26,9 @@ has its own allowed settings and token limits. Both feature flags default to
 
 One template per model, quantization and world size:
 `cluster_<model>_<quant>_w<n>.example.json`. An optional trailing
-`_<variant>` names a template that deviates from that shape in one documented
-engine setting rather than in its size — today
-`cluster_qwen-3.8-flash-next_nvfp4_w2_yarn512k.example.json`, the same two-Spark
-NVFP4 deployment with the YaRN rope ramp switched on. Base shapes stay unique;
-a variant may repeat a base only with that suffix. Local copies use the same name
+`_<variant>` identifies a different configuration with the same model,
+quantization and world size. Examples include the Qwen `_yarn512k` ramp
+and the NemoChonk Flash `_fast` prefill settings. Local copies use the same name
 without `.example` and stay Git-ignored; the launcher fills the nodes, the SSH
 user and the HTTP/fabric/journal port defaults from the site's `.env`
 (`scripts/site_env.py`). Set `"ports": {"metrics": 29972}` in a deployment
@@ -179,7 +177,8 @@ them.
 | [cluster_flint_fp8-nvfp4_w2.example.json](cluster_flint_fp8-nvfp4_w2.example.json) | the same on two nodes: the heads, experts and MLP slices halved per rank | ditto |
 | [cluster_flint_fp8-nvfp4_w4.example.json](cluster_flint_fp8-nvfp4_w4.example.json) | the same on four nodes | ditto |
 | [cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w3.example.json](cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w3.example.json) | NemoChonk Flash Preview on three Sparks with Pixtral and function tools. The BF16 backbone uses lossless BF12 copies for decode. Routed experts use MXFP4 with MXFP8 activations. Eight slots share a 262,144-token FP8 pool. The bus derives bulk pacing from the fabric. | Set `engine.bf16_weights` to `checkpoint` to save memory or use `--no-mtp` to disable drafting. |
-| [cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json](cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json) | NemoChonk Flash Preview with Pixtral and function tools on four Sparks, BF16 backbone, MXFP4 routed experts with MXFP8 activations, FP8 sparse attention cache, eight slots and a shared 1,048,576-token pool. | Disable the three MTP proposals with `--no-mtp`. |
+| [cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json](cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json) | Four Sparks, BF16 backbone, MXFP4 experts, eight slots sharing 1,048,576 FP8 cache tokens, up to seven adaptive MTP proposals and 16,384-token idle chunks. Saves a 4K prefix checkpoint within the last pass. | Uses the original target precision. [Scheduling and latency](../docs/nemochonk_plan.md#four-rank-throughput-settings) |
+| [cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4_fast.example.json](cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4_fast.example.json) | The same four-Spark settings plus **lossy** WY recurrence and MXFP8 projections on eligible long text passes. Adds about 3.88 GiB per rank. | Requires the [GB10 WY build](../docs/nemochonk_plan.md#building-the-optional-wy-kernels). Use the standard template to retain BF16 prefill. |
 | [cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w1.example.json](cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w1.example.json) | NemoChonk Nano Preview on one Spark, 24 GDP heads and 4,096 expert channels per rank. Eight slots share 1,048,576 tokens. Includes Pixtral and function tools. | Disable three-token MTP with `--no-mtp`. |
 | [cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w2.example.json](cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w2.example.json) | NemoChonk Nano Preview on two Sparks, 12 GDP heads and 2,048 expert channels per rank. Eight slots share 1,048,576 tokens. Includes Pixtral and function tools. | Disable three-token MTP with `--no-mtp`. |
 | [cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w4.example.json](cluster_nemochonk-nano-95b-a7b-preview_mxfp4-mxfp8_w4.example.json) | NemoChonk Nano Preview on four Sparks, 6 GDP heads and 1,024 expert channels per rank. Eight slots share 1,048,576 tokens. Includes Pixtral and function tools. | Disable three-token MTP with `--no-mtp`. |

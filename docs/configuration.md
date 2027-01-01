@@ -450,11 +450,35 @@ The startup log and `service.admission` in `/v1/metrics` report the
 effective policy. Restore the template's values for any fields it sets
 explicitly when reverting a change.
 
+**NemoChonk Flash on four nodes.** The [standard template](../deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json)
+keeps the BF16 backbone and enables the in-pass prefix checkpoint. The
+[fast template](../deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4_fast.example.json)
+also sets `engine.nemochonk_prefill_wy` and
+`engine.nemochonk_prefill_mxfp8` to `true`. These independent switches
+are lossy. They can change logits, greedy answers and continuations from
+cached prefixes. They leave decode and draft arithmetic unchanged.
+Use the [optional GB10 build](nemochonk_plan.md#building-the-optional-wy-kernels)
+on every rank for WY. Without those kernels, requesting WY fails at startup.
+MXFP8 alone works with a standard build.
+
+Both templates allow up to seven adaptive proposals for a solo request
+and three for a packed batch. They gather new arrivals for up to 6 ms,
+wake the HTTP writer on output, and start idle prefill at 16,384 tokens.
+A short request may wait for that pass to finish. For a smaller idle
+pass, lower `prefill_chunk_tokens`, `prefill_idle_budget_tokens`,
+`prefill_idle_initial_tokens` and `prefill_idle_floor_tokens` together.
+Turn off `nemochonk_prefill_checkpoint` below 8,192. The precision
+switches apply to single text passes of 4,096, 8,192, 12,288 or 16,384
+rows. Mixed, image and other pass sizes use the original precision.
+
 | Key | What it controls and what to expect | Default |
 |---|---|---|
 | `engine.prefill_budget_tokens` | Shared token budget for prompts in a pass during generation. `-1` selects automatic budgeting, `0` disables budgeted interleaving and a positive value supplies an explicit cap. | -1 (automatic) |
 | `engine.prefill_idle_budget_tokens` | Idle token budget. `0` derives a ceiling of up to 4,096 tokens with automatic busy budgeting, or uses the explicit busy budget. A positive value must be at least the busy budget. | 0 (derive from busy policy) |
-| `engine.prefill_chunk_tokens` | Maximum prompt tokens per model pass. `0` uses the model's own limit. Positive overrides must be multiples of 1,024 up to 4,096 for NemoChonk or 8,192 for [Ergo](ergo_plan.md). Other families have fixed limits. Larger chunks can require more working memory. | 0 (model limit) |
+| `engine.prefill_chunk_tokens` | Maximum prompt tokens per model pass. `0` uses the model's own limit. Positive overrides must be multiples of 1,024 up to 16,384 for [four-rank NemoChonk Flash](nemochonk_plan.md), 4,096 for other NemoChonk deployments or 8,192 for [Ergo](ergo_plan.md). Other families have fixed limits. Larger chunks can require more working memory. | 0 (model limit) |
+| `engine.nemochonk_prefill_checkpoint` | On [four-rank NemoChonk Flash](nemochonk_plan.md#in-pass-prefill-checkpoints), save the last reusable prefix during the final text prefill pass. Requires `prefill_chunk_tokens` of at least 8,192. A large enough scheduler budget can avoid a second pass, at the cost of a longer wait for a new arrival. | false |
+| `engine.nemochonk_prefill_wy` | **Lossy.** Use [chunked WY recurrence](nemochonk_plan.md#optional-precision-for-long-text-prefill) on single text passes in multiples of 4,096 rows. Requires Flash TP4, a chunk limit divisible by 4,096 and the optional GB10 kernels. | false |
+| `engine.nemochonk_prefill_mxfp8` | **Lossy.** Use [MXFP8 projections](nemochonk_plan.md#optional-precision-for-long-text-prefill) for the same passes on Flash TP4. Requires a chunk limit divisible by 4,096. Adds about 3.88 GiB per rank with 16K rows. Works independently of WY. | false |
 | `engine.decode_gap_target_ms` | Soft target for the time between a request's token-producing generation steps, from 0 to 3,600,000 ms. `0` disables this target. | 1000 ms |
 | `engine.first_token_target_ms` | Soft target from arrival to first token, including queue time, from 0 to 3,600,000 ms. `0` disables this target. | 3000 ms |
 | `engine.prefill_initial_tokens` | Starting automatic chunk size before timing measurements, from 1 to 1,073,741,824 tokens. Adjusted to alignment, capacity and the idle ceiling. Larger values can increase the first chunk's duration. | 256 tokens |
@@ -665,7 +689,7 @@ as described above.
 | Key | What it controls and what to expect | Default |
 |---|---|---|
 | `engine.mtp` | Enable native MTP drafting and verification. Can reduce generation time but uses draft state and extra computation. Requires `decode_graph: true`; cannot be combined with `dflash_model`. | false |
-| `engine.mtp_depth` | Native MTP chains support 1–5 draft tokens per step. [Hy4.1-flash](model_cards/Hy4.1-flash.md#dfly21) accepts 1–7 DFly proposals and uses three with per-request verification in all its templates. MiniMax and Inkling 2 require their bundled seven-proposal draft block. More drafts can produce more accepted tokens per pass, but use extra verification rows and can waste work. Values above 1 require MTP. DeepSeek templates set their supported block depth explicitly: V4.1 uses 4 and V4 uses 5. | 1; when omitted with DeepSeek, MiniMax, Inkling 2 or NemoChonk, use the checkpoint's draft block size |
+| `engine.mtp_depth` | Native MTP chains support 1–5 draft tokens per step. [Four-rank NemoChonk Flash](nemochonk_plan.md#adaptive-verification) supports up to seven with adaptive per-request MTP scheduling and defaults to three. [Hy4.1-flash](model_cards/Hy4.1-flash.md#dfly21) accepts 1–7 DFly proposals and uses three with per-request verification in all its templates. MiniMax and Inkling 2 require their bundled seven-proposal draft block. More drafts can produce more accepted tokens per pass, but use extra verification rows and can waste work. Values above 1 require MTP. DeepSeek templates set their supported block depth explicitly: V4.1 uses 4 and V4 uses 5. | 1; when omitted with DeepSeek, MiniMax, Inkling 2 or NemoChonk, use the checkpoint's draft block size |
 | `engine.mtp_draft` | Draft choice for sampled requests. `sampled` draws from the draft distribution. `greedy` proposes its most likely token. Both use exact verification but can have different acceptance rates. `auto` selects greedy for DeepSeek-V4-Flash, DeepSeek-V4.1-Flash and Ergo (their DSpark block's argmax out-proposes a draw at the request's own temperature) and sampled for other native families except Hy4.1-flash. Hy4.1-flash supports only greedy proposals and accepts either greedy or sampled target requests. A request that draws its drafts takes the scheduled verify depth only under `engine.mtp_schedule_drawn`. DFlash2 on the other families uses sampled for `auto`. Greedy client requests are unaffected. | `auto` |
 | `engine.mtp_draft_temperature` | Draft sampling temperature as a multiple of the client's temperature, greater than 0 and at most 4. Lower values make proposals more concentrated; higher values spread them out. This changes draft acceptance, not the target output distribution. Applies to sampled MTP and DFlash2 proposals. | 1.0 |
 | `engine.mtp_verify` | Verification rule for sampled drafts. `token` checks them one at a time. `block` checks them jointly and can accept more tokens, while preserving the target distribution. It falls back to token verification where the block rule cannot be used. Greedy requests are unaffected. | `token` |

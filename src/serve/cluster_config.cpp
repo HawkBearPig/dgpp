@@ -570,6 +570,9 @@ ClusterConfig parse_cluster_config(const std::string& json, const std::string& w
         else if (p.key == "model_alias") e.model_alias = text(p.value, ek, what);
         else if (p.key == "prefill_idle_budget_tokens") e.prefill_idle_budget_tokens = static_cast<int>(integer(x, ek, what, 0, 1 << 30));
         else if (p.key == "prefill_chunk_tokens") e.prefill_chunk_tokens = static_cast<int>(integer(x, ek, what, 0, 1 << 20));
+        else if (p.key == "nemochonk_prefill_checkpoint") e.nemochonk_prefill_checkpoint = boolean(x, ek, what);
+        else if (p.key == "nemochonk_prefill_wy") e.nemochonk_prefill_wy = boolean(x, ek, what);
+        else if (p.key == "nemochonk_prefill_mxfp8") e.nemochonk_prefill_mxfp8 = boolean(x, ek, what);
         else if (p.key == "decode_attention_runs") e.decode_attention_runs = boolean(x, ek, what);
         else if (p.key == "expert_parallel") e.expert_parallel = boolean(x, ek, what);
         else if (p.key == "decode_gap_target_ms") e.decode_gap_target_ms = static_cast<int>(integer(x, ek, what, 0, sched::kMaxLatencyTargetMs));

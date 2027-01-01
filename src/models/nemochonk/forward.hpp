@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <memory>
 #include <stdexcept>
 
@@ -9,6 +10,7 @@
 #include "engine/paged_blocks.hpp"
 #include "engine/session_model.hpp"
 #include "kernels/nemochonk.hpp"
+#include "models/nemochonk/prefill.hpp"
 
 namespace dgpp::nemo {
 
@@ -42,6 +44,15 @@ class Model : public SessionModel<Model> {
                                       SnapshotRequest* snap = nullptr, int64_t attach = 0,
                                       const std::vector<ImageInput>* images = nullptr);
   bool session_prefill_advance(PrefillCursor& cursor, int64_t chunk = 0);
+  void enable_prefill_checkpoint(bool enabled) { prefill_checkpoint_ = enabled; }
+  static bool can_checkpoint(const PrefillCursor& cursor, int64_t budget) {
+    const int64_t cut = cursor.span_end(), rows = cut - cursor.next;
+    return cursor.cut_index + 1 == cursor.cuts.size() && budget > 0 &&
+           cursor.chunk_end(cursor.next, cursor.end, budget) == cursor.end &&
+           rows >= 4096 && rows % 4096 == 0 && cut % 4096 == 0 && cursor.end - cut == 4096 &&
+           (!cursor.images || cursor.images->empty());
+  }
+  void write_prefill_snapshot(int req, const SnapshotRequest& snap, int suffix, int last_prefix_row);
   void validate_mixed_prefill_cursor(const PrefillCursor& cursor) const {
     if (cursor.images && !cursor.images->empty())
       throw std::invalid_argument("NemoChonk: images require a single prefill walk");
@@ -68,6 +79,9 @@ class Model : public SessionModel<Model> {
   static constexpr int next_chain_depth(int depth, int verified) {
     return depth == 3 && verified < 2 ? 2 : depth;
   }
+  static constexpr int next_solo_depth(int depth, int verified) {
+    return depth < 3 ? depth : std::clamp(verified + 1, 2, depth);
+  }
   // The graph shape fixes the number of requests and verify rows.
   // Give a mixed pass one third proposal for each row beyond two per
   // request, plus half a batch of headroom to recover from weak steps.
@@ -77,18 +91,45 @@ class Model : public SessionModel<Model> {
     if (depth != 3 || requests <= 4 || total < 3 * requests) return requests;
     return std::min(requests, total - 3 * requests + (requests + 1) / 2);
   }
+  // Charge for deeper sampled rows only after observing strong prefixes.
+  // Inspect completed rounds only. Looking at the pending draw when
+  // choosing a width would bias the rejection test.
+  static constexpr int sampled_chain_limit(int available, const std::array<uint64_t, 8>& attempts,
+                                           const std::array<uint64_t, 8>& accepts) {
+    int width = std::min(3, available);
+    while (width < available && attempts[width - 1] >= 8 &&
+           accepts[width - 1] * 2 >= attempts[width - 1])
+      ++width;
+    return width;
+  }
+  // A graph that verifies three proposals normally produces four for
+  // the following step. Use the three-output graph on weak prefixes.
+  // Only completed steps of this slot can affect the choice. For a
+  // sampled chain, speculate on growth just before its eighth trial
+  // if even one more success could clear the verification threshold.
+  static constexpr bool grow_solo_chain(bool sampled, uint64_t tried, uint64_t survived) {
+    if (sampled) return tried >= 7 && 2 * (survived + 1) >= tried + 1;
+    return tried >= 1 && 2 * survived >= tried;
+  }
+  // Keep the three-draft verify grid and work budget in a batch. The
+  // persistent feed still holds all drafts when a slot goes solo.
+  static constexpr int batch_chain_limit(const Config& cfg, int depth) {
+    return !cfg.nano && cfg.ranks == 4 ? std::min(depth, 3) : depth;
+  }
+  int batch_chain_limit(int depth) const { return batch_chain_limit(cfg_, depth); }
   static int prefill_chunk_tokens() { return chunk_tokens_; }
   static void set_prefill_chunk_tokens(int tokens) {
-    if (tokens < 1024 || tokens > 4096 || tokens % 1024)
-      throw std::invalid_argument("NemoChonk: prefill chunk must be a multiple of 1024 from 1024 to 4096");
+    if (tokens < 1024 || tokens > 16384 || tokens % 1024)
+      throw std::invalid_argument("NemoChonk: prefill chunk must be a multiple of 1024 from 1024 to 16384");
     chunk_tokens_ = tokens;
   }
   static constexpr size_t block_bytes(bool mtp, const Config& cfg = flash) {
     return size_t(block) * (cfg.sparse_layers + mtp) * cache_bytes;
   }
-  static MemoryPlan plan_memory(int rows, int64_t tokens, int slots, int decode, bool mtp, const Config& cfg = flash);
+  static MemoryPlan plan_memory(int rows, int64_t tokens, int slots, int decode, bool mtp,
+                                const Config& cfg = flash, PrefillOptions options = {});
   Model(const std::string& checkpoint, int rank, BoundaryReducer* reducer, int rows,
-        int64_t tokens, int slots, int decode, bool mtp, const Config& cfg = flash);
+        int64_t tokens, int slots, int decode, bool mtp, const Config& cfg = flash, PrefillOptions options = {});
   ~Model();
   int64_t prefill_group_span_limit() const { return max_tokens_; }
   Outputs run_rows(const RowRun& run);
@@ -100,6 +141,10 @@ class Model : public SessionModel<Model> {
   bool has_pool() const { return true; }
   Pool& pool() { return pool_; }
   const Pool& pool() const { return pool_; }
+  bool supports_prompt_endpoint() const { return mtp_ && !cfg_.nano && cfg_.ranks == 4; }
+  // Changing the idle compute limit must not drop existing cache cuts.
+  static int prefix_chunk_tokens() { return std::min(4096, chunk_tokens_); }
+  Outputs resume_prompt_logits(int req);
   void graph_prepare();
   size_t draft_state_bytes() const { return 0; }
   void write_draft_snapshot(int, uint8_t*, bool, int64_t) {}
@@ -114,6 +159,8 @@ class Model : public SessionModel<Model> {
 
  private:
   inline static int chunk_tokens_ = 2048;
+  bool prefill_checkpoint_ = false;
+  int checkpoint_rows_ = 0;
   const Config cfg_;
   struct Impl;
   std::unique_ptr<Impl> impl_;

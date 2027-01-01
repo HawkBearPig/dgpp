@@ -288,6 +288,7 @@ struct VerifyProgress {
   double tokens = 0, rounds = 0;
   int passes = 0;
   double logit_offset = 0.;
+  double sampled_rate = 0.;
 
   void record(int count) {
     ++passes;
@@ -495,7 +496,7 @@ struct VerifyGraphIds {
 // hold less than the others (the memory plan sizes the two kinds apart).
 inline int scheduled_graph_variants(int slots, int depth, int max_rows, int options, bool per_request,
                                     int* shared_rows = nullptr, bool reuse_graphs = false,
-                                    bool singleton = false) {
+                                    bool singleton = false, int packed_depth = 0) {
   const int rows_per_request = 1 + depth;
   const int batch_slots = std::min(slots, max_rows / std::max(1, rows_per_request));
   std::vector<int> families;
@@ -509,8 +510,12 @@ inline int scheduled_graph_variants(int slots, int depth, int max_rows, int opti
   const int copies = reuse_graphs ? 1 : 2;
   int variants = copies * (slots * (1 + reduced) + static_cast<int>(families.size()));
   int shared = 0;
+  if (!packed_depth) packed_depth = depth;
+  // Reserve the additional scalar replay that keeps the packed
+  // chain width. Capture can omit it when bus IDs are scarce.
+  if (per_request && packed_depth < depth && options > 1) variants += copies * slots;
   for (const int k : families) {
-    if (per_request) shared += copies * static_cast<int>(verify_rows_totals(k, depth, max_rows).size());
+    if (per_request) shared += copies * static_cast<int>(verify_rows_totals(k, packed_depth, max_rows).size());
     else variants += copies * reduced;
   }
   if (shared_rows) *shared_rows = shared;
