@@ -1079,17 +1079,11 @@ class Scheduler {
   }
   int prompt_endpoint(const Request& r) const;
   PrefixPlan plan_prefix(const Request& r) const;
-  // The structural boundaries the engine's cold prefill cuts at (2026-09-28):
-  // only where this deployment can take a snapshot — the cache on and the
-  // boundary's aligned image at or past the entry floor — so a cache hit
-  // and a miss are the same walk, and so is a request that opts out. A cut
-  // a snapshot never stands on served nothing and made a prompt's cold walk
-  // differ from its rows in a group walk (the DSA sites are not
-  // split-invariant).
+  bool can_save_endpoint(const Request& r) const;
+  // Choose the snapshots before allocating slots. An empty plan represents
+  // a cold read, including the cuts needed by a request that opts out.
+  void plan_snapshots(const Request& r, int64_t deepest, PrefixPlan& plan) const;
   std::vector<int64_t> cut_boundaries(const Request& r) const;
-  // The aligned first boundary with a prefix before it; inside a named
-  // opening, the first at or above the entry floor.
-  int64_t first_boundary(const Request& r) const;
   // Project the same arena allocation order as begin_prefill before a
   // group starts. Planned attaches are retained separately in the cache.
   struct OpeningPlans {

@@ -7037,6 +7037,7 @@ DGPP_TEST(glm_tp_prefix_cache_scheduler_hot_matches_cold) {
 struct OpeningRig {
   struct Ops : public dgpp::sched::SchedulerObserver {
     std::string ops;
+    std::shared_ptr<dgpp::PrefillMonitor> monitor;
     void on_token(const std::string&, int64_t, int) override {}
     void on_retire(const std::string&, const dgpp::sched::Scheduler::Result&) override {}
     void on_prefix(const std::string& id, const char* op, int64_t position, int) override {
@@ -7076,6 +7077,7 @@ struct OpeningRig {
         engine = std::make_unique<dgpp::GenEngineAdapter>(&m, 2, dgpp::make_w1_pick(cfg.vocab_size),
                                                           nullptr, nullptr, /*prefix_slots=*/6);
       Ops ops;
+      ops.monitor = engine->prefill_monitor();
       dgpp::sched::Scheduler sched(engine.get(), /*eos_token_ids=*/{}, 0, policy);
       sched.set_observer(&ops);
       body(sched, ops);
@@ -7145,10 +7147,10 @@ DGPP_TEST(glm_tp_prefix_cache_opening_snapshots_match_cold) {
 // opted-out prompt is read whole, by the engine's plain prefill.)
 DGPP_TEST(glm_tp_prefix_cache_sparse_cuts_match_cold) {
   for (const bool graph : {false, true})
-    for (const int budget : {0, 8}) {
+    for (const int budget : {0, 8, 64}) {
       const std::string label =
           std::string(graph ? " (graph" : " (eager") + ", budget " + std::to_string(budget) + "): ";
-      int64_t steps[2] = {0, 0};
+      uint64_t steps[2] = {0, 0};
       for (const bool sparse : {false, true}) {
         dgpp::sched::AdmissionPolicy policy;
         policy.prefix_head_snapshots = true;
@@ -7164,8 +7166,16 @@ DGPP_TEST(glm_tp_prefix_cache_sparse_cuts_match_cold) {
         };
         std::vector<int64_t> tools, system;
         OpeningRig::run(graph, policy, [&](dgpp::sched::Scheduler& sched, OpeningRig::Ops& ops) {
-          submit(sched, "first", 43, false);
-          steps[sparse] = sched.meters().prefill_chunk_steps;
+          // The monitor also sees forwards within a single scheduler tick.
+          const auto before = ops.monitor->progress_epoch();
+          const auto first = submit(sched, "first", 43, false);
+          const auto after = ops.monitor->progress_epoch();
+          steps[sparse] = after - before;
+          if (budget > 0) {
+            require(submit(sched, "bypass", 43, true) == first, "opt-out transcript" + label);
+            require(ops.monitor->progress_epoch() - after == steps[sparse],
+                    "opt-out must use the same number of forwards" + label);
+          }
           for (const std::string at : {"8", "20", "40"})
             require(ops.ops.find("first:snapshot@" + at + " ") != std::string::npos,
                     "no snapshot at " + at + label + ops.ops);

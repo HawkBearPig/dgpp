@@ -771,6 +771,74 @@ DGPP_TEST(qwen_wide_compaction_fp8_preserves_projection_bits) {
   }
 }
 
+// With a relative budget, missing the document stop at 12288 shifts the
+// subsequent chunks. A shorter prompt can skip all stops in one-shot prefill.
+// Both fixtures have a near tie at the first greedy pick.
+DGPP_TEST(qwen_engine_sparse_cuts_preserve_cold_logits) {
+  auto cfg = qwenfx::tiny_config();
+  cfg.max_position_embeddings = 32768;
+  const std::string dir = "qwen_engine_fixture/sparse_cuts";
+  qwenfx::write_fixture_for(cfg, dir);
+  QwenModel model(cfg, dir, 4096, 32768, QwenResidency::Resident, nullptr, 0, 1, 2);
+  struct Read {
+    std::vector<float> logits;
+    std::vector<int64_t> ends, generated;
+    uint64_t forwards = 0;
+  };
+  for (const bool one_shot : {false, true}) {
+    dgpp::sched::SchedulerRequest request;
+    request.id = one_shot ? "one-shot" : "document";
+    request.boundaries = one_shot ? std::vector<int64_t>{1100, 1200, 1316, 1566, 1722, 1800}
+                                  : std::vector<int64_t>{1100, 1200, 12288, 16500};
+    request.head_boundary = 1200;
+    request.max_steps = 1;
+    std::mt19937 rng(one_shot ? 257 : 760);
+    for (int i = 0; i < (one_shot ? 2000 : 16584); ++i) request.prompt.push_back(rng() % cfg.vocab_size);
+
+    const auto read = [&](int slots, bool bypass) {
+      Read result;
+      auto pick = dgpp::make_w1_pick(cfg.vocab_size);
+      EagerEngineAdapter<QwenModel> engine(
+          &model, 2, [&](const dgpp::DecodeOutputs& output) {
+            result.logits = output.logits;
+            return pick(output);
+          }, nullptr, nullptr, slots);
+      dgpp::sched::AdmissionPolicy policy;
+      policy.prefill_sparse_cuts = true;
+      policy.prefix_head_snapshots = true;
+      policy.prefix_min_tokens = 1024;
+      policy.prefill_budget_tokens = 4096;
+      // Disable early admission for the short prompt so it fits a single tick.
+      policy.prefill_early_admission = !one_shot;
+      dgpp::sched::Scheduler sched(&engine, {}, 0, policy);
+      request.no_cache = bypass;
+      sched.submit(request);
+      const auto before = engine.prefill_monitor()->progress_epoch();
+      while (sched.has_pending()) {
+        sched.tick();
+        result.ends.push_back(sched.meters().prompt_tokens_computed);
+      }
+      result.forwards = engine.prefill_monitor()->progress_epoch() - before;
+      result.generated = sched.results().back().generated;
+      require(sched.meters().prefix_tokens_saved == 0, "each read must be cold");
+      if (bypass) require(sched.meters().prefix_entries == 0, "opt-out published a snapshot");
+      return result;
+    };
+    const auto cold = read(8, false);
+    if (one_shot)
+      require(cold.ends.size() == 1 && cold.forwards == 4, "one tick must keep all three sparse stops");
+    else
+      require(std::find(cold.ends.begin(), cold.ends.end(), 12288) != cold.ends.end(), "missing document stop");
+    for (const bool bypass : {false, true}) {
+      const auto other = read(bypass ? 8 : 1, bypass);
+      const std::string label = request.id + (bypass ? " opt-out" : " single slot");
+      require(cold.ends == other.ends && cold.forwards == other.forwards, label + " changed the chunks");
+      require(!cold.logits.empty() && cold.logits == other.logits, label + " changed the first logits");
+      require(cold.generated.size() == 1 && cold.generated == other.generated, label + " changed the first pick");
+    }
+  }
+}
+
 static void check_mixed_prefill_engine(bool scheduled, bool adaptive = false) {
   const auto cfg = qwenfx::test_config();
   const std::string dir = "qwen_engine_fixture/mixed_plain";
