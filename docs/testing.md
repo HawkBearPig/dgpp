@@ -335,9 +335,12 @@ Where the head cut stands is covered by `scheduler_test`
 opening in the real templates) and `glm_tp_test`
 (`DGPP_TEST_FILTER=opening_snapshots`: replies behind each snapshot against
 an empty cache, on both engines). For `engine.prefill_sparse_cuts`,
-`scheduler_test` (`sparseCuts`) checks the stops and the reuse, the random
-cache tests vary the key, and `glm_tp_test` (`DGPP_TEST_FILTER=sparse_cuts`)
-compares the replies on the GPU.
+`scheduler_test` (`sparseCuts`) varies the entry floor, alignment, cache
+capacity, prompt endpoints and chunk sizes. Run `DGPP_TEST_FILTER=sparse_cuts`
+with both `glm_tp_test` and `qwen_engine_test` on the GPU. GLM compares
+forward counts and greedy replies on eager and graph engines. Qwen checks
+chunk boundaries, first logits and the first pick with eight slots, one slot
+and a cache opt-out for both one-shot and multi-tick prompts.
 
 For [shared reads](prefix-cache.md#openings-read-once), the
 `scheduler_prefixCache_sharedOpening` cases cover draft lookahead, a head
@@ -392,11 +395,12 @@ intact on both Qwen families). On a booted world,
 `scripts/serve_nvme_cache_check.py` drives the whole flow and
 `scripts/serve_nvme_cache_fuzz.py` drives random workloads with pins,
 opt-outs, concurrent clients, mid-flight cancels, clean restarts and rank
-crashes, checking every repeated answer against its first. On a world that
-attaches inside cached entries the repeated answers are reported without
-failing the run, because such a hit walks other prefill chunks than the
-first answer did. Set `engine.prefix_partial_hits` to false in the template
-for the strict comparison.
+crashes, checking every repeated answer against its first. Multiple clients,
+`engine.prefix_partial_hits` or `engine.prefill_sparse_cuts` can change the
+chunk sequence, so the driver reports transcript mismatches as advisory in
+these cases. For strict comparisons, use one client, disable both settings
+and [fix the chunk sizes](numerics.md). The `--strict-transcripts` flag
+counts every mismatch as a failure even when chunk sizes can vary.
 
 The Qwen fixture's duplicate-open cases check slab size and bytes before
 releasing ownership, then check stale-content clearing with persistence both
