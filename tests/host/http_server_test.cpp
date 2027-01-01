@@ -405,9 +405,9 @@ DGPP_TEST(http_connectionClose_deferredReply_notifiesDisconnectOnceAfterTheReply
   // GIVEN a handler that, like the generation service, keeps the writer after
   // handle() returns and answers later from idle() under a disconnect tag:
   struct DeferredHandler : HttpHandler {
-    std::atomic<int> requests{0};
-    std::atomic<int> disconnects{0};
-    std::atomic<uint64_t> last_tag{0};
+    int requests = 0;
+    int disconnects = 0;
+    uint64_t last_tag = 0;
     HttpResponseWriter* pending = nullptr;  // epoll thread only
     std::string body;
     bool responded = false;
@@ -445,7 +445,7 @@ DGPP_TEST(http_connectionClose_deferredReply_notifiesDisconnectOnceAfterTheReply
     std::thread& loop;
     ~Join() {
       server.stop();
-      loop.join();
+      if (loop.joinable()) loop.join();
     }
   } join{server, loop};
   const std::string reply = client.read_available(1000);
@@ -457,6 +457,10 @@ DGPP_TEST(http_connectionClose_deferredReply_notifiesDisconnectOnceAfterTheReply
                    "Connection: close\r\n\r\nhello" &&
               client.closed(),
           "the deferred reply precedes EOF: " + reply);
+  // close_conn closes the socket before calling on_disconnect. EOF can
+  // reach the client while the server thread still owns the handler.
+  server.stop();
+  loop.join();
   require(handler.requests == 1, "a request after the closing one is not read");
   require(handler.disconnects == 1 && handler.last_tag == 7,
           "the server's close notifies the tagged handler exactly once");
