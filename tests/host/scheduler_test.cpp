@@ -5945,6 +5945,42 @@ DGPP_TEST(prefix_cache_whole_takes_the_deepest_entry_the_prompt_starts_with) {
           "a shorter prompt takes the shallower entry");
 }
 
+DGPP_TEST(prefix_cache_whole_matches_lookup_with_every_position_marked) {
+  // An independent oracle for the memory scan, including ties after
+  // eviction and reuse of a slot. The indexed lookup already knows how
+  // to check image identity, shifted draft tokens and endpoint tags.
+  using Cache = dgpp::sched::PrefixCache;
+  Cache cache({12, 1, 64});
+  std::mt19937 rng(269);
+  for (int round = 0; round < 5000; ++round) {
+    auto ids = counted_prompt(2 + rng() % 48);
+    if (rng() % 2) ++ids[rng() % ids.size()];
+    Cache::Images images;
+    if (rng() % 2) {
+      const int offset = rng() % ids.size();
+      images = cache.image_keys({{offset, 1, 1, 1, std::vector<uint8_t>(3, rng() % 2)}});
+    }
+    std::vector<int64_t> cuts;
+    std::vector<uint64_t> hashes;
+    uint64_t hash = Cache::kSeed;
+    for (int64_t i = 1; i < static_cast<int64_t>(ids.size()); ++i) {
+      hash = Cache::extend_hash(hash, ids[i - 1]);
+      cuts.push_back(i);
+      hashes.push_back(Cache::with_images(hash, i, images));
+    }
+    const int expected = cache.lookup(ids, cuts, hashes, images);
+    const auto hit = cache.whole(ids, images);
+    require(hit.entry == expected && hit.position == (expected < 0 ? 0 : cache.entry(expected).position),
+            "whole lookup diverged at round " + std::to_string(round));
+
+    const int64_t pos = 1 + rng() % (ids.size() - 1);
+    const int64_t tags[] = {Cache::kPromptEnd, -1, ids[pos], ids[pos] + 1};
+    const int slot = cache.acquire_slot();
+    if (cache.insert(ids.data(), pos, slot, round, images, tags[rng() % 4]) < 0)
+      cache.give_back_slot(slot);
+  }
+}
+
 DGPP_TEST(scheduler_prefixCache_wholeEntryCompetesWithDiskByDepth) {
   // Memory whole-entry lookup and NVMe disk cut lookup compete purely by
   // depth: a deeper disk cut beats a shallower memory whole entry, and a
