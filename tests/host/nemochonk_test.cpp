@@ -457,7 +457,7 @@ int main(int argc, char** argv) try {
     check(tok.decode(got, false) == doc.root.at("rendered").as_string(), "wrong prompt decode");
     ++count;
   }
-  check(count >= 18, "empty or incomplete Tekken fixture");
+  check(count >= 19, "empty or incomplete Tekken fixture");
   check_opening(frontend);
   check_message_order(frontend);
   check_reasoning(frontend);
