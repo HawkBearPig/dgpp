@@ -1453,7 +1453,7 @@ __global__ void compact_eight_kernel(const int64_t* pos, int select_k, uint32_t*
   }
 }
 
-template <bool kRelu, bool kWide = false, bool kEight = false>
+template <bool kRelu, bool kWide = false, bool kEight = false, bool kCompact = false>
 __global__ __launch_bounds__(kEight ? 1024 : 256) void select_decode_kernel(
     const uint8_t* q_fp8, const float* w_folded, const int32_t* req_ids,
     const int64_t* pos, int rows, const int32_t* block_tables,
@@ -1847,7 +1847,7 @@ __global__ __launch_bounds__(kEight ? 1024 : 256) void select_decode_kernel(
     } else {
       // Compact keys already include their original pool ids. For the
       // dense eight-head scan reconstruct that field from the offset.
-      const int compact = kEight && rows <= kCompactQueries && visible >= kCompactMin
+      const int compact = kCompact && visible >= kCompactMin
                               ? hist_ws[kCompactQueries * kSelectHistBins + r] : 0;
       const int64_t scan = compact ? compact : visible;
       const auto load_key = [&](int64_t p) -> uint64_t {
@@ -5068,11 +5068,17 @@ void dsa_select_decode(const void* q_fp8, const float* w_folded,
     // Refinement scans the score keys with one block per query. Small
     // batches need more warps per block to keep those reads in flight.
     const int threads = rows <= 8 ? 1024 : rows <= 32 ? 512 : 256;
-    select_decode_kernel<true, false, true><<<dim3(1, rows), threads, smem, stream>>>(
-        static_cast<const uint8_t*>(q_fp8), w_folded, req_ids, pos, rows,
-        block_tables, blocks_per_request, static_cast<const uint8_t*>(index_k), index_scale,
-        pools_per_block, heads, select_k, kpool, max_selected, topk_out, out_counts,
-        keys_ws, ws_max_pools, hist_ws, bitmap_ws, bitmap_stride, counter_ws);
+    // Keep the compact-key branch out of the bulk prefill scan. The
+    // launch shape and workspace are fixed even under graph capture.
+    const auto refine = [&]<bool Compact>() {
+      select_decode_kernel<true, false, true, Compact><<<dim3(1, rows), threads, smem, stream>>>(
+          static_cast<const uint8_t*>(q_fp8), w_folded, req_ids, pos, rows,
+          block_tables, blocks_per_request, static_cast<const uint8_t*>(index_k), index_scale,
+          pools_per_block, heads, select_k, kpool, max_selected, topk_out, out_counts,
+          keys_ws, ws_max_pools, hist_ws, bitmap_ws, bitmap_stride, counter_ws);
+    };
+    if (filter) refine.template operator()<true>();
+    else refine.template operator()<false>();
     DGPP_CUDA_OK(cudaGetLastError());
     return;
   }
