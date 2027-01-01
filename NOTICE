@@ -65,3 +65,12 @@ One part of the network code follows another project's design.
    https://github.com/christopherowen/dgx-spark-networking
    Copyright 2026 Christopher Owen. Licensed under the Apache License,
    Version 2.0 (see LICENSE).
+
+6. Optional NemoChonk WY prefill kernels
+
+   Builds configured with DGPP_NEMOCHONK_WY_HEADER include kernels from
+   FlashInfer experimental b12x, compiled by scripts/prepare_nemochonk_gdp.py
+   with a fixed GB10 tile geometry and a standalone compilation adapter.
+   https://github.com/local-inference-lab/flashinfer/tree/2aedcc95d37a518792762a38cb3b4ab0b090b892/flashinfer/experimental/b12x
+   Copyright (c) 2025 by the b12x authors.
+   Licensed under the Apache License, Version 2.0 (see LICENSE).

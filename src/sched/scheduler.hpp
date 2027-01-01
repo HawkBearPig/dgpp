@@ -273,6 +273,10 @@ class SchedulerEngine {
     // token of a multi-token step still leaves its entry at its last
     // token. 0: only at the position.
     int snapshot_behind_rows = 0;
+    // When finer than the forward grid, the scheduler supplies the
+    // selected snapshot cuts to both prefill APIs.
+    int64_t cache_chunk_tokens = 0;
+    bool prompt_endpoint = false;  // can sample again from the complete prompt
   };
   virtual PrefixInfo prefix_info() const { return {}; }
   // The hop (M7 under a multi-token step): the request's next step may
@@ -1010,6 +1014,7 @@ class Scheduler {
     // snapshot slot with the position it holds (-1: none yet).
     std::vector<int64_t> cuts;
     std::vector<uint64_t> cut_hashes;
+    std::optional<uint64_t> endpoint_hash;
     int attach_entry = -1;
     int64_t attach_position = 0;
     // The deepest position a live entry offers the prompt past its cuts, kept
@@ -1064,6 +1069,7 @@ class Scheduler {
     return cache_.enabled() && !r.spec.no_cache && !r.cache_off &&
            (r.spec.images.empty() || engine_->supports_image_prefix_cache());
   }
+  int prompt_endpoint(const Request& r) const;
   PrefixPlan plan_prefix(const Request& r) const;
   // The structural boundaries the engine's cold prefill cuts at (2026-09-28):
   // only where this deployment can take a snapshot — the cache on and the

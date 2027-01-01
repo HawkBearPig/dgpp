@@ -104,6 +104,8 @@ Scheduler::Scheduler(SchedulerEngine* engine,
   pc.align = std::max<int64_t>(1, prefix_info_.align);
   pc.pin_max_pct = policy_.prefix_pin_max_pct;
   pc.chunk_tokens = std::max<int64_t>(1, prefix_info_.chunk_tokens);
+  if (prefix_info_.cache_chunk_tokens > 0)
+    pc.chunk_tokens = std::min(pc.chunk_tokens, prefix_info_.cache_chunk_tokens);
   cache_ = PrefixCache(pc);
   if (policy_.window_tokens < 1)
     throw std::invalid_argument(
@@ -278,9 +280,20 @@ int Scheduler::free_slot() const {
   return -1;
 }
 
+int Scheduler::prompt_endpoint(const Request& r) const {
+  if (!r.endpoint_hash || !cache_on(r)) return -1;
+  return cache_.find_exact(r.spec.prompt.data(), static_cast<int64_t>(r.spec.prompt.size()),
+                           *r.endpoint_hash, r.cache_images, PrefixCache::kPromptEnd);
+}
+
 Scheduler::PrefixPlan Scheduler::plan_prefix(const Request& r) const {
   PrefixPlan plan;
   if (!cache_on(r)) return plan;
+  if (const int endpoint = prompt_endpoint(r); endpoint >= 0) {
+    plan.attach_entry = endpoint;
+    plan.attach_position = cache_.entry(endpoint).position;
+    return plan;
+  }
   const int e = cache_.lookup(r.spec.prompt, r.cuts, r.cut_hashes, r.cache_images);
   if (e >= 0) {
     plan.attach_entry = e;
@@ -362,6 +375,12 @@ Scheduler::PrefixPlan Scheduler::plan_prefix(const Request& r) const {
     if (head > 0 && usable(head)) plan.head_snap_position = head;
     if (first > 0 && first < opening && usable(first)) plan.tools_snap_position = first;
   }
+  // Also keep the old deepest cut for a different continuation. The
+  // endpoint is already a span boundary, so this adds no extra walk.
+  if (r.endpoint_hash) {
+    if (plan.snap_position > 0) plan.body_snap_position = plan.snap_position;
+    plan.snap_position = n;
+  }
   // The cold tier (issue #26): a disk entry deeper than what memory offers
   // is worth a restore first; one at the same cut is the memory entry's
   // own copy (or a duplicate the memory index would refuse).
@@ -370,6 +389,17 @@ Scheduler::PrefixPlan Scheduler::plan_prefix(const Request& r) const {
     if (d >= 0 && disk_.entry(d).position > plan.attach_position) plan.disk_entry = d;
   }
   return plan;
+}
+
+// A cache grid finer than the compute grid can put the deepest cut
+// or the document cut inside one forward. Tell both prefill paths about
+// these boundaries before they validate the requested snapshots.
+static void add_snapshot_cuts(std::vector<int64_t>& cuts, const SchedulerEngine::PrefixPrefill& plan,
+                              int64_t end) {
+  for (const auto pos : {plan.snap_position, plan.body_snap_position})
+    if (pos > plan.attach_position && pos < end) cuts.push_back(pos);
+  std::sort(cuts.begin(), cuts.end());
+  cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
 }
 
 std::vector<int64_t> Scheduler::cut_boundaries(const Request& r) const {
@@ -386,6 +416,18 @@ std::vector<int64_t> Scheduler::cut_boundaries(const Request& r) const {
   for (const int64_t b : r.spec.boundaries) {
     const int64_t image = align > 0 ? (b / align) * align : b;
     if (image >= policy_.prefix_min_tokens) out.push_back(b);
+  }
+  // For an opt-out there is no snapshot plan to supply the final
+  // regular cut. Still run the same tail as a cold cacheable request.
+  const auto chunk = cache_.config().chunk_tokens;
+  if (prefix_info_.chunk_tokens > chunk && !cache_on(r)) {
+    const auto n = static_cast<int64_t>(r.spec.prompt.size());
+    const auto grid = cache_.cuts(n, out);
+    if (!grid.empty() && grid.back() >= policy_.prefix_min_tokens) {
+      out.push_back(grid.back());
+      std::sort(out.begin(), out.end());
+      out.erase(std::unique(out.begin(), out.end()), out.end());
+    }
   }
   return out;
 }
@@ -650,6 +692,14 @@ bool Scheduler::try_submit(SchedulerRequest request) {
       for (; done < c; ++done) h = PrefixCache::extend_hash(h, r.spec.prompt[static_cast<size_t>(done)]);
       r.cut_hashes.push_back(PrefixCache::with_images(h, c, r.cache_images));
     }
+    // Keep endpoints on the memory tier only. Disk metadata and
+    // multimodal lookahead retain their existing contracts.
+    const auto n = static_cast<int64_t>(r.spec.prompt.size());
+    if (prefix_info_.prompt_endpoint && !disk_.enabled() && r.spec.images.empty() &&
+        n >= std::max<int64_t>(1024, policy_.prefix_min_tokens) && n % cache_.config().align == 0) {
+      for (; done < n; ++done) h = PrefixCache::extend_hash(h, r.spec.prompt[static_cast<size_t>(done)]);
+      r.endpoint_hash = PrefixCache::with_images(h, n, r.cache_images);
+    }
   }
   requests_.push_back(std::move(r));
   results_.emplace_back();
@@ -813,10 +863,18 @@ void Scheduler::admit(int arrival) {
   int64_t attached = 0;  // prompt tokens an attach skipped (meters)
   const auto t_prefill = std::chrono::steady_clock::now();
   if (!cache_on(r)) {
-    // No cache for this request: the pre-cache op, exactly.
     try {
-      token = r.spec.images.empty() ? engine_->prefill(slot, r.spec.prompt)
-                                    : engine_->prefill_images(slot, r.spec.prompt, r.spec.images);
+      if (cache_.enabled() && prefix_info_.chunk_tokens > cache_.config().chunk_tokens &&
+          r.spec.images.empty()) {
+        // Use the boundary-aware prefill with no snapshot or attachment.
+        const auto cuts = cut_boundaries(r);
+        SchedulerEngine::PrefixPrefill pp;
+        pp.boundaries = &cuts;
+        token = engine_->prefill_cached(slot, r.spec.prompt, &pp);
+      } else {
+        token = r.spec.images.empty() ? engine_->prefill(slot, r.spec.prompt)
+                                      : engine_->prefill_images(slot, r.spec.prompt, r.spec.images);
+      }
     } catch (...) {
       engine_->prefill_monitor()->finish(slot);
       slots_[static_cast<size_t>(slot)] = -1;
@@ -829,7 +887,7 @@ void Scheduler::admit(int arrival) {
     // deepest cut plus an earlier document cut for long prompts. The deepest
     // cut gets an arena slot first; a full arena may skip the extra snapshot.
     const PrefixPlan plan = plan_prefix(r);
-    const std::vector<int64_t> cuts = cut_boundaries(r);
+    auto cuts = cut_boundaries(r);
     SchedulerEngine::PrefixPrefill pp;
     pp.boundaries = &cuts;
     pp.images = &r.spec.images;
@@ -881,6 +939,8 @@ void Scheduler::admit(int arrival) {
     try {
       engine_->prefill_monitor()->begin(slot, r.spec.id, static_cast<int64_t>(r.spec.prompt.size()),
                                        pp.attach_position);
+      if (prefix_info_.chunk_tokens > cache_.config().chunk_tokens)
+        add_snapshot_cuts(cuts, pp, static_cast<int64_t>(r.spec.prompt.size()));
       token = engine_->prefill_cached(slot, r.spec.prompt, &pp);
     } catch (...) {
       engine_->prefill_monitor()->finish(slot);
@@ -918,7 +978,7 @@ void Scheduler::admit(int arrival) {
 void Scheduler::begin_prefill(int arrival, int64_t budget) {
   Request& r = requests_[static_cast<size_t>(arrival)];
   const int slot = admit_prepare(arrival);
-  const std::vector<int64_t> cuts = cut_boundaries(r);
+  auto cuts = cut_boundaries(r);
   SchedulerEngine::PrefixPrefill pp;
   pp.boundaries = &cuts;
   pp.images = &r.spec.images;
@@ -978,6 +1038,8 @@ void Scheduler::begin_prefill(int arrival, int64_t budget) {
     const int64_t reserved = initial_reserve_tokens(r.spec);
     engine_->prefill_monitor()->begin(slot, r.spec.id, static_cast<int64_t>(r.spec.prompt.size()),
                                      pp.attach_position);
+    if (cache_on(r) && prefix_info_.chunk_tokens > cache_.config().chunk_tokens)
+      add_snapshot_cuts(cuts, pp, static_cast<int64_t>(r.spec.prompt.size()));
     engine_->begin_prefill(slot, r.spec.prompt, reserved, budget, pp);
     r.reserved_tokens = reserved;
   } catch (...) {
@@ -1161,7 +1223,7 @@ bool Scheduler::needs_chunked_prefill(int arrival, int64_t budget) const {
                      (policy_.prefill_early_admission || engine_->prefill_budget_per_reader());
   const int64_t over = group
       ? std::min<int64_t>(budget, engine_->prefill_chunk_alignment()) : budget;
-  return budget > 0 &&
+  return budget > 0 && prompt_endpoint(r) < 0 &&
          (r.spec.images.empty() || engine_->supports_image_chunked_prefill()) &&
          static_cast<int64_t>(r.spec.prompt.size()) > over;
 }
@@ -1174,6 +1236,13 @@ bool Scheduler::admit_fitting(int64_t& tick_cap, int64_t budget, bool first_pref
   if (first < 0) return false;
   const int64_t P =
       static_cast<int64_t>(requests_[static_cast<size_t>(first)].spec.prompt.size());
+  // The exact hit runs only the vocabulary projection and the normal
+  // first-token picker. Do not start a cursor with an empty suffix.
+  if (prompt_endpoint(requests_[static_cast<size_t>(first)]) >= 0) {
+    admit(first);
+    if (budget > 0) --tick_cap;  // one head row
+    return true;
+  }
   if (needs_chunked_prefill(first, budget)) {
     // A chunked read-in consumes the tick: it begins (and takes its first
     // chunk) only when the caller allows new chunked starts, and always
@@ -1220,8 +1289,9 @@ void Scheduler::finish_prefill_snapshot(Request& r, int slot, int64_t position, 
     free_arena_slot(slot);
     return;
   }
-  const int64_t next_token =
-      prefix_info_.prefill_lookahead ? r.spec.prompt.at(static_cast<size_t>(position)) : -1;
+  const bool endpoint = r.endpoint_hash && position == static_cast<int64_t>(r.spec.prompt.size());
+  const int64_t next_token = endpoint ? PrefixCache::kPromptEnd :
+      (prefix_info_.prefill_lookahead ? r.spec.prompt.at(static_cast<size_t>(position)) : -1);
   const int entry =
       cache_.insert(r.spec.prompt.data(), position, slot, ticks_, r.cache_images, next_token, r.spec.cache_key);
   if (entry < 0)

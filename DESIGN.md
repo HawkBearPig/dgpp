@@ -38,6 +38,12 @@ slices and projection formats. Nano selects experts by adding the routing
 bias after the sigmoid. Its draft reads a separately normalized shortcut
 from the residual before attention.
 
+On Flash TP4, [optional long-prompt precision settings](docs/nemochonk_plan.md#optional-precision-for-long-text-prefill)
+let a single text pass use MXFP8 projections and a blocked GDP recurrence.
+The WY build compiles the [FlashInfer b12x GDP prepare and recurrence kernels](https://github.com/local-inference-lab/flashinfer/blob/2aedcc95d37a518792762a38cb3b4ab0b090b892/flashinfer/experimental/b12x/sequence/gdp_prefill/_cute_kernels.py).
+dgpp supplies the single-sequence tile tables, convolution history and
+checkpoint placement. Both settings can affect subsequent generation.
+
 The attention, weight-placement and state examples below describe
 GLM-5.3-Flash unless another family is named. Qwen's GDN/QSA/GR/PLE
 operators are documented in [its architecture study](docs/qwen38_flash_next_plan.md),

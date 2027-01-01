@@ -12,15 +12,15 @@
     "bulk_pace_gbps": 28.0,
     "decode_gap_target_ms": 800,
     "prefill_initial_tokens": 1024,
-    "prefill_idle_initial_tokens": 4096,
-    "prefill_chunk_tokens": 4096,
-    "prefill_idle_floor_tokens": 4096,
+    "prefill_idle_initial_tokens": 16384,
+    "prefill_chunk_tokens": 16384,
+    "prefill_idle_floor_tokens": 16384,
     "default_max_tokens": 131072,
     "queue_limit": 8,
     "max_connections": 64,
     "decode_graph": true,
     "mtp": true,
-    "mtp_depth": 3,
+    "mtp_depth": 7,
     "draft_head": "screen",
     "draft_head_blocks": 16,
     "mtp_draft": "sampled",
@@ -38,9 +38,15 @@
     "admission": "full",
     "admission_window": 256,
     "sampling_candidates": 128,
-    "stats_interval_s": 10
+    "stats_interval_s": 10,
+    "admission_gather_ms": 6,
+    "prefill_idle_budget_tokens": 16384,
+    "nemochonk_prefill_checkpoint": true
   },
   "paths": {
     "resident_cache": ""
+  },
+  "http": {
+    "stream_flush": "wake"
   }
 }

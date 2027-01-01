@@ -2747,6 +2747,82 @@ DGPP_TEST(scheduler_prefixCache_mtpLookaheadRejectsAnEditExactlyAtTheCut) {
           "entries with distinct lookahead tokens coexist; a later tail edit reuses the right one");
 }
 
+DGPP_TEST(scheduler_prefixCache_promptEndpointSkipsOnlyAnExactRepeat) {
+  class EndpointEngine : public ChunkFakeEngine {
+   public:
+    EndpointEngine() : ChunkFakeEngine(4096) {}
+    PrefixInfo prefix_info() const override {
+      auto info = ChunkFakeEngine::prefix_info();
+      info.prompt_endpoint = true;
+      return info;
+    }
+  } engine;
+  engine.set_prefix_arena(12, 2, 512);
+  engine.prefill_lookahead_ = true;
+  dgpp::sched::AdmissionPolicy policy;
+  policy.prefill_budget_tokens = 16;
+  Scheduler sched(&engine, {}, 0, policy);
+  auto prompt = counted_prompt(1024);
+  for (int i = 0; i < 3; ++i) {
+    if (i == 2) prompt.back() += 1;
+    engine.arm(0, {10, 11}, 2);
+    sched.submit(make_cached_request(std::to_string(i), prompt, {}, 2));
+    sched.run_to_completion();
+    require(sched.meters().prefix_tokens_saved == (i == 0 ? 0 : i == 1 ? 1024 : 1536),
+            "exact repeat restores all tokens, tail edit restores the preceding chunk");
+  }
+}
+
+DGPP_TEST(scheduler_prefixCache_wideComputeKeepsThePlannedSnapshotBoundary) {
+  class WideEngine : public ChunkFakeEngine {
+   public:
+    WideEngine() : ChunkFakeEngine(4096) {}
+    int64_t prefill_chunk_limit() const override { return 2048; }
+    PrefixInfo prefix_info() const override {
+      auto info = ChunkFakeEngine::prefix_info();
+      info.chunk_tokens = 2048;
+      info.cache_chunk_tokens = 512;
+      info.prompt_endpoint = true;
+      return info;
+    }
+  };
+  for (int budget : {16, 2048}) {
+    WideEngine engine;
+    engine.set_prefix_arena(12, 2, 512);
+    engine.prefill_lookahead_ = true;
+    dgpp::sched::AdmissionPolicy policy;
+    policy.prefill_budget_tokens = budget;
+    Scheduler sched(&engine, {}, 0, policy);
+    engine.arm(0, {10, 11}, 2);
+    sched.submit(make_cached_request("wide", counted_prompt(1024), {}, 2));
+    sched.run_to_completion();
+    require(engine.last_boundaries == std::vector<int64_t>{512},
+            "a single forward and a resumable prefill both declare the inner snapshot");
+    engine.arm(0, {10, 11}, 2);
+    auto disabled = make_cached_request("disabled", counted_prompt(1024), {}, 2);
+    disabled.no_cache = true;
+    engine.last_boundaries.clear();
+    sched.submit(std::move(disabled));
+    sched.run_to_completion();
+    require(engine.last_boundaries == std::vector<int64_t>{512} && sched.meters().prefix_tokens_saved == 0,
+            "opting out retains the same cuts without attaching");
+  }
+}
+
+DGPP_TEST(prefixCache_promptEndpointIsDistinctFromRollingAndLookaheadState) {
+  using dgpp::sched::PrefixCache;
+  PrefixCache cache({4, 4, 8});
+  auto ids = counted_prompt(17);
+  const auto hash = PrefixCache::hash_prefix(ids.data(), 8);
+  const int endpoint = cache.insert(ids.data(), 8, cache.take_free_slot(), 1, {}, PrefixCache::kPromptEnd);
+  require(endpoint >= 0 && cache.lookup(ids, {8}, {hash}) < 0, "endpoint cannot supply a lookahead cut");
+  const int rolling = cache.insert(ids.data(), 8, cache.take_free_slot(), 2);
+  require(rolling >= 0 && cache.lookup(ids, {8}, {hash}) == rolling, "rolling entry coexists with endpoint");
+  require(cache.find_exact(ids.data(), 8, hash, {}, PrefixCache::kPromptEnd) == endpoint, "exact endpoint hit");
+  ++ids[7];
+  require(cache.find_exact(ids.data(), 8, hash, {}, PrefixCache::kPromptEnd) < 0, "hash collision checks tokens");
+}
+
 DGPP_TEST(prefixCache_lookaheadAndRollingEntriesDedupeSafely) {
   using dgpp::sched::PrefixCache;
   PrefixCache cache({4, 4, 8});

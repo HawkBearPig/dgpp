@@ -312,6 +312,74 @@ void test_relu2_mxfp8() {
   check(!std::memcmp(codes, ref_codes, size), "activation codes");
 }
 
+void test_prefill_encoding() {
+  constexpr int n = 256, size = n * inner;
+  Buffer<B> x(size);
+  Buffer<uint8_t> codes(size), ref_codes(size), scales(size / 32), ref_scales(size / 32);
+  std::mt19937 rng(942);
+  for (int i = 32; i < size; ++i) x[i] = bf(std::normal_distribution<float>(0.f, 11.f)(rng));
+  x[32] = bf(448.f);
+  x[64] = bf(450.f);
+  for (bool relu : {false, true}) {
+    encode_mx(x, n, inner, {codes, scales}, nullptr, relu);
+    if (relu) activate(x, size, nullptr);
+    launch_mxfp8_quantize_rows(x, inner, n, inner, ref_codes, ref_scales, nullptr);
+    sync();
+    check(!std::memcmp(codes, ref_codes, size), "prefill activation codes");
+    for (int i = 0; i < size / 32; ++i) {
+      const int row = i / (inner / 32), col = i % (inner / 32);
+      const int tile = row / 128 * (inner / 128) + col / 4;
+      const int index = ((tile * 32 + row % 32) * 4 + row / 32 % 4) * 4 + col % 4;
+      check(scales[index] == (ref_scales[i] ? ref_scales[i] : 127), "prefill scale layout");
+    }
+  }
+}
+
+void test_wy() {
+  if (!Prefill::wy_available()) return;
+  constexpr int n = 8192, q = heads * 128, k = 3 * q, v = heads * 192, width = heads * 64;
+  Buffer<int32_t> ids(n), spans(2);
+  Buffer<int64_t> pos(n);
+  Buffer<GdpState> state(2), ref(2);
+  Buffer<B> x(n * heads * 768), beta(n * heads * 4), filter(k * 4), zero(heads), norm(width);
+  Buffer<B> tmp(n * v), out(n * width), expected(n * width);
+  Buffer<float> qk(n * (q + k));
+  Buffer<float4> factors(n * heads);
+  std::mt19937 rng(111);
+  auto fill = [&](B* dst, int count, float scale) {
+    std::uniform_real_distribution<float> value(-scale, scale);
+    for (int i = 0; i < count; ++i) dst[i] = bf(value(rng));
+  };
+  fill(x, n * heads * 768, 1.f);
+  fill(beta, n * heads * 4, 1.f);
+  fill(filter, k * 4, .5f);
+  fill(norm, width, 1.f);
+  spans[1] = n;
+  Batch batch{ids, pos, spans, 1, n, 0};
+  Gdp g{x, x + q, x + q + k, x + q + k + v, beta, filter, filter, filter, zero, zero, norm,
+        qk, ref.ptr, ref.ptr + 1, tmp, factors, true, n / 2};
+  Prefill prefill({.wy = true}, n, 0);
+  gdp(batch, g, expected, nullptr);
+  g.state = state.ptr;
+  g.saved = state.ptr + 1;
+  prefill.recurrence(batch, g, out, 0, nullptr);
+  sync();
+  auto close = [](const auto* a, const auto* b, int count, auto value) {
+    double norm = 0., error = 0.;
+    for (int i = 0; i < count; ++i) {
+      const double v = value(a[i]), diff = v - value(b[i]);
+      norm += v * v;
+      error += diff * diff;
+    }
+    check(norm > 0 && error < 1.e-4 * norm, "WY relative L2 exceeds one percent");
+  };
+  close(expected.ptr, out.ptr, n * width, f);
+  for (int i : {0, 1}) {
+    close(&ref[i].matrix[0][0][0], &state[i].matrix[0][0][0], heads * 64 * 128, [](float x) { return x; });
+    check(!std::memcmp(ref[i].history, state[i].history, sizeof(GdpState::history)), "WY convolution history");
+  }
+}
+
 void test_route() {
   Buffer<float> logits(experts), bias(experts), weights(routes);
   Buffer<int32_t> ids(routes);
@@ -353,9 +421,11 @@ void test_wide() {
     check(x[i] == bf(1.25f + (i % 2 ? .95f : -.95f)), "stream retention and write");
 }
 
-void test_transition(int rows, int hidden) {
+void test_transition(int rows, int hidden, bool split = false, bool encode = false) {
   const int n = hidden * rows;
   Buffer<B> x(3 * n), ref(3 * n), delta(n), extra(n), params(12), w(2 * hidden), y(2 * n), out(2 * n);
+  Buffer<uint8_t> packed(encode ? 2 * n * 33 / 32 : 1);
+  const MxRows mx = encode ? MxRows{packed, packed + n} : MxRows{};
   std::mt19937 rng(33);
   const auto fill = [&](B* dst, int len) {
     for (int i = 0; i < len; ++i) dst[i] = bf(std::uniform_real_distribution<float>(-3.f, 3.f)(rng));
@@ -372,8 +442,23 @@ void test_transition(int rows, int hidden) {
       const WideRead a{params + 6, w, out}, b{params + 9, w + hidden, count == 2 ? out + n : nullptr};
       wide_write(ref, delta, other, params, params + 3, rows, nullptr, false, hidden);
       wide_read(ref, a.read, a.weight, y, rows, nullptr, b.read, b.weight, count == 2 ? y + n : nullptr, hidden);
-      wide_transition(x, delta, other, params, params + 3, rows, nullptr, a, b, hidden);
+      if (split) {
+        // Use uneven pieces including a one-row tail. The residual
+        // stride and reduction tree are those of the whole request.
+        const int cut = rows / 3;
+        wide_transition(x, delta, other, params, params + 3, rows, nullptr, a, b, hidden, 0, cut, mx);
+        wide_transition(x, delta, other, params, params + 3, rows, nullptr, a, b, hidden, cut, rows - cut - 1, mx);
+        wide_transition(x, delta, other, params, params + 3, rows, nullptr, a, b, hidden, rows - 1, 1, mx);
+      } else {
+        wide_transition(x, delta, other, params, params + 3, rows, nullptr, a, b, hidden);
+      }
       sync();
+      if (encode) {
+        auto* reference = packed.ptr + n * 33 / 32;
+        encode_mx(y, rows, hidden, {reference, reference + n}, nullptr);
+        sync();
+        check(!std::memcmp(reference, packed.ptr, n * 33 / 32), "split transition MXFP8 conversion");
+      }
       check(!std::memcmp(x.ptr, ref.ptr, 3 * n * sizeof(B)), "fused residual update");
       check(!std::memcmp(out.ptr, y.ptr, count * n * sizeof(B)), "fused residual readers");
     }
@@ -440,6 +525,60 @@ void test_gdp() {
   check(!std::memcmp(step.ptr, out.ptr, n * heads * 64 * sizeof(B)), "GDP joint coefficient layout");
   for (int i : {0, 1})
     check(!std::memcmp(state[i].layer, grouped[i].layer, sizeof(GdpState)), "GDP joint state");
+  if constexpr (heads == flash.heads) {
+    constexpr int stride = heads * 768;
+    Buffer<B> projections(n * stride);
+    for (int i = 0; i < n; ++i) {
+      B* row = projections.ptr + i * stride;
+      std::copy_n(qs.ptr + i * q, q, row);
+      std::copy_n(ks.ptr + i * k, k, row + q);
+      std::copy_n(vs.ptr + i * v, v, row + q + k);
+      std::copy_n(gate.ptr + i * heads * 64, heads * 64, row + q + k + v);
+    }
+    Gdp fused = g;
+    fused.packed_projection = true;
+    fused.q = projections;
+    fused.k = projections.ptr + q;
+    fused.v = projections.ptr + q + k;
+    fused.gate = projections.ptr + q + k + v;
+    fused.state = grouped.ptr->layer;
+    // Cover both the tiled walk with delayed history commit and the
+    // untiled walk that saves a speculative row for rollback.
+    for (const int save : {0, 1}) {
+      DGPP_CUDA_OK(cudaMemset(grouped.ptr, 0, 2 * sizeof(State)));
+      gdp({ids, pos, spans, 2, n, save}, fused, step, nullptr, heads);
+      sync();
+      check(!std::memcmp(step.ptr, out.ptr, n * heads * 64 * sizeof(B)), "GDP packed projection output");
+      for (int slot : {0, 1})
+        check(!std::memcmp(state[slot].layer, grouped[slot].layer, sizeof(GdpState)), "GDP packed projection state");
+    }
+    // Compare the intermediate state and history against a separate
+    // shorter walk. Keep the live state at the end of the full pass.
+    Buffer<State> checkpoint(1), prefix(2);
+    const int rows = n - 2;
+    Buffer<B> coeff(rows * heads * 4);
+    std::copy_n(beta_decay.ptr, rows * heads * 3, coeff.ptr);
+    std::copy_n(beta_decay.ptr + n * heads * 3, rows * heads, coeff.ptr + rows * heads * 3);
+    fused.beta_decay = coeff;
+    for (const int cut : {3, 32, rows - 1}) {
+      DGPP_CUDA_OK(cudaMemset(grouped.ptr, 0, 2 * sizeof(State)));
+      DGPP_CUDA_OK(cudaMemset(prefix.ptr, 0, 2 * sizeof(State)));
+      fused.saved = checkpoint.ptr->layer;
+      fused.checkpoint_rows = cut;
+      gdp({ids, pos, spans, 1, rows, 0}, fused, step, nullptr, heads);
+      sync();
+      check(!std::memcmp(out.ptr, step.ptr, rows * heads * 64 * sizeof(B)), "GDP checkpoint output");
+      check(!std::memcmp(state[1].layer, grouped[1].layer, sizeof(GdpState)), "GDP checkpoint live state");
+      // The beta/decay bases depend on the row count. Use the
+      // independent packed gate layout for the shorter reference.
+      spans[1] = cut;
+      joined.state = prefix.ptr->layer;
+      gdp({ids, pos, spans, 1, cut, 0}, joined, step, nullptr, heads);
+      sync();
+      check(!std::memcmp(checkpoint[0].layer, prefix[1].layer, sizeof(GdpState)), "GDP checkpoint state");
+      spans[1] = rows;
+    }
+  }
   // An independent first-row oracle for all three Householder updates
   // of head zero. State starts at zero, so the first decay cancels.
   const auto conv = [&](B value, int c) {
@@ -582,7 +721,7 @@ void test_index_exchange() {
   for (int i = 0; i < rows; ++i) check(counts[i] == topk, "wide index count");
 }
 
-void test_index_selection(int rows, int pages, bool four = false) {
+void test_index_selection(int rows, int pages, bool four = false, bool solo = false) {
   const int tokens = pages * block;
   Buffer<int32_t> ids(rows), table(pages * 2), counts(rows), selected(rows * topk), counter(2);
   Buffer<int64_t> pos(rows);
@@ -598,13 +737,14 @@ void test_index_selection(int rows, int pages, bool four = false) {
   for (int i = 0; i < tokens * 128; ++i) index[i] = code();
   for (int r = 0; r < rows; ++r) {
     // Eleven rows cross both a pairing boundary and a request boundary.
-    ids[r] = (r / (four ? 11 : 3)) % 2;
+    ids[r] = solo ? 0 : (r / (four ? 11 : 3)) % 2;
     pos[r] = r % 9 == 3 ? -1 : r % 9 == 4 ? topk - 1 : r % 9 == 5 ? topk : tokens - 1 - 11 * r;
+    if (solo) pos[r] = tokens - rows + r;
     for (int i = 0; i < (four ? 512 : 1024); ++i) padded[r * 4096 + i] = q[r * 1024 + i] = code();
     for (int i = 0; i < (four ? 4 : 8); ++i)
       padded_w[r * 32 + i] = w[r * 8 + i] = r % 7 == 1 ? 0.f : float(int(rng() % 100) - 50) / 81;
   }
-  for (int n : {1, 7, 8, 9, 15, 16, 32, 33, 96, 4}) {
+  for (int n : {1, 3, 5, 6, 7, 8, 9, 15, 16, 32, 33, 96, 4}) {
     if (n > rows) continue;
     auto run = [&](int h) {
       dsa_select_decode(h == 8 ? q.ptr : padded.ptr, h == 8 ? w.ptr : padded_w.ptr, ids, pos, n,
@@ -880,6 +1020,47 @@ void test_staged_attention(int local_heads) {
   staged_prefill(cache, ids, visible, q, selected, counts, rows, local_heads, scratch, output, nullptr);
   sync();
   check(!std::memcmp(ref.ptr, output.ptr, rows * width * sizeof(float)), "staged attention differs from FP8");
+  if (local_heads == flash.sparse_heads) {
+    const int pitch = width + 640;
+    Buffer<B> packed(rows * pitch);
+    for (int i = 0; i < rows; ++i) std::copy_n(q.ptr + i * width, width, packed.ptr + i * pitch);
+    staged_prefill(cache, ids, visible, packed, selected, counts, rows, local_heads, scratch, output, nullptr, pitch);
+    sync();
+    check(!std::memcmp(ref.ptr, output.ptr, rows * width * sizeof(float)), "packed sparse query pitch");
+  }
+}
+
+void test_packed_cache() {
+  constexpr int rows = 7, width = flash.sparse_heads * 256, pitch = width + 640;
+  Buffer<int32_t> ids(rows), table(1);
+  Buffer<int64_t> pos(rows);
+  Buffer<B> packed(rows * pitch), k(rows * 256), v(rows * 256), x(rows * 128), key(rows * 128),
+      joined_key(rows * 128), weight(128), bias(128);
+  for (int j = 0; j < 128; ++j) weight[j] = bf(1.f + .01f * j);
+  for (int i = 0; i < rows; ++i) {
+    pos[i] = i;
+    B* row = packed.ptr + i * pitch + width;
+    for (int j = 0; j < 640; ++j) row[j] = bf(((i * 67 + j * 37) % 103 - 50) * .125f);
+    std::copy_n(row, 256, k.ptr + i * 256);
+    std::copy_n(row + 256, 256, v.ptr + i * 256);
+    std::copy_n(row + 512, 128, x.ptr + i * 128);
+  }
+  normalize(x, weight, bias, key, rows, 128, nullptr);
+  normalize(packed.ptr + width + 512, weight, bias, joined_key, rows, 128, nullptr, pitch);
+  const Batch b{ids, pos, nullptr, 0, rows, 0};
+  Buffer<uint8_t> codes(640 * block), joined(640 * block);
+  Buffer<float> scales(5 * block), joined_scales(5 * block);
+  auto cache = [&](uint8_t* p, float* s) {
+    return SparseCache{p, p + 256 * block, p + 512 * block, s, s + 2 * block, s + 4 * block, table, 1};
+  };
+  append(b, cache(codes, scales), {k, v, key, nullptr, nullptr, nullptr, nullptr}, false, nullptr);
+  auto* start = packed.ptr + width;
+  append(b, cache(joined, joined_scales),
+         {start, start + 256, joined_key, nullptr, nullptr, nullptr, nullptr, 1, 8, pitch}, false, nullptr);
+  sync();
+  check(!std::memcmp(key.ptr, joined_key.ptr, rows * 128 * sizeof(B)), "packed index norm");
+  check(!std::memcmp(codes.ptr, joined.ptr, 640 * block), "packed cache codes");
+  check(!std::memcmp(scales.ptr, joined_scales.ptr, 5 * block * sizeof(float)), "packed cache scales");
 }
 
 void test_attention(int sparse_heads) {
@@ -920,10 +1101,14 @@ int main() try {
     test_columns(cfg.hidden, cfg.latent);
     test_transition(7, cfg.hidden);
     test_transition(513, cfg.hidden);
+    test_transition(513, cfg.hidden, true);
   }
   test_route();
   test_route_tiles();
   test_relu2_mxfp8();
+  test_prefill_encoding();
+  test_transition(512, hidden, true, true);
+  test_wy();
   test_wide();
   test_gdp<10>();
   test_gdp<14>();
@@ -934,9 +1119,13 @@ int main() try {
   test_experts(latent, Config::flash_config(3).inner);
   for (int world : {1, 2, 4}) test_experts(768, 4096 / world);
   test_index_gate();
+  test_packed_cache();
   test_index_exchange();
   test_index_selection(96, 145);
   test_index_selection(9, 2048);
+  // A 512K context covers compact refinement, all-tied fallback (row
+  // one), and sharing a single index scan across five to eight queries.
+  test_index_selection(8, 8192, false, true);
   test_index_selection(96, 1025, true);
   test_draft_input();
   test_draft_selection(flash);

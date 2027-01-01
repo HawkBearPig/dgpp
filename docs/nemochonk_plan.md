@@ -115,8 +115,8 @@ MoEs and each draft pass.
 
 ## Collectives and compute
 
-The four-rank template uses the write transport over two rails. Like
-DeepSeek-V4.1-Flash-1214 it can wait on the message trailer and switch
+Both four-rank templates use the write transport over two rails. Like
+DeepSeek-V4.1-Flash-1214 they can wait on the message trailer and switch
 wide reductions to reduce-scatter followed by a gather. The bulk path
 pairs segments across rails as in the DeepSeek and Ergo deployments.
 The stream-ordered reducer can start a prefill transfer as soon as the
@@ -144,17 +144,43 @@ and projects the reduced latent. Each transfer finishes before its
 consumer reads the result. If the reducer declines the first event,
 the original combined reduction handles both buffers.
 
-Both Flash templates start at 4,096 tokens when idle and 1,024 when
-a decoder or eligible arrival needs a turn. The first idle chunk can
+For four-rank Flash prefill passes of at least 4,096 rows, the bulk
+reducer can transfer the mixer, dense or shared output in ranges.
+The GPU updates the three residual streams and computes the next
+layer's normalized inputs for each completed range while the bus
+reduces the next. At 5,632 BF16 values per row, 2,976 rows fit the
+two-rail bus's 32 MiB segment after rounding down to 32 rows. The
+shared output starts with about half the segments to overlap the
+latent projection. Later transfers take one range at a time and
+absorb a final tail shorter than 1,024 rows.
+Each row keeps the full pass's residual stride and RMS reduction order.
+Mixer outputs already overlapped with routed experts keep one transfer.
+
+On a single long GDP span followed by routed experts, the router
+and latent input products read the pre-mixer shortcut. They can run
+on the expert stream during the recurrence and mixer output projection.
+The recurrence uses the start of the attention scratch for coefficients.
+The expert stream uses a separate GEMM workspace in that scratch and
+joins the model stream before routing. If both regions do not fit,
+the projections run on the model stream after the mixer.
+
+The three-rank template starts at 4,096 tokens when idle. Both four-rank
+templates start at 16,384. All three start at 1,024 when a decoder or
+eligible arrival needs a turn. The first idle chunk can
 delay a new arrival. Set `engine.prefill_idle_initial_tokens` to zero to
 start at the busy budget in either case. Once the scheduler has cost
-samples, it can choose a different chunk size. The four-rank template
-uses an 800 ms decode gap target to limit pauses for active readers.
+samples, it can choose a different chunk size. Both four-rank templates
+use an 800 ms decode gap target to limit pauses for active readers.
 
-Flash accepts multiples of 1,024 through
-4,096 for `engine.prefill_chunk_tokens`. The choice sizes scratch before
-model allocation. The cuBLASLt plan still uses the original 2,048-row
-reference shape so even short prompts keep the same reduction order.
+Four-rank Flash accepts multiples of 1,024 through 16,384 for
+`engine.prefill_chunk_tokens`. The limit remains 4,096 on three ranks and
+on Nano. To change the idle pass size, set `engine.prefill_chunk_tokens`,
+`engine.prefill_idle_budget_tokens`, `engine.prefill_idle_initial_tokens`
+and `engine.prefill_idle_floor_tokens` to the same value, such as 8,192.
+Wider passes reserve more scratch and can delay a decoder arriving
+during a pass. The busy budget remains independent. Existing cache cuts stay at
+most 4,096 tokens apart so a larger pass can still stop at a reusable
+prefix. The cuBLASLt plan uses the original 2,048-row reference shape.
 The causal selector still switches at 2,048 tokens.
 
 At 512 or more rows, the residual update and its one or two readers
@@ -211,8 +237,32 @@ input fits in the second product's output buffer until the latter starts.
 The GDP decode path groups the query, key, value and output-gate
 projections. The gate matrix and both coefficient matrices are
 contiguous on each rank. The fourth product returns 640 gate values,
-30 beta values and 10 decays per row. Prefill retains the original
-three separate products to preserve the GEMM reduction order.
+30 beta values and 10 decays per row.
+
+On four-rank Flash, the weight upload places the convolution filters
+before the query, key, value and gate matrices. The checkpoint and
+resident image keep their original layout. For a single prefill span
+of at least 512 rows outside a batched walk, one BF16 matrix product
+writes all four projections into the existing Q, K and V buffers.
+Each row holds 7,680 values. Convolution, history updates and the
+output gate read that stride directly. Beta and decay retain their
+own reductions. They run on the experts stream alongside the larger
+product when the idle attention scratch can hold a second GEMM
+workspace. The streams rejoin before the recurrence.
+
+For a single prefill span of at least 2,048 rows, four-rank Flash
+also combines the target sparse attention projections. Each row holds
+2,048 query values, 256 keys, 256 values and 128 index keys. The
+index normalization, KV append and attention kernels read these
+rows directly. The FP8 cache layout and the draft layer are unchanged.
+
+In a batch of fewer than 512 prefill rows, a short request can split
+two groups of longer requests. Four-rank Flash gathers the groups
+above 32 rows for one BF16 projection when it has at least 128 output
+columns and fits in attention scratch. It scatters the results back
+in request order. Requests of up to 32 rows keep the decode reduction.
+This grouping skips mixed decode batches and graph capture.
+
 The GDP path precomputes the convolution and update coefficients before the
 recurrence. For batches of at least 64 rows without rollback snapshots,
 each warp loads inputs two tokens ahead within its span. The state still
@@ -227,11 +277,95 @@ steps' registers for the last 256 columns.
 The `mma_gemv_test` checks both widths against the original BF16 weights
 with FP32 and BF16 outputs.
 
+### In-pass prefill checkpoints
+
+Four-rank Flash can save a reusable prefix while finishing a text
+prompt. Set `engine.nemochonk_prefill_checkpoint` to `true` and use
+a chunk limit of at least 8,192 tokens. The default is off. The idle
+settings above must allow a large enough pass. For example, with
+8,192 tokens left and a cut after 4,096, the scheduler can finish in
+one pass if it grants 8,192 tokens. A smaller grant keeps the usual
+stopping point. A new request arriving during the combined pass
+may wait longer for its first turn.
+
+This applies to a single text walk when only one internal cut remains.
+Both the cut position and the number of rows up to it must be positive
+multiples of 4,096. The final 4,096 rows must fit in the same grant.
+The GDP kernels save the FP32 recurrence and the last three convolution
+inputs at the cut in a spare verification slot. The live state continues
+through the rest of the prompt. The cache pins the original prefix
+blocks and stores the corresponding hidden row for the draft model.
+The path keeps the same weight and activation formats. It leaves
+mixed batches, image prompts and decode on their existing paths.
+
+### Optional precision for long text prefill
+
+The [four-node fast template](../deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4_fast.example.json)
+enables two independent **lossy** settings alongside in-pass checkpoints.
+Both default to false. Use the [regular four-node template](../deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json)
+when you need the original precision. To isolate the effect of either
+option, keep the same chunk limits, scheduling, HTTP and draft settings
+and toggle just that option in `engine`.
+
+* `nemochonk_prefill_mxfp8` packs additional copies of the GDP Q/K/V,
+  output gate and output matrices, sparse Q/K/V, index query and output,
+  the two dense FFN and shared expert matrices and both latent projections.
+  Each block of 32 values shares a power-of-two scale. Inputs use the same
+  E4M3 encoding after BF16 rounding. The multiply uses cuBLASLt with FP32
+  accumulation and BF16 output. A 16,384-row plan adds about 3.88 GiB
+  per rank. The model packs the weights and chooses algorithms at load
+  time. It retains the original router, GDP beta and decay, sparse index
+  key and weights, MXFP4 experts, draft and vocabulary head.
+* `nemochonk_prefill_wy` applies the b12x 16-token WY algorithm to the
+  GDP recurrence. It uses BF16 tensor products and FP32 recurrent state.
+  The different order of operations and rounding can change the result
+  even with all projections in BF16. The optional kernels run on GB10.
+  Enabling this setting on a build without them fails at startup.
+
+Both settings require four-rank Flash and a `prefill_chunk_tokens` multiple
+of 4,096. Each pass must have 4,096, 8,192, 12,288 or 16,384 rows of a
+single text sequence. Other shapes, mixed and image passes, graph capture,
+decode and the draft model use their usual arithmetic. A long prompt can
+therefore use both paths. An eligible pass changes the state seen by
+subsequent tokens and cached continuations. The same prompt can give
+different answers depending on chunking and prefix reuse. Restart the
+cluster with both settings off to return to the original precision.
+
+Both four-node templates use 16K idle chunks, seven adaptive draft proposals,
+a 6 ms admission window for gathering requests and immediate stream
+wakeup. A longer pass can delay a newly arrived request. The 4K boundary
+checkpoint works with either setting or with neither.
+
+#### Building the optional WY kernels
+
+Generate the header once on a GB10 build host with CUDA 13. Install
+CuTe DSL in an isolated environment. The script takes either `--download`
+for eight digest-checked source files or `--source PATH` for a local
+checkout of [FlashInfer at the pinned revision](https://github.com/local-inference-lab/flashinfer/tree/2aedcc95d37a518792762a38cb3b4ab0b090b892).
+The default build downloads nothing.
+
+```sh
+python3 -m venv build/wy-venv
+build/wy-venv/bin/pip install 'nvidia-cutlass-dsl[cu13]==4.9.1'
+build/wy-venv/bin/python scripts/prepare_nemochonk_gdp.py --download --output build/wy.hpp
+cmake -S . -B build -DDGPP_NEMOCHONK_WY_HEADER="$PWD/build/wy.hpp"
+cmake --build build --target dgpp_serve_app nemochonk_kernel_test
+```
+
+Deploy the same binary on all ranks. It contains the two compiled kernels
+and has no Python serving dependency. Set `-DDGPP_NEMOCHONK_WY_HEADER=`
+when reconfiguring to remove the kernels. You can use MXFP8 with either build.
+
+The WY path keeps the BF16 beta and decay projections and uses
+FP32 recurrent state. The MXFP8 path uses cuBLASLt for the projection
+groups listed above. Both options preserve the draft head.
+
 ## Adaptive verification
 
-A greedy pass can check zero through three proposals after the pending
-token. The scheduler estimates prefix survival from the product of the
-draft probabilities. An extra verification row is worthwhile when its
+In the shipped templates, a greedy pass can check up to three proposals
+after the pending token on three ranks and up to seven on four ranks.
+The scheduler estimates prefix survival from the product of the draft
+probabilities. An extra verification row is worthwhile when its
 expected token gain exceeds what the engine could generate in the same
 time. The template starts with 46.5 ms plus 2.2 ms per target row.
 Each rank updates its rate from the same committed token count and
@@ -239,6 +373,68 @@ modeled time, so the ranks agree on the graph without exchanging timings.
 In a batch, the scheduler accounts for each request's remaining budget
 and recent progress, then packs the chosen prefixes into an available
 graph size.
+
+The four-rank Flash templates set `engine.mtp_depth` to seven. With adaptive per-request verification, an eager chain
+starts at three and packed batches retain the three-draft verification
+grid. A scalar replay prepares up to one proposal beyond the depth
+just verified. After a pending-only pass it prepares one proposal if
+the one-draft graph is available.
+
+When the maximum exceeds three, a scalar graph that checks three
+proposals can prepare either three or four for the next pass. A
+greedy request normally grows to four once at least half of its
+completed three-proposal trials have accepted the whole prefix.
+From position 131,072, a solo greedy chain on four ranks needs eight
+such trials and 60% acceptance before preparing the fourth. The
+marginal verification cost for choosing depth also has a 6.5 ms floor
+there. A longer draft chain scans the sparse attention index for each
+additional proposal. This policy keeps a single lucky opening from
+making the whole continuation pay for deep speculation. It applies to
+adaptive per-request chains wider than three with history lookup off.
+
+A sampled request can prepare the fourth after seven completed trials if one
+more successful trial would bring its acceptance to at least half.
+This lets the next verification use it immediately if eligible.
+The extra graph needs one free bus ID per slot and graph copy.
+With fewer IDs, no three-proposal option, or history lookup enabled,
+the original growth rule applies.
+
+Sampled verification can check a deeper position once it has tested
+the preceding prefix at least eight times and accepted it at least
+half the time. The scalar rate estimate starts afresh per sampled
+request. Only completed rounds count.
+A known output budget caps the scalar verification graph at the smallest
+recorded width that can finish the request. Proposal draws for the
+current step must remain independent of the decision to verify them.
+Changing the number of proposals can change a seeded sample because
+it changes which random draws the sampler consumes.
+
+With eight slots the persistent feed can occupy up to 64 rows. The
+larger graph allocation also reserves more memory for rollback and
+collective buffers. A prefill keeps its original projection threshold
+even when the graph can hold more rows.
+
+### Four-rank throughput settings
+
+The [standard](../deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4.example.json) and
+[fast](../deploy/cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4_fast.example.json) deployments
+use the same scheduling policy. Each gathers new requests for up to
+6 ms, uses up to seven proposals for a single request and reserves
+16,384 rows for idle prefill. Both enable in-pass checkpoints and set
+`http.stream_flush` to `wake`. The fast template adds only the
+[two prefill precision options](#optional-precision-for-long-text-prefill).
+
+The idle admission wait helps collect a burst and can add up to 6 ms
+for a lone request. Waking the HTTP loop on output can increase CPU
+work. A request that arrives after a long prefill starts can wait
+several seconds for the current pass to finish. The decode gap target
+does not interrupt that pass. When short requests regularly arrive during long
+prefills, consider 4,096 for all four idle and chunk limits and turn
+off `nemochonk_prefill_checkpoint`, which requires at least 8,192.
+Check throughput at the expected concurrency as well as on a single
+request. A deeper proposal chain can slow prose in a busy batch.
+
+### Packed verification
 
 The graph's row spans and the physical request slots are independent.
 After a request finishes, a smaller graph can serve the remaining slots.
@@ -375,9 +571,10 @@ key with its scale. Prefill through 2,048 tokens uses every causal key.
 Rows beyond that threshold use the sparse selector. In decode the
 normalization kernel gates the two BF16 index projections when all
 queries fit the dense prefix. Index keys are written at every position.
-The FP8 selector scores 16 keys against eight heads in each warp. Up to
-four consecutive queries from one request share each index tile. A
-second kernel selects from the score keys and radix histograms, with
+The FP8 selector scores 16 keys against eight heads in each warp.
+Five to eight consecutive queries from one request can share an index
+tile in a small verification batch. Larger Flash groups share tiles
+across up to four rows. Selection uses score keys and radix histograms, with
 the original token position breaking ties. Refinement uses one block
 per query, with 1,024 threads through eight rows, 512 through 32 and
 256 for larger groups. Prefill scores up to 96 queries per launch.
@@ -387,6 +584,15 @@ The eight-head selector stores the inverted sortable FP32 score in
 pass restores that position as the low bits of the comparison key in
 registers. At 96 rows and 1,048,576 positions this saves 384 MiB per
 rank. The 32- and 64-head paths retain their full comparison keys.
+
+With at most eight queries and at least 131,072 visible positions, the
+selector uses the score histogram to find the bin containing the last
+required key. When at most a quarter of the keys lie in that bin or a
+better one, multiple blocks copy those candidates into unused workspace
+rows. Refinement then scans this shorter list. Each entry carries its
+original position for tie breaking. Setting bits by position restores
+ascending output order regardless of which block finished first. Broad
+ties and shorter contexts retain the dense scan.
 
 ### Distributed index selection
 
@@ -433,6 +639,15 @@ Recurrence snapshots contain the convolution
 history and FP32 matrices. An MTP proposal consumes the previous normalized
 hidden and the next input embedding. A prefill of this single draft layer
 ends after its K/V and index append.
+
+With MTP and the in-memory prefix cache, four-rank Flash can also
+snapshot the end of a text prompt of at least 1,024 tokens, subject to
+the configured cache floor. The snapshot retains the normalized final
+hidden row and the draft cache one token behind. A full token match
+restores it, runs the ordinary vocabulary projection and applies the new
+request's sampling settings and constraints. This costs an arena entry
+and can evict an older prefix. An edited suffix can still use the
+preceding cut. Image requests and the disk tier skip this optimization.
 
 Pixtral receives normalized BF16 patches on every rank. All 30 layers use
 two-dimensional rotary attention over one image, with a 256-query tile to

@@ -41,7 +41,7 @@ __device__ __forceinline__ float reduce_block(float x) {
 template <int Width, bool Wide, bool Center>
 __global__ void norm_kernel(const B* x, const B* read, const B* weight, const B* bias, B* out,
                             const B* read2 = nullptr, const B* weight2 = nullptr, B* out2 = nullptr,
-                            const int64_t* pos = nullptr, int32_t* skip = nullptr) {
+                            const int64_t* pos = nullptr, int32_t* skip = nullptr, int index_stride = 128) {
   dgpp_pdl_wait();
   if constexpr (Center && Width == hidden) {
     if (pos) {
@@ -59,7 +59,7 @@ __global__ void norm_kernel(const B* x, const B* read, const B* weight, const B*
   }
   constexpr int threads = Width == 128 ? 128 : 256;
   constexpr int n = Width / threads;
-  x += blockIdx.x * Width;
+  x += blockIdx.x * (Width == 128 ? index_stride : Width);
   out += blockIdx.x * Width;
   float mix[3];
   if constexpr (Wide) {
@@ -99,9 +99,50 @@ __global__ void norm_kernel(const B* x, const B* read, const B* weight, const B*
 // Keep the updated BF16 residual in registers through the next read.
 // One block owns all three streams of a token, including both readers
 // at a mixer. At prefill sizes each lane handles two adjacent columns.
-template <int Readers, int Pack, int hidden>
+// The scale tile covers 128 rows and 128 columns. Each group of four
+// scale bytes covers a row of a tile, interleaved at row offsets of 32.
+template <int Pack>
+__device__ __forceinline__ void store_mx(const float* values, MxRows dst, int row, int col, int width) {
+  float peak = 0.f;
+#pragma unroll
+  for (int i = 0; i < Pack; ++i) peak = fmaxf(peak, fabsf(values[i]));
+  constexpr int group = 32 / Pack;
+#pragma unroll
+  for (int i = group / 2; i; i >>= 1) peak = fmaxf(peak, __shfl_xor_sync(0xffffffff, peak, i, group));
+  const int e = peak == 0.f ? 0 : mxfp8_exponent(peak);
+  const float inv = __uint_as_float(unsigned(127 - e) << 23);
+  auto* codes = dst.codes + row * width + col;
+  if constexpr (Pack == 2) *reinterpret_cast<uint16_t*>(codes) = encode_e4m3_pair(values, inv);
+  else *reinterpret_cast<uint32_t*>(codes) = encode_e4m3_four(values, inv);
+  if (col % 32 == 0) {
+    const int tile = (row / 128) * (width / 128) + col / 128;
+    dst.scales[tile * 512 + (row % 32) * 16 + (row % 128) / 32 * 4 + col % 128 / 32] = e + 127;
+  }
+}
+
+template <bool Relu>
+__global__ void encode_mx_kernel(const B* x, int width, MxRows dst) {
+  dgpp_pdl_wait();
+  const int row = blockIdx.y, col = blockIdx.x * 512 + threadIdx.x * 4;
+  if (col >= width) return;  // widths are multiples of a full warp
+  const auto data = *reinterpret_cast<const uint2*>(x + row * width + col);
+  const B* a = reinterpret_cast<const B*>(&data);
+  float values[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    values[i] = f(a[i]);
+    if constexpr (Relu) {
+      const float z = 16.f * tanhf(fmaxf(values[i], 0.f) / 16.f);
+      values[i] = f(bf(z * z));
+    }
+  }
+  store_mx<4>(values, dst, row, col, width);
+}
+
+template <int Readers, int Pack, int hidden, bool Encode = false>
 __global__ void transition_kernel(B* __restrict__ x, const B* __restrict__ update, const B* __restrict__ extra,
-                                   const B* write, const B* retention, WideRead a, WideRead b) {
+                                   const B* write, const B* retention, WideRead a, WideRead b,
+                                   int rows, int first, MxRows mx = {}) {
   dgpp_pdl_wait();
   constexpr int threads = 256, count = hidden / threads;
   float keep[3], add[3], mix[Readers][3];
@@ -116,7 +157,8 @@ __global__ void transition_kernel(B* __restrict__ x, const B* __restrict__ updat
     B value[Pack];
   };
   float v[Readers][count][Pack], norm[Readers][Pack]{};
-  const int base = blockIdx.x * hidden + Pack * threadIdx.x;
+  const int row = first + blockIdx.x;
+  const int base = row * hidden + Pack * threadIdx.x;
 #pragma unroll
   for (int j = 0; j < count; ++j) {
     const int i = base + j * threads;
@@ -125,7 +167,7 @@ __global__ void transition_kernel(B* __restrict__ x, const B* __restrict__ updat
     float sum[Readers][Pack]{};
 #pragma unroll
     for (int s = 0; s < 3; ++s) {
-      auto* addr = reinterpret_cast<Vec*>(x + s * gridDim.x * hidden + i);
+      auto* addr = reinterpret_cast<Vec*>(x + s * rows * hidden + i);
       Vec elem = *addr;
 #pragma unroll
       for (int t = 0; t < Pack; ++t) {
@@ -176,7 +218,13 @@ __global__ void transition_kernel(B* __restrict__ x, const B* __restrict__ updat
       Vec out;
 #pragma unroll
       for (int t = 0; t < Pack; ++t) out.value[t] = bf(v[r][j][t] * scale * f(weight.value[t]) + 0.f);
-      *reinterpret_cast<Vec*>(dst.out + blockIdx.x * hidden + d) = out;
+      *reinterpret_cast<Vec*>(dst.out + row * hidden + d) = out;
+      if constexpr (Encode) {
+        if (r == 0) {
+          const float values[] = {f(out.value[0]), f(out.value[1])};
+          store_mx<2>(values, mx, row, d, hidden);
+        }
+      }
     }
   }
 }
@@ -302,7 +350,7 @@ __device__ __forceinline__ auto& gdp_state(void* base, int slot) {
   return static_cast<GdpStateOf<Heads>*>(base)[slot * layers_per_slot];
 }
 
-template <bool Tiled, int heads>
+template <bool Tiled, int heads, bool Raw = false>
 __global__ void conv_kernel(Batch b, Gdp g) {
   dgpp_pdl_wait();
   const int first = b.spans[2 * blockIdx.y], count = b.spans[2 * blockIdx.y + 1];
@@ -311,7 +359,7 @@ __global__ void conv_kernel(Batch b, Gdp g) {
   if (begin >= count) return;
   const int channel = blockIdx.x * 128 + threadIdx.x;
   constexpr int q = heads * 128, k = heads * 384, v = heads * 192;
-  const int dim = channel < q ? q : channel < q + k ? k : v;
+  const int dim = g.packed_projection ? heads * 768 : (channel < q ? q : channel < q + k ? k : v);
   const int offset = channel < q ? channel : channel < q + k ? channel - q : channel - q - k;
   const B* filter = (channel < q ? g.cq : channel < q + k ? g.ck : g.cv) + offset * 4;
   B* x = (channel < q ? g.q : channel < q + k ? g.k : g.v) + offset;
@@ -330,10 +378,15 @@ __global__ void conv_kernel(Batch b, Gdp g) {
     d = value;
     const B y = bf(z * sigmoid(z));
     if (channel < q + k) {
-      const float inv = rsqrtf(reduce_block(f(y) * f(y)) + 1.e-6f);
-      g.qk[t * (q + k) + channel] = f(y) * inv;
+      if constexpr (Raw) {
+        // The WY preparation kernel normalizes Q and K.
+        reinterpret_cast<B*>(g.qk)[t * (q + k) + channel] = y;
+      } else {
+        const float inv = rsqrtf(reduce_block(f(y) * f(y)) + 1.e-6f);
+        g.qk[t * (q + k) + channel] = f(y) * inv;
+      }
     } else {
-      g.filtered_v[t * dim + offset] = y;
+      g.filtered_v[t * v + offset] = y;
     }
     if (t < b.save) {
       auto& history = gdp_state<heads>(g.saved, t).history;
@@ -358,13 +411,17 @@ __global__ void commit_history_kernel(Batch b, Gdp g) {
   if (!count || b.pos[first] < 0) return;
   const int channel = blockIdx.x * 128 + threadIdx.x;
   constexpr int q = heads * 128, k = heads * 384, v = heads * 192;
-  const int dim = channel < q ? q : channel < q + k ? k : v;
+  const int dim = g.packed_projection ? heads * 768 : (channel < q ? q : channel < q + k ? k : v);
   const int offset = channel < q ? channel : channel < q + k ? channel - q : channel - q - k;
   const B* x = (channel < q ? g.q : channel < q + k ? g.k : g.v) + offset;
   auto& h = gdp_state<heads>(g.state, b.ids[first]).history;
 #pragma unroll
   for (int j = 0; j < 3; ++j) {
     const int i = count + j;
+    if constexpr (heads == flash.heads) {
+      if (g.checkpoint_rows)
+        gdp_state<heads>(g.saved, 0).history[j][channel] = x[(first + g.checkpoint_rows + j - 3) * dim];
+    }
     h[j][channel] = i < 3 ? h[i][channel] : x[(first + i - 3) * dim];
   }
 }
@@ -410,7 +467,7 @@ __device__ __forceinline__ RecurInput load_input(const Gdp& g, int t, int h, int
 
 // Adjacent state columns share all four dot-product inputs. Keep each
 // column's warp reduction and the order of its three corrections intact.
-template <bool Pipeline, int heads, int Columns = 1>
+template <bool Pipeline, int heads, int Columns = 1, bool Checkpoint = false>
 __global__ void recur_kernel(Batch b, Gdp g, B* out) {
   dgpp_pdl_wait();
   const int first = b.spans[2 * blockIdx.y], count = b.spans[2 * blockIdx.y + 1];
@@ -467,7 +524,10 @@ __global__ void recur_kernel(Batch b, Gdp g, B* out) {
       const auto s = column[j];
       const float value = reduce_warp(s.x * u.x + s.y * u.y + s.z * u.z + s.w * u.w);
       if (!lane) out[th * 64 + v + j] = bf(value * 0.08838834764831845f);
-      if constexpr (!Pipeline) {
+      if constexpr (Checkpoint) {
+        if (t + 1 == g.checkpoint_rows)
+          reinterpret_cast<float4*>(gdp_state<heads>(g.saved, 0).matrix[h][v + j])[lane] = s;
+      } else if constexpr (!Pipeline) {
         if (t < b.save) reinterpret_cast<float4*>(gdp_state<heads>(g.saved, t).matrix[h][v + j])[lane] = s;
       }
     }
@@ -480,7 +540,8 @@ template <int heads>
 __global__ void gate_kernel(Gdp g, B* out) {
   dgpp_pdl_wait();
   const int d = threadIdx.x, i = blockIdx.x * 64 + d;
-  const int offset = g.beta_decay ? 0 : (blockIdx.x / heads) * 4 * heads;
+  const int extra = g.packed_projection ? 704 : (g.beta_decay ? 0 : 4);
+  const int offset = (blockIdx.x / heads) * extra * heads;
   const float z = f(g.gate[i + offset]);
   const float x = f(out[i]) * (z * sigmoid(z));
   const float inv = rsqrtf(reduce_block(x * x) / 64.f + 1.e-5f);
@@ -503,7 +564,11 @@ void gdp_impl(const Batch& b, const Gdp& g, B* out, cudaStream_t s) {
     // Prefills with at least 12 heads have enough blocks to halve the number of
     // warps. Smaller partitions need the parallelism across columns.
     constexpr int columns = heads >= Config::nano_config(2).heads ? 2 : 1;
-    recur_kernel<true, heads, columns><<<dim3(heads * 8 / columns, b.count), 256, 0, s>>>(b, g, out);
+    const dim3 grid_recur(heads * 8 / columns, b.count);
+    if (heads == flash.heads && g.checkpoint_rows)
+      recur_kernel<true, heads, columns, true><<<grid_recur, 256, 0, s>>>(b, g, out);
+    else
+      recur_kernel<true, heads, columns><<<grid_recur, 256, 0, s>>>(b, g, out);
   } else {
     recur_kernel<false, heads><<<dim3(heads * 8, b.count), 256, 0, s>>>(b, g, out);
   }
@@ -511,6 +576,9 @@ void gdp_impl(const Batch& b, const Gdp& g, B* out, cudaStream_t s) {
   DGPP_CUDA_OK(cudaGetLastError());
 }
 void gdp(const Batch& b, const Gdp& g, B* out, cudaStream_t s, int local_heads) {
+  if (g.checkpoint_rows && (local_heads != flash.heads || b.save || b.count != 1 || b.rows < 64 ||
+                            g.checkpoint_rows < 3 || g.checkpoint_rows >= b.rows || !g.saved))
+    throw std::invalid_argument("NemoChonk: invalid GDP prefill checkpoint");
   switch (local_heads) {
     case flash.heads: return gdp_impl<flash.heads>(b, g, out, s);
     case 14: return gdp_impl<14>(b, g, out, s);
@@ -523,20 +591,49 @@ void gdp(const Batch& b, const Gdp& g, B* out, cudaStream_t s, int local_heads) 
 
 template <int hidden>
 void transition(B* residual, const B* update, const B* extra, const B* write, const B* retention,
-                     int rows, cudaStream_t s, WideRead a, WideRead b) {
+                     int rows, cudaStream_t s, WideRead a, WideRead b, int first, int count) {
   if (rows >= 512) {
-    if (b.out) transition_kernel<2, 2, hidden><<<rows, 128, 0, s>>>(residual, update, extra, write, retention, a, b);
-    else transition_kernel<1, 2, hidden><<<rows, 128, 0, s>>>(residual, update, extra, write, retention, a, b);
+    if (b.out) transition_kernel<2, 2, hidden><<<count, 128, 0, s>>>(residual, update, extra, write, retention, a, b, rows, first);
+    else transition_kernel<1, 2, hidden><<<count, 128, 0, s>>>(residual, update, extra, write, retention, a, b, rows, first);
   } else {
-    if (b.out) transition_kernel<2, 1, hidden><<<rows, 256, 0, s>>>(residual, update, extra, write, retention, a, b);
-    else transition_kernel<1, 1, hidden><<<rows, 256, 0, s>>>(residual, update, extra, write, retention, a, b);
+    if (b.out) transition_kernel<2, 1, hidden><<<count, 256, 0, s>>>(residual, update, extra, write, retention, a, b, rows, first);
+    else transition_kernel<1, 1, hidden><<<count, 256, 0, s>>>(residual, update, extra, write, retention, a, b, rows, first);
   }
   DGPP_CUDA_OK(cudaGetLastError());
 }
+void encode_mx(const B* x, int rows, int width, MxRows dst, cudaStream_t s, bool relu2) {
+  if (rows % 128 || width % 128) throw std::invalid_argument("NemoChonk: incomplete MXFP8 scale tile");
+  const dim3 grid((width + 511) / 512, rows);
+  if (relu2) encode_mx_kernel<true><<<grid, 128, 0, s>>>(x, width, dst);
+  else encode_mx_kernel<false><<<grid, 128, 0, s>>>(x, width, dst);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void wy_conv(Batch b, Gdp g, cudaStream_t s) {
+  constexpr int groups = heads * 704 / 128;
+  conv_kernel<true, heads, true><<<dim3(groups, 1, (b.rows + 7) / 8), 128, 0, s>>>(b, g);
+  commit_history_kernel<heads><<<groups, 128, 0, s>>>(b, g);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
+void wy_gate(Batch b, Gdp g, B* out, cudaStream_t s) {
+  gate_kernel<heads><<<b.rows * heads, 64, 0, s>>>(g, out);
+  DGPP_CUDA_OK(cudaGetLastError());
+}
+
 void wide_transition(B* residual, const B* update, const B* extra, const B* write, const B* retention,
-                     int rows, cudaStream_t s, WideRead a, WideRead b, int width) {
-  if (width == nano_hidden) transition<nano_hidden>(residual, update, extra, write, retention, rows, s, a, b);
-  else transition<hidden>(residual, update, extra, write, retention, rows, s, a, b);
+                     int rows, cudaStream_t s, WideRead a, WideRead b, int width, int first, int count, MxRows mx) {
+  if (count < 0) count = rows - first;
+  if (!count) return;
+  if (mx.codes) {
+    if (width != hidden || rows % 128) throw std::invalid_argument("NemoChonk: invalid MXFP8 transition");
+    if (b.out) transition_kernel<2, 2, hidden, true><<<count, 128, 0, s>>>(
+        residual, update, extra, write, retention, a, b, rows, first, mx);
+    else transition_kernel<1, 2, hidden, true><<<count, 128, 0, s>>>(
+        residual, update, extra, write, retention, a, b, rows, first, mx);
+    DGPP_CUDA_OK(cudaGetLastError());
+  } else if (width == nano_hidden) transition<nano_hidden>(residual, update, extra, write, retention, rows, s, a, b, first, count);
+  else transition<hidden>(residual, update, extra, write, retention, rows, s, a, b, first, count);
 }
 void wide_read(const B* x, const B* r, const B* w, B* out, int rows, cudaStream_t s,
                const B* read2, const B* weight2, B* out2, int width) {
@@ -555,14 +652,17 @@ void wide_write(B* x, const B* u, const B* extra, const B* w, const B* keep, int
   else if (rank_major) write_kernel<true, hidden><<<grid, 256, 0, s>>>(x, u, extra, w, keep);
   else write_kernel<false, hidden><<<grid, 256, 0, s>>>(x, u, extra, w, keep);
 }
-void normalize(const B* x, const B* w, const B* bias, B* out, int rows, int width, cudaStream_t s) {
+void normalize(const B* x, const B* w, const B* bias, B* out, int rows, int width, cudaStream_t s,
+               int index_stride) {
   if (width == latent && !bias) norm_kernel<latent, false, false><<<rows, 256, 0, s>>>(x, nullptr, w, nullptr, out);
   else if (width == hidden && !bias) norm_kernel<hidden, false, false><<<rows, 256, 0, s>>>(x, nullptr, w, nullptr, out);
   else if (width == hidden && bias) norm_kernel<hidden, false, true><<<rows, 256, 0, s>>>(x, nullptr, w, bias, out);
   else if (width == nano_latent && !bias) norm_kernel<nano_latent, false, false><<<rows, 256, 0, s>>>(x, nullptr, w, nullptr, out);
   else if (width == nano_hidden && !bias) norm_kernel<nano_hidden, false, false><<<rows, 256, 0, s>>>(x, nullptr, w, nullptr, out);
   else if (width == nano_hidden && bias) norm_kernel<nano_hidden, false, true><<<rows, 256, 0, s>>>(x, nullptr, w, bias, out);
-  else if (width == 128 && bias) norm_kernel<128, false, true><<<rows, 128, 0, s>>>(x, nullptr, w, bias, out);
+  else if (width == 128 && bias)
+    norm_kernel<128, false, true><<<rows, 128, 0, s>>>(x, nullptr, w, bias, out, nullptr, nullptr, nullptr,
+                                                      nullptr, nullptr, index_stride);
   else throw std::invalid_argument("unsupported NemoChonk norm");
 }
 void normalize_index(const B* x, const B* w, const B* bias, B* out, int rows,
@@ -617,8 +717,8 @@ __global__ void cache_kernel(Batch b, SparseCache c, Index x, bool select) {
     return;
   }
   const int scale_index = phys * 2 + part % 2;
-  const B* src = part < 2 ? x.k + 256 * t + part * 128 :
-                 part < 4 ? x.v + 256 * t + (part - 2) * 128 :
+  const B* src = part < 2 ? x.k + x.kv_stride * t + part * 128 :
+                 part < 4 ? x.v + x.kv_stride * t + (part - 2) * 128 :
                  part == 4 ? x.idx_k + t * 128 : x.idx_q + (row * x.index_heads + head) * 128;
   uint8_t* dst = part < 2 ? c.k + size_t(scale_index) * 128 :
                  part < 4 ? c.v + size_t(scale_index) * 128 :
@@ -693,13 +793,14 @@ __global__ void stage_prefill_kernel(SparseCache p, const int32_t* requests, int
 
 void staged_prefill(const SparseCache& p, const int32_t* requests, int visible,
                     const B* q, const int32_t* selected, const int32_t* counts,
-                    int rows, int local_heads, float* scratch, float* output, cudaStream_t stream) {
+                    int rows, int local_heads, float* scratch, float* output, cudaStream_t stream,
+                    int query_stride) {
   auto* k = reinterpret_cast<B*>(scratch);
   auto* v = k + visible * 256;
   auto* page = reinterpret_cast<int32_t*>(v + visible * 256);
   stage_prefill_kernel<<<visible, 128, 0, stream>>>(p, requests, rows, k, v, page);
   DGPP_CUDA_OK(cudaGetLastError());
-  qsa_attn_prefill_warp(q, local_heads * 256, k, v, page + 1, selected, topk, counts, rows,
+  qsa_attn_prefill_warp(q, query_stride ? query_stride : local_heads * 256, k, v, page + 1, selected, topk, counts, rows,
                         local_heads, 1, visible, page, 1, 1.f / 16.f, output, stream);
 }
 

@@ -656,13 +656,30 @@ class PortabilityTest(unittest.TestCase):
                     self.assertEqual((engine["activations"], engine["kv_dtype"]), ("native", "fp8"))
                     self.assertEqual(engine["bf16_weights"], "bf12+bf16")
                     self.assertEqual(engine["prefill_initial_tokens"], 1024)
-                    self.assertEqual(engine["prefill_idle_initial_tokens"], 4096)
-                    self.assertEqual(engine["mtp_depth"], 3)
                     self.assertEqual(engine["max_concurrency"], 8)
+                    fast = path.name.endswith("_w4_fast.example.json")
+                    for flag in ("nemochonk_prefill_wy", "nemochonk_prefill_mxfp8"):
+                        self.assertIs(engine.get(flag, False), fast)
                     if cfg["world_size"] == 3:
+                        self.assertEqual(engine["prefill_idle_initial_tokens"], 4096)
+                        self.assertEqual(engine["mtp_depth"], 3)
                         self.assertNotIn("bulk_pace_gbps", engine)
                         self.assertEqual(engine["kv_capacity"], 262144)
                     else:
+                        for key in ("prefill_chunk_tokens", "prefill_idle_initial_tokens",
+                                    "prefill_idle_floor_tokens", "prefill_idle_budget_tokens"):
+                            self.assertEqual(engine[key], 16384)
+                        self.assertIs(engine["nemochonk_prefill_checkpoint"], True)
+                        self.assertEqual(engine["mtp_depth"], 7)
+                        self.assertTrue(engine["mtp_schedule"] and engine["mtp_schedule_adapt"]
+                                        and engine["mtp_schedule_per_request"])
+                        self.assertEqual(engine["admission_gather_ms"], 6)
+                        self.assertEqual(cfg["http"]["stream_flush"], "wake")
+                        if fast:
+                            standard = path.with_name(path.name.replace("_fast.", "."))
+                            expected = json.loads(standard.read_text())
+                            expected["engine"].update(nemochonk_prefill_wy=True, nemochonk_prefill_mxfp8=True)
+                            self.assertEqual(cfg, expected)
                         self.assertEqual(engine["bulk_pace_gbps"], 28.0)
                         self.assertEqual(engine["decode_gap_target_ms"], 800)
                         self.assertEqual(engine["kv_capacity"], 1048576)
@@ -728,6 +745,8 @@ class PortabilityTest(unittest.TestCase):
                 self.assertEqual(resolved["engine"], engine)
         self.assertIn("cluster_ling-3.3-flash_nvfp4_w4_dspark", seen)
         self.assertIn("cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w3", seen)
+        self.assertIn("cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4", seen)
+        self.assertIn("cluster_nemochonk-flash-422b-a24b-preview_mxfp4-bf16_w4_fast", seen)
 
     def cluster(self):
         module = runpy.run_path(str(ROOT / "scripts/dgpp-cluster"))

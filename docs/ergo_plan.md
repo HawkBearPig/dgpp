@@ -13,6 +13,17 @@ kernels and expert input rotations for the 3.08 bpw v2 pack. It also
 traces bursts of slow decode steps to proactive memory compaction on
 the late rank and tests the [recommended host policy](configuration.md#linux-memory-compaction).
 
+The [decode work study](experiments/ergo-decode-work.md) measures expert
+reuse within and across requests. It shows how to compare verification
+depth, step cost and client update latency on matching transcripts.
+
+The [TP4 projection study](experiments/ergo-tp4-projections.md) explains
+how to preserve the split sum order for FP32 QKV, how to size a lone
+request's final verification pass and how changes in rounding affected
+the next-token distribution. It also covers the [target head and draft
+table](experiments/ergo-tp4-projections.md#two-different-vocabulary-operations)
+and [replaying fixed verify depths](experiments/ergo-tp4-projections.md#holding-decode-work-fixed).
+
 ## 0. Summary
 
 Ergo (`ErgoForCausalLM`, `model_type ergo`) is a mixture-of-experts decoder

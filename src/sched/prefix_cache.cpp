@@ -154,6 +154,7 @@ int PrefixCache::find_exact(const int64_t* ids, int64_t n, uint64_t hash, const 
   for (auto it = range.first; it != range.second; ++it) {
     const Entry& e = entries_[static_cast<size_t>(it->second)];
     if (!e.live || e.position != n) continue;
+    if ((e.next_token == kPromptEnd) != (next_token == kPromptEnd)) continue;
     if (e.next_token >= 0 && e.next_token != next_token) continue;
     if (!std::equal(e.ids.begin(), e.ids.end(), ids)) continue;
     const size_t count = image_count(images, n);

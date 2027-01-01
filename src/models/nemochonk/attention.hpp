@@ -23,6 +23,27 @@ inline bool merge_projection_spans(int a, int b) {
   return a > projection_rows && b > projection_rows;
 }
 
+// A reader of at most 32 rows needs the decode reduction. If one
+// separates two larger projections, join only the cuBLASLt rows and
+// scatter the answers back to their original positions. Attention,
+// snapshots and verification still see the caller's span order.
+struct ProjectionGroups {
+  struct Range { int first, count, packed; };
+  std::vector<Range> wide;
+  int rows = 0;
+
+  ProjectionGroups(const RowRun& run, const Config& cfg) {
+    if (cfg.nano || cfg.ranks != 4 || run.decode || run.decode_spans || run.capture ||
+        run.num_spans < 3 || run.T >= 512) return;
+    run.for_each_kernel_group(merge_projection_spans, [&](int first, int count, bool, int) {
+      if (count <= projection_rows) return;
+      wide.push_back({first, count, rows});
+      rows += count;
+    });
+  }
+  bool split() const { return wide.size() > 1; }
+};
+
 // The index projections and cache are replicated. Split long prefill
 // queries according to the transport's actual stripe ownership and gather
 // logical token IDs. The paged cache on each rank keeps its own mapping.
