@@ -22,6 +22,18 @@ std::string json_text_of(const minijson::Value& v) {
   return Value::from_minijson(v).to_json(/*ensure_ascii=*/false);
 }
 
+bool json_numbers_round_trip(const minijson::Value& v) {
+  // Int64 values are exact. Compare doubles with the original decimal
+  // token before key sorting or normalization can hide a changed value.
+  if (const auto raw = v.double_spelling(); !raw.empty())
+    return DecimalNumber::parse(raw).compare(DecimalNumber::parse(json_text_of(v))) == 0;
+  for (const auto& member : v.members())
+    if (!json_numbers_round_trip(member.value)) return false;
+  for (const auto& item : v.items())
+    if (!json_numbers_round_trip(item)) return false;
+  return true;
+}
+
 namespace {
 
 bool multiple_reachable(const IntegerPrefix& prefix, const IntegerBounds& bounds,

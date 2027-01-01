@@ -161,7 +161,7 @@ struct Parser {
     double dv{};
     auto r2 = std::from_chars(tok.data(), tok.data() + tok.size(), dv);
     if (r2.ec != std::errc() || r2.ptr != tok.data() + tok.size()) fail("malformed number");
-    return Value::make_double(dv);
+    return Value::make_double(dv, tok);
   }
 
   Value any() {

@@ -1,7 +1,7 @@
 #pragma once
 // Minimal recursive-descent JSON reader for cold-path boot files
-// (shardspec.json, config.json, safetensors headers). Unescaped strings are
-// viewed into the caller-owned buffer; strings containing escape sequences
+// (shardspec.json, config.json, safetensors headers). Unescaped strings and
+// double spellings view the caller-owned buffer. Strings containing escapes
 // are decoded into owned storage. Input must outlive the parsed tree.
 #include <charconv>
 #include <cstdint>
@@ -45,9 +45,10 @@ class Value {
     v.int_ = i;
     return v;
   }
-  static Value make_double(double d) {
+  static Value make_double(double d, std::string_view spelling = {}) {
     Value v(Kind::Double);
     v.dbl_ = d;
+    v.str_ = spelling;
     return v;
   }
   static Value make_string(std::string_view s) {
@@ -81,6 +82,11 @@ class Value {
   bool is_bool() const { return kind_ == Kind::Bool; }
 
   bool as_bool(bool dflt = false) const { return kind_ == Kind::Bool ? bool_ : dflt; }
+  // A parsed double can lose decimal digits, including when an integer
+  // exceeds int64. The original token lets callers check exact equality.
+  std::string_view double_spelling() const {
+    return kind_ == Kind::Double ? str_ : std::string_view{};
+  }
   double as_double(double dflt = 0) const {
     if (kind_ == Kind::Double) return dbl_;
     if (kind_ == Kind::Int) return static_cast<double>(int_);

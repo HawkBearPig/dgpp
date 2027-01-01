@@ -2,6 +2,7 @@
 
 #include "serve/generation_service.hpp"
 #include "serve/image_inputs.hpp"
+#include "text/call_text.hpp"
 #include "text/chat_template.hpp"
 #include "text/tokenizer.hpp"
 
@@ -174,10 +175,15 @@ class NemoChonkFrontend final : public ModelFrontend {
             literal(fn.at("name").as_string());
             ids.push_back(32);
             const auto& args = fn.at("arguments");
-            const auto parsed = args.is_string() ? minijson::parse(args.as_string()) : minijson::ParseResult{};
-            const auto& value = args.is_string() ? parsed.root : args;
-            if (!value.is_object()) throw std::invalid_argument("NemoChonk tool arguments require an object");
-            literal(text::Value::from_minijson(value).to_json(false));
+            if (args.is_string()) {
+              if (!minijson::parse_document(args.as_string()).root.is_object())
+                throw std::invalid_argument("NemoChonk tool arguments require an object");
+              literal(args.as_string());
+            } else {
+              if (!args.is_object())
+                throw std::invalid_argument("NemoChonk tool arguments require an object");
+              literal(text::format_call_arguments(args, /*compact=*/false));
+            }
           }
         }
         ids.push_back(2);
@@ -206,6 +212,10 @@ class NemoChonkFrontend final : public ModelFrontend {
     return markers;
   }
   text::ChatMarkers markers() const override { return controls(); }
+  // The service passes recalled model argument text as a string and client
+  // arguments as a parsed object; writing a string verbatim repeats the
+  // model's own call spelling token for token.
+  bool writes_call_arguments_as_given() const override { return true; }
   std::vector<int64_t> boundary_token_ids() const override { return {3, 4, 17}; }
  private:
   const text::Tokenizer* tok_;
