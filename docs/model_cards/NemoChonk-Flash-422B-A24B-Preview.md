@@ -173,6 +173,9 @@ message or tool result. To steer the next reply, send a user message
 directly after the last tool result. DGPP groups consecutive user messages
 into one instruction and separates their text with a blank line.
 
+Return each assistant message with its `reasoning_content`. The prompt then
+keeps the model's reasoning, as Mistral's tokenizer library does.
+
 Set `reasoning_effort` to `low`, `high` or `max`. The default is `high`.
 The reference server README uses `low`, so set it explicitly for comparisons.
 The sampling defaults are temperature 1, top-p 1 and min-p 0.005. Set

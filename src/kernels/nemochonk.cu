@@ -122,6 +122,7 @@ __device__ __forceinline__ void store_mx(const float* values, MxRows dst, int ro
 
 template <bool Relu>
 __global__ void encode_mx_kernel(const B* x, int width, MxRows dst) {
+  dgpp_pdl_wait();
   const int row = blockIdx.y, col = blockIdx.x * 512 + threadIdx.x * 4;
   if (col >= width) return;  // widths are multiples of a full warp
   const auto data = *reinterpret_cast<const uint2*>(x + row * width + col);
