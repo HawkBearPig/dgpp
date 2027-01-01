@@ -1403,12 +1403,12 @@ void ToolCallParser::feed(int64_t id, std::vector<Event>* out) {
       name_ids_.push_back(id);
     } else {
       value_ids_.push_back(id);
-      // A brace may close a nested object or appear inside a string.
-      // Complete only a strictly parsed JSON object.
+      // A brace can be nested, quoted, or share a token with trailing
+      // non-whitespace. Commit only a complete object at a token boundary.
       if (decode_({id}).find('}') == std::string::npos) return;
       const std::string args = decode_(value_ids_);
       try {
-        if (!minijson::parse(args).root.is_object()) return;
+        if (!minijson::parse_document(args).root.is_object()) return;
       } catch (const std::exception&) {
         return;
       }

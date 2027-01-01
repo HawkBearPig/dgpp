@@ -535,6 +535,35 @@ void check_tools(const dgpp::text::Tokenizer& tok) {
     check(dgpp::minijson::parse(e.call.arguments).root.at("city").as_string() == "a}b", "truncated arguments");
     check(e.call.model_arguments == R"({"city":"a}b"})", "model_arguments must preserve raw call text");
   }
+
+  // Unconstrained generation may close the object and continue in the
+  // same Tekken token. Test every such ending in the loaded vocabulary.
+  std::vector<int64_t> prefix{9};
+  for (auto id : tok.encode_content("weather")) prefix.push_back(id);
+  prefix.push_back(32);
+  for (auto id : tok.encode_content("{")) prefix.push_back(id);
+  int valid = 0, invalid = 0;
+  for (int64_t id = 0; id <= tok.max_id(); ++id) {
+    const auto tail = tok.decode(id);
+    if (!tail.starts_with('}')) continue;
+    ToolCallParser candidate(markers, [&](const auto& ids) { return tok.decode(ids); }, {}, options);
+    events.clear();
+    for (auto token : prefix) candidate.feed(token, &events);
+    candidate.feed(id, &events);
+    candidate.finish(&events);
+    check(events.size() == 1, "a single call or its literal fallback is required");
+    const auto& event = events.front();
+    if (tail.find_first_not_of(" \t\r\n", 1) == std::string::npos) {
+      ++valid;
+      check(event.kind == ToolCallParser::Event::Kind::kToolCall && event.call.model_arguments == "{" + tail,
+            "closing token lost trailing JSON whitespace");
+    } else {
+      ++invalid;
+      check(event.kind == ToolCallParser::Event::Kind::kContent && event.text == tok.decode(prefix) + tail,
+            "malformed call must fall back to literal content");
+    }
+  }
+  check(valid && invalid, "expected both complete and malformed Tekken call endings");
 }
 }  // namespace
 
